@@ -1,0 +1,58 @@
+name: Cloudflare IA - validar token de despliegue
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cloudflare-ia-audit
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validar conexion y aislamiento sin cambios
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_DEPLOY_TOKEN: ${{ secrets.CLOUDFLARE_DEPLOY_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error
+          account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+          token = os.environ.get("CLOUDFLARE_DEPLOY_TOKEN", "")
+          if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not token:
+              sys.exit("Faltan secretos CLOUDFLARE_ACCOUNT_ID o CLOUDFLARE_DEPLOY_TOKEN.")
+          base = "https://api.cloudflare.com/client/v4/accounts/" + account
+          def get(path):
+              req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + token}, method="GET")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.status, resp.read()
+              except urllib.error.HTTPError as error:
+                  return error.code, b""
+              except (urllib.error.URLError, TimeoutError):
+                  sys.exit("No se pudo conectar a Cloudflare.")
+          status, raw = get("/tokens/verify")
+          if status != 200:
+              sys.exit("No se pudo validar el token de cuenta: HTTP " + str(status))
+          data = json.loads(raw)
+          if data.get("success") is not True or (data.get("result") or {}).get("status") != "active":
+              sys.exit("El token de cuenta no esta activo.")
+          print("OK: token de cuenta activo.")
+          status, raw = get("/workers/scripts/gestion-taller-ia/settings")
+          if status != 200 or json.loads(raw).get("success") is not True:
+              sys.exit("No se pudo leer la configuracion de gestion-taller-ia: HTTP " + str(status))
+          status, raw = get("/workers/scripts/gestion-taller-ia")
+          if status != 200 or not raw:
+              sys.exit("No se pudo leer el codigo del Worker: HTTP " + str(status))
+          print("OK: acceso de lectura al Worker gestion-taller-ia.")
+          for worker in ("nexo", "eskala-permisos"):
+              status, _ = get("/workers/scripts/" + worker + "/settings")
+              if status not in (401, 403, 404):
+                  sys.exit("Aislamiento no confirmado para " + worker + ": HTTP " + str(status) + ". Revisar alcance del token.")
+              print("OK: acceso a " + worker + " no concedido o recurso no visible (HTTP " + str(status) + ").")
+          print("Validacion de lectura y aislamiento completada.")
+          print("El permiso Editor debe verificarse en el resumen de Cloudflare; esta prueba no ejecuta escrituras.")
+          print("No se han creado versiones, cambiado bindings, desplegado codigo ni modificado Firebase.")
+          PY
