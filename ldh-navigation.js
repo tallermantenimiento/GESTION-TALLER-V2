@@ -3,7 +3,6 @@
   const root = new URL('./', document.currentScript.src);
   const menu = new URL('index.html', root);
   const modulePath = new URL('modulos/', root).pathname;
-  const nexo = new URL('https://romanfreebiker.github.io/nexo/');
   const returnLabel = 'Volver al menú LDH';
 
   function isMenu(value) {
@@ -16,87 +15,179 @@
     }
   }
 
-  if (isMenu(location.href)) {
-    let activeNexo;
-    function openNexo(trigger) {
-      if (activeNexo) return;
-      const style = document.createElement('style');
-      style.textContent = `
-        html.ldh-embedded-nexo { overflow: hidden; }
-        .ldh-nexo-window {
-          position: fixed; inset: 0; z-index: 2147483647;
-          display: grid; grid-template-rows: auto minmax(0,1fr);
-          width: 100%; height: 100%; color: #f0f5fa; background: #101820;
-        }
-        .ldh-nexo-toolbar { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 14px; align-items: center; }
-        .ldh-nexo-toolbar :is(button,a) {
-          display: inline-flex; align-items: center; min-height: 36px; box-sizing: border-box;
-          padding: 6px 12px; border: 1px solid #53667c; border-radius: 8px;
-          background: #18283a; color: #f0f5fa; text-decoration: none; cursor: pointer;
-          font: 650 13px/1.2 system-ui, sans-serif;
-        }
-        .ldh-nexo-toolbar :is(button,a):focus-visible { outline: 2px solid #a6d9fc; outline-offset: 3px; }
-        .ldh-nexo-window iframe { display: block; width: 100%; height: 100%; border: 0; }
-      `;
-      const panel = document.createElement('section');
-      panel.className = 'ldh-nexo-window';
-      panel.setAttribute('role', 'dialog');
-      panel.setAttribute('aria-modal', 'true');
-      panel.setAttribute('aria-label', 'NEXO');
-      const toolbar = document.createElement('nav');
-      toolbar.className = 'ldh-nexo-toolbar';
-      toolbar.setAttribute('aria-label', 'Navegación de NEXO');
-      const back = document.createElement('button');
-      back.type = 'button';
-      back.textContent = returnLabel;
-      const standalone = document.createElement('a');
-      standalone.href = nexo.href;
-      standalone.target = '_blank';
-      standalone.rel = 'noopener noreferrer';
-      standalone.textContent = 'Abrir NEXO aparte';
-      const frame = document.createElement('iframe');
-      frame.src = nexo.href;
-      frame.title = 'Central de NEXO';
-      frame.allow = 'fullscreen; clipboard-write';
-      frame.referrerPolicy = 'origin';
-      toolbar.append(back, standalone);
-      panel.append(toolbar, frame);
-      const background = Array.from(document.body.children).filter(element => !element.inert);
-      background.forEach(element => { element.inert = true; });
-      document.head.append(style);
-      document.body.append(panel);
-      document.documentElement.classList.add('ldh-embedded-nexo');
-      activeNexo = panel;
-      back.onclick = () => {
-        panel.remove();
-        style.remove();
-        background.forEach(element => { element.inert = false; });
-        document.documentElement.classList.remove('ldh-embedded-nexo');
-        activeNexo = null;
-        trigger.focus();
-      };
-      back.focus();
-      if (!document.fullscreenElement && document.fullscreenEnabled && panel.requestFullscreen) {
-        panel.requestFullscreen().catch(() => {});
-      }
-    }
+  // R2: window controls belong to LDH, not the applications.
+  const shell = new URL('ldh-module-window.html?v=2', root);
+  const externalApps = [
+    new URL('https://romanfreebiker.github.io/nexo/'),
+    new URL('https://tallermantenimiento.github.io/control-vehiculos/'),
+    new URL('https://tallermantenimiento.github.io/compras-mantenimiento-app/')
+  ];
+  function moduleUrl(value) {
+    try {
+      const u = new URL(value, document.baseURI);
+      if (u.protocol !== 'https:' && u.origin !== root.origin) return null;
+      if (u.username || u.password) return null;
+      if (u.origin === root.origin && (
+        u.pathname.startsWith(modulePath) ||
+        u.pathname.startsWith(new URL('programas_direccion/', root).pathname)
+      ) && /\.html$/i.test(u.pathname)) return u;
+      if (externalApps.some(a => u.origin === a.origin &&
+        (u.pathname === a.pathname.slice(0,-1) || u.pathname.startsWith(a.pathname)))) return u;
+      return null;
+    } catch { return null; }
+  }
 
-    document.addEventListener('click', event => {
-      const link = event.target.closest?.('main a.card[href], #quickNav a[href]');
-      if (!link || event.defaultPrevented) return;
-      const sameWindow = event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
-      if (sameWindow && link.origin === nexo.origin && link.pathname === nexo.pathname) {
-        event.preventDefault();
-        openNexo(link);
+  if (isMenu(location.href) && window.top === window) {
+    const launched = new Map();
+    window.addEventListener('message', event => {
+      if (event.origin !== root.origin || event.data?.type !== 'LDH_WINDOW_READY_V2') return;
+      const item = launched.get(event.source);
+      if (!item || event.source.closed || !isMenu(location.href)) return;
+      event.source.postMessage({type:'LDH_WINDOW_INIT_V2', url:item.url, title:item.title}, root.origin);
+    });
+    function openModule(link, url) {
+      for (const w of launched.keys()) if (w.closed) launched.delete(w);
+      const title = link.querySelector('h4')?.textContent?.trim() ||
+        link.getAttribute('aria-label') || link.textContent.trim().replace(/↕/g,'') || 'Módulo LDH';
+      const child = window.open(shell.href, '_blank', 'popup=yes,width='+Math.max(800,screen.availWidth)+',height='+Math.max(600,screen.availHeight)+',left=0,top=0');
+      if (!child) {
+        alert('Chrome ha bloqueado la ventana del módulo. Permite ventanas emergentes para LDH y vuelve a abrirlo.');
         return;
       }
-      if (link.origin !== root.origin || !link.pathname.startsWith(modulePath)) return;
-      link.relList.remove('noreferrer');
-      link.referrerPolicy = 'same-origin';
-      if (sameWindow && matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches) {
-        link.target = '_self';
+      launched.set(child, {url:url.href, title:title.slice(0,100)});
+      try { child.focus(); } catch {}
+    }
+    document.addEventListener('click', event => {
+      const link = event.target.closest?.('main a.card[href], #quickNav a[href]');
+      if (!link || event.defaultPrevented || event.button !== 0 ||
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+          link.__ldhWasDragging || link.classList.contains('ldh-dragging')) return;
+      const url = moduleUrl(link.href);
+      if (!url) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openModule(link,url);
+    },true);
+    return;
+  }
+
+  if (location.origin === shell.origin && location.pathname === shell.pathname) {
+    const back = document.getElementById('ldh-back');
+    const close = document.getElementById('ldh-close');
+    const full = document.getElementById('ldh-full');
+    const separate = document.getElementById('ldh-separate');
+    const status = document.getElementById('ldh-status');
+    const title = document.getElementById('ldh-title');
+    const frame = document.getElementById('ldh-frame');
+    const toolbar = document.getElementById('ldh-toolbar');
+    const opener = window.opener;
+    let initialized = false;
+    let closing = false;
+    let readyTimer;
+    let observer;
+    function exitModule(returnToOriginal) {
+      if (closing) return;
+      closing = true;
+      if (returnToOriginal && opener && !opener.closed) {
+        try { opener.focus(); } catch {}
       }
-    }, true);
+      window.close();
+      // If the browser declines closing, do not navigate to a second LDH.
+      setTimeout(() => {
+        frame.src='about:blank'; frame.hidden=true; toolbar.hidden=true;
+        status.hidden=false; status.textContent='Módulo cerrado. Puedes cerrar esta ventana con la X del navegador.';
+      },150);
+    }
+    function syncFullscreen() {
+      const active = Boolean(document.fullscreenElement);
+      full.textContent=active?'Salir de pantalla completa':'Pantalla completa';
+      full.setAttribute('aria-pressed',String(active));
+      separate.hidden=active;
+    }
+    async function enterFullscreen() {
+      if (document.fullscreenElement) return;
+      try {
+        if (!document.fullscreenEnabled || !document.documentElement.requestFullscreen) return;
+        await document.documentElement.requestFullscreen();
+      } catch { /* Chrome may require a gesture in this window. */ }
+      syncFullscreen();
+    }
+    back.onclick=()=>exitModule(true);
+    close.onclick=()=>exitModule(false);
+    full.onclick=async()=>{
+      if (document.fullscreenElement) {
+        try { await document.exitFullscreen(); } catch {}
+      } else await enterFullscreen();
+      syncFullscreen();
+    };
+    separate.onclick=()=>window.open(menu.href,'_blank','noopener,noreferrer');
+    document.addEventListener('fullscreenchange',syncFullscreen);
+    syncFullscreen();
+    // Legacy buttons inside local modules must not create another LDH.
+    const handler = /(?:\b(?:volverMenu|LDH_prepVolverMenu|volverIndex)\s*\(|['"](?:\.\.\/)?index\.html(?:[#?][^'"]*)?['"])/;
+    function oldReturn(element, doc) {
+      if (element.matches('a[href]')) {
+        try { return isMenu(new URL(element.getAttribute('href'), doc.baseURI).href); } catch { return false; }
+      }
+      if (element.matches('button[onclick]') && handler.test(element.getAttribute('onclick')||'')) {
+        const code=element.getAttribute('onclick')||'';
+        return /\.\.\/index\.html|volverMenu\s*\(|LDH_prepVolverMenu\s*\(|volverIndex\s*\(/.test(code);
+      }
+      return /^(?:[←‹]\s*)?volver al men[uú] ldh$/i.test(element.textContent.trim());
+    }
+    function protectFrame() {
+      let doc;
+      try {
+        const current = frame.contentWindow.location.href;
+        if (isMenu(current)) { exitModule(true); return; }
+        doc=frame.contentDocument;
+      } catch { return; } // Cross-origin applications remain untouched.
+      if (!doc?.documentElement || doc.URL==='about:blank') return;
+      if (observer) observer.disconnect();
+      const selector='a[href],button,[role="button"]';
+      function hideOldReturns() {
+        doc.querySelectorAll(selector).forEach(el=>{
+          if(oldReturn(el,doc)) {
+            el.setAttribute('data-ldh-shell-hidden','');
+          } else if(el.hasAttribute('data-ldh-shell-hidden')) {
+            el.removeAttribute('data-ldh-shell-hidden');
+          }
+        });
+      }
+      const css=doc.createElement('style');
+      css.textContent='[data-ldh-shell-hidden]{display:none!important}';
+      doc.head?.append(css);
+      doc.addEventListener('click',event=>{
+        const el=event.target.closest?.(selector);
+        if(el && oldReturn(el,doc)) {
+          event.preventDefault(); event.stopImmediatePropagation(); exitModule(true);
+        }
+      },true);
+      hideOldReturns();
+      observer=new MutationObserver(hideOldReturns);
+      observer.observe(doc.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['href','onclick']});
+    }
+    frame.addEventListener('load',protectFrame);
+    window.addEventListener('message',event=>{
+      if(initialized || !opener || event.source!==opener || event.origin!==root.origin ||
+        event.data?.type!=='LDH_WINDOW_INIT_V2') return;
+      const url=moduleUrl(event.data.url);
+      if (!url) return;
+      initialized=true;
+      clearInterval(readyTimer);
+      title.textContent=String(event.data.title||'Módulo LDH');
+      document.title=title.textContent+' · LDH';
+      status.hidden=true; toolbar.hidden=false; frame.hidden=false;
+      frame.src=url.href;
+      enterFullscreen();
+    });
+    if (opener && !opener.closed) {
+      const ready=()=>{try{opener.postMessage({type:'LDH_WINDOW_READY_V2'},root.origin)}catch{}};
+      ready(); readyTimer=setInterval(ready,350);
+      setTimeout(()=>{if(!initialized){clearInterval(readyTimer);status.textContent='No hay una apertura activa desde LDH. Cierra esta ventana y abre el módulo desde tu Central.';}},7000);
+    } else {
+      status.textContent='Esta ventana solo se habilita cuando se abre un módulo desde LDH.';
+    }
     return;
   }
 
