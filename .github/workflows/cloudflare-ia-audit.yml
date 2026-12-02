@@ -1,0 +1,49 @@
+name: Cloudflare IA - comprobar acceso
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cloudflare-ia-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Comprobar Worker sin modificarlo
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_AUDIT_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, sys, urllib.request, urllib.error
+          account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+          token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+          if not re.fullmatch(r"[a-fA-F0-9]{32}", account) or not token:
+              sys.exit("Faltan secretos de GitHub: CLOUDFLARE_ACCOUNT_ID y CLOUDFLARE_AUDIT_TOKEN.")
+          base = "https://api.cloudflare.com/client/v4/accounts/" + account + "/workers/scripts/gestion-taller-ia"
+          def get(path):
+              req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + token}, method="GET")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.read()
+              except urllib.error.HTTPError as error:
+                  sys.exit("Cloudflare rechazo la consulta: HTTP " + str(error.code))
+              except (urllib.error.URLError, TimeoutError):
+                  sys.exit("No se pudo conectar a Cloudflare.")
+          metadata = json.loads(get("/settings"))
+          if metadata.get("success") is not True:
+              sys.exit("Cloudflare no confirmo la lectura de la configuracion.")
+          settings = metadata.get("result") or {}
+          source = get("")
+          if not source:
+              sys.exit("Cloudflare devolvio contenido vacio.")
+          bindings = settings.get("bindings") or []
+          print("OK: lectura autorizada del Worker gestion-taller-ia.")
+          print("Binding Workers AI presente: " + ("SI" if any(b.get("name") == "AI" and b.get("type") == "ai" for b in bindings if isinstance(b, dict)) else "NO / no visible"))
+          print("Huella SHA-256 del contenido devuelto: " + hashlib.sha256(source).hexdigest())
+          print("No se imprimio ni guardo codigo fuente, credenciales ni valores de bindings.")
+          print("Sin cambios en Cloudflare ni en Firebase.")
+          PY
