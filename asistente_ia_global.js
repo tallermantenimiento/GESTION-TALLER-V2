@@ -1,3 +1,13 @@
+(function(){
+  const source = document.currentScript?.src;
+  if (!source || window.__ldhModuleNavigationLoading) return;
+  const navigation = new URL('ldh-navigation.js', source);
+  if (!location.pathname.startsWith(new URL('modulos/', navigation).pathname)) return;
+  window.__ldhModuleNavigationLoading = true;
+  const script = document.createElement('script');
+  script.src = navigation.href;
+  document.head.appendChild(script);
+})();
 
 (function(){
   'use strict';
