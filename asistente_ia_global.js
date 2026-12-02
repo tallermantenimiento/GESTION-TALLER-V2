@@ -1,4 +1,6 @@
 (function(){
+  // Scoped Direction screens must never initialize the global UI or its navigation loader.
+  if (/\/(?:stock_informativo_compras(?:_core)?|enlace_ot_ai)\.html$/i.test(location.pathname)) return;
   const source = document.currentScript?.src;
   if (!source || window.__ldhModuleNavigationLoading) return;
   const navigation = new URL('ldh-navigation.js', source);
@@ -10,6 +12,8 @@
 })();
 
 (function(){
+  // Scoped Direction screens must never initialize the global UI or its navigation loader.
+  if (/\/(?:stock_informativo_compras(?:_core)?|enlace_ot_ai)\.html$/i.test(location.pathname)) return;
   'use strict';
   if(window.__LDH_AI_GLOBAL_R6_20261007__) return;
   window.__LDH_AI_GLOBAL_R6_20261007__=true;
