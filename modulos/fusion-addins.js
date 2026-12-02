@@ -1,4 +1,4 @@
-/* LDH Fusion Add-ins R1. Files are stored as bytes, never executed. */
+/* LDH Fusion Add-ins R2. Local file access only, explicit writes with backup. */
 (() => {
 'use strict';
 const $=id=>document.getElementById(id);
@@ -18,7 +18,7 @@ function validate(r){
  for(const p of paths)for(const part of p.split('/').slice(0,-1).map((_,i)=>p.split('/').slice(0,i+1).join('/')))if(paths.has(part))throw Error('Conflicto entre ruta y carpeta.');
  return {...r,id:key(r.name,r.version),name:r.name.trim(),version:r.version.trim(),active:r.active===true};
 }
-function openDB(){return new Promise((ok,no)=>{const req=indexedDB.open(DB,1);req.onupgradeneeded=()=>req.result.createObjectStore(STORE,{keyPath:'id'});req.onsuccess=()=>ok(req.result);req.onerror=()=>no(req.error);req.onblocked=()=>no(Error('Cierra otras ventanas de Fusion Add-ins.'));});}
+function openDB(){return new Promise((ok,no)=>{const req=indexedDB.open(DB,2);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(STORE))req.result.createObjectStore(STORE,{keyPath:'id'});if(!req.result.objectStoreNames.contains('settings'))req.result.createObjectStore('settings');};req.onsuccess=()=>ok(req.result);req.onerror=()=>no(req.error);req.onblocked=()=>no(Error('Cierra otras ventanas de Fusion Add-ins.'));});}
 function readAll(){return new Promise((ok,no)=>{const t=db.transaction(STORE,'readonly'),r=t.objectStore(STORE).getAll();r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);});}
 function write(items,remove=[]){return new Promise((ok,no)=>{const t=db.transaction(STORE,'readwrite'),s=t.objectStore(STORE);try{for(const id of remove)s.delete(id);for(const r of items)s.put(r);}catch(e){t.abort();no(e);return;}t.oncomplete=()=>ok();t.onerror=()=>no(t.error||Error('No se pudo guardar.'));t.onabort=()=>no(t.error||Error('Operación cancelada.'));});}
 function el(tag,txt,cls){const n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n;}
@@ -26,7 +26,7 @@ function btn(txt,fn,cls){const b=el('button',txt,cls);b.type='button';b.onclick=
 function status(txt){$('status').textContent=txt;}
 function lock(v){busy=v;for(const id of ['add','import','export','save'])$(id).disabled=v;}
 async function task(fn){if(busy)return;lock(true);try{await fn();}catch(e){status(e?.message||'No se pudo completar la operación.');}finally{lock(false);}}
-async function refresh(){rows=await readAll();render();}
+async function refresh(){rows=await readAll();render();renderInstalled();}
 function activeFor(name){return rows.find(r=>norm(r.name)===norm(name)&&r.active);}
 function render(){
  const groups=new Map();for(const r of rows){const n=norm(r.name);if(!groups.has(n))groups.set(n,[]);groups.get(n).push(r);}
@@ -96,5 +96,137 @@ $('form').addEventListener('submit',async e=>{e.preventDefault();if(busy)return;
 $('add').onclick=()=>openEditor();$('cancel').onclick=()=>$('editor').close();$('pickFiles').onclick=()=>$('files').click();$('pickFolder').onclick=()=>$('folder').click();$('clearFiles').onclick=()=>{selected=[];$('files').value='';$('folder').value='';showFiles();};
 $('files').onchange=e=>{addFiles(e.target.files);e.target.value='';};$('folder').onchange=e=>{addFiles(e.target.files,true);e.target.value='';};
 $('search').oninput=render;$('export').onclick=()=>task(exportBackup);$('import').onclick=()=>$('backupFile').click();$('backupFile').onchange=e=>{const f=e.target.files[0];e.target.value='';task(()=>importBackup(f));};
-lock(true);openDB().then(x=>{db=x;return refresh();}).then(()=>{lock(false);status('Biblioteca local disponible.');}).catch(e=>{status('No se pudo abrir la biblioteca: '+e.message);});
+
+let linkedRoot=null,installedApps=[],linkBusy=false;
+const LINK_KEY='fusion-addins-root';
+function linkStatus(message){$('linkStatus').textContent=message;}
+function setting(mode,value){
+ return new Promise((ok,no)=>{const t=db.transaction('settings',mode==='get'?'readonly':'readwrite'),s=t.objectStore('settings'),req=mode==='get'?s.get(LINK_KEY):mode==='put'?s.put(value,LINK_KEY):s.delete(LINK_KEY);t.oncomplete=()=>ok(req.result);t.onerror=()=>no(t.error||req.error);t.onabort=()=>no(t.error||Error('No se pudo guardar la vinculación.'));});
+}
+function controls(){
+ const available=typeof window.showDirectoryPicker==='function'&&window.isSecureContext;
+ $('linkRoot').disabled=linkBusy||!available;$('scanRoot').disabled=linkBusy||!linkedRoot;$('unlinkRoot').disabled=linkBusy||!linkedRoot;
+ $('linkedBadge').textContent=linkedRoot?'Vinculada · '+linkedRoot.name:'Sin vincular';
+ $('linkedBadge').className='tag'+(linkedRoot?' active':'');
+}
+async function linkTask(fn){if(linkBusy||busy)return;linkBusy=true;controls();try{await fn();}catch(e){linkStatus(e.name==='AbortError'?'Selección cancelada o carpeta bloqueada por Chrome. Prueba seleccionando la carpeta AddIns exacta.':e.message||'No se pudo acceder a la carpeta.');}finally{linkBusy=false;controls();}}
+async function permission(handle,mode='read',ask=false){const opts={mode};if(await handle.queryPermission(opts)==='granted')return true;return ask&&(await handle.requestPermission(opts))==='granted';}
+async function initLink(){
+ controls();if(typeof window.showDirectoryPicker!=='function'){linkStatus('Este navegador no permite vincular carpetas. Utiliza Chrome o Edge de escritorio; la biblioteca manual sigue disponible.');return;}
+ linkedRoot=await setting('get')||null;controls();
+ if(linkedRoot){if(await permission(linkedRoot))await scan(false);else linkStatus('Carpeta recordada. Pulsa Actualizar lectura para autorizar el acceso de nuevo.');}
+}
+async function linkRoot(){
+ // Called directly from the click; initial permission is read only.
+ const dir=await window.showDirectoryPicker({id:'ldh-fusion-addins',mode:'read'});
+ if(norm(dir.name)!=='addins')throw Error('Selecciona la carpeta AddIns, no una carpeta superior ni LDHconnect.');
+ await setting('put',dir);linkedRoot=dir;installedApps=[];renderInstalled();await scan(false);
+}
+async function scan(ask){
+ if(!linkedRoot)return;if(!await permission(linkedRoot,'read',ask)){installedApps=[];renderInstalled();linkStatus('Acceso de lectura no autorizado.');return;}
+ const found=[];let ignored=0;
+ for await(const [name,dir] of linkedRoot.entries()){
+  if(dir.kind!=='directory'||!safePath(name)||name.includes('/'))continue;
+  try{
+   const mh=await dir.getFileHandle(name+'.manifest'),mf=await mh.getFile();
+   if(mf.size>262144){ignored++;continue;}
+   const m=JSON.parse(await mf.text());
+   if(String(m.type).toLowerCase()!=='addin'){ignored++;continue;}
+   let version=safeLabel(m.version,40)?m.version:'Sin versión';
+   try{const py=await(await dir.getFileHandle(name+'.py')).getFile();if(py.size<=MAX_VERSION){const text=await py.slice(0,65536).text();const match=text.match(/^\s*VERSION\s*=\s*['"]([^'"\r\n]{1,40})['"]/m);if(match&&safeLabel(match[1],40))version=match[1];}}catch(e){if(e.name!=='NotFoundError')throw e;}
+   found.push({name,version,manifestVersion:m.version||'',handle:dir});
+  }catch(e){if(!['NotFoundError','SyntaxError','TypeMismatchError'].includes(e.name))throw e;ignored++;}
+ }
+ installedApps=found.sort((x,y)=>x.name.localeCompare(y.name,'es'));renderInstalled();
+ linkStatus(found.length+' complemento(s) detectado(s).'+(ignored?' '+ignored+' carpeta(s) sin manifiesto de complemento válido.':'')+' Lectura realizada: '+new Date().toLocaleTimeString('es-ES')+'.');
+}
+async function snapshot(app){
+ const files=[];let total=0;
+ async function walk(dir,prefix='',depth=0){
+  if(depth>32)throw Error('Estructura demasiado profunda; no se ha guardado una copia incompleta.');
+  for await(const [name,h] of dir.entries()){
+   const p=prefix+name;if(!safePath(p))throw Error('Ruta no compatible con la copia: '+p);
+   if(h.kind==='directory'){await walk(h,p+'/',depth+1);continue;}
+   const f=await h.getFile();total+=f.size;if(files.length>=MAX_FILES||total>MAX_VERSION)throw Error('El complemento supera el límite de copia (500 archivos / 64 MB). No se modificará nada.');
+   // Copy actual bytes rather than keep a File backed by a mutable disk file.
+   files.push({path:p,blob:new Blob([await f.arrayBuffer()])});
+  }
+ }
+ await walk(app.handle);return validate({name:app.name,version:'Copia '+new Date().toISOString().replace(/[:.]/g,'-'),notes:'Copia de la instalación '+app.version+' antes de cambios. Archivos y subcarpetas con contenido.',date:new Date().toISOString(),active:false,files});
+}
+async function archiveInstalled(app){
+ if(!await permission(app.handle,'read',true))throw Error('Permiso de lectura denegado.');
+ const copy=await snapshot(app);const current=await readAll();copy.version=app.version;copy.id=key(copy.name,copy.version);copy.notes='Copia de la carpeta instalada en Fusion. Manifiesto '+app.manifestVersion+'.';
+ if(current.some(r=>r.id===copy.id)){copy.version=app.version+' · '+new Date().toISOString().replace(/[:.]/g,'-');copy.version=copy.version.slice(0,40);copy.id=key(copy.name,copy.version);}
+ if(current.some(r=>r.id===copy.id))throw Error('Ya se ha guardado esta copia.');
+ copy.active=!current.some(r=>norm(r.name)===norm(copy.name)&&r.active);
+ await write([validate(copy)]);await refresh();linkStatus('Copia de '+app.name+' guardada: '+copy.files.length+' archivos.');
+}
+// Only allow explicit, identified relative paths. No extraction/execution of archives.
+function updateFiles(record,app){
+ if(norm(record.name)!==norm(app.name))throw Error('La versión no pertenece al complemento seleccionado.');
+ const files=validate(record).files.map(f=>({...f,path:f.path.startsWith(app.name+'/')?f.path.slice(app.name.length+1):f.path}));
+ const clean=validate({...record,files}).files;
+ if(clean.some(f=>/\.(zip|rar|7z)$/i.test(f.path)))throw Error('Importa la carpeta extraída, no un ZIP para aplicar directamente.');
+ const py=app.name+'.py',manifest=app.name+'.manifest';
+ if(!clean.some(f=>f.path===py)&&!clean.some(f=>f.path===manifest))throw Error('La versión debe incluir '+py+' o '+manifest+' con su nombre original.');
+ return clean;
+}
+async function fileAt(root,path,create){
+ const parts=path.split('/'),name=parts.pop();let dir=root;
+ for(const part of parts)dir=await dir.getDirectoryHandle(part,{create});
+ return dir.getFileHandle(name,{create});
+}
+async function applyVersion(app,record){
+ // Request permission from the explicit apply click, before asynchronous copying.
+ if(!confirm('¿Aplicar '+record.version+' a '+app.name+'? Detén el complemento o cierra Fusion primero. Se guardará una copia previa. No se eliminarán archivos adicionales.'))return;
+ const files=updateFiles(record,app);
+ if(!await permission(app.handle,'readwrite',true))throw Error('Permiso de escritura no autorizado.');
+ // Validate manifest before writing, if supplied.
+ const mf=files.find(f=>f.path===app.name+'.manifest');
+ if(mf){let m;try{m=JSON.parse(await mf.blob.text());}catch{throw Error('Manifiesto no válido.');}if(String(m.type).toLowerCase()!=='addin')throw Error('El manifiesto no identifica un complemento.');}
+ const copy=await snapshot(app);
+ await write([copy]);await refresh();
+ // Preflight paths before any writes; collisions with directories abort.
+ const before=new Map(copy.files.map(f=>[norm(f.path),f]));
+ for(const f of files){const old=before.get(norm(f.path));if(old&&old.path!==f.path)throw Error('Diferencia de mayúsculas en '+f.path+'. No se modificó ningún archivo.');const path=norm(f.path);if([...before.keys()].some(p=>p.startsWith(path+'/')||path.startsWith(p+'/')))throw Error('Conflicto de archivo/carpeta en '+f.path);}
+ const touched=[];
+ try{
+  for(const f of files){
+   const old=before.get(norm(f.path));
+   let handle;
+   if(old){handle=await fileAt(app.handle,f.path,false);const actual=await handle.getFile();if(!await sameBytes(actual,old.blob))throw Error('El archivo cambió después de la copia: '+f.path);}
+   else{try{await fileAt(app.handle,f.path,false);throw Error('El archivo apareció después de la copia: '+f.path);}catch(e){if(e.name!=='NotFoundError')throw e;}handle=await fileAt(app.handle,f.path,true);}
+   touched.push({path:f.path,old,handle});
+   await writeBlob(handle,f.blob);
+   if(!await sameBytes(await handle.getFile(),f.blob))throw Error('No se pudo verificar '+f.path);
+  }
+ }catch(e){
+  let failures=0;
+  for(const f of touched.reverse()){
+   try{if(f.old)await writeBlob(f.handle,f.old.blob);else{const parts=f.path.split('/'),name=parts.pop();let dir=app.handle;for(const p of parts)dir=await dir.getDirectoryHandle(p);await dir.removeEntry(name);}}catch{failures++;}
+  }
+  throw Error('Actualización interrumpida: '+e.message+'. '+(failures?'No se pudo revertir todo; recupera la copia '+copy.version:'Archivos modificados revertidos.')+' Copia previa conservada.');
+ }
+ try{await scan(false);linkStatus('Versión aplicada y archivos verificados: '+files.length+'. Copia previa guardada. Reinicia el complemento en Fusion.');}catch(e){linkStatus('Archivos aplicados y verificados; no se pudo actualizar la lectura: '+e.message);}
+}
+async function sameBytes(a,b){if(a.size!==b.size)return false;const [x,y]=await Promise.all([a.arrayBuffer(),b.arrayBuffer()]);const u=new Uint8Array(x),v=new Uint8Array(y);for(let i=0;i<u.length;i++)if(u[i]!==v[i])return false;return true;}
+async function writeBlob(handle,blob){const out=await handle.createWritable();try{await out.write(blob);await out.close();}catch(e){try{await out.abort();}catch{}throw e;}}
+function renderInstalled(){
+ const host=$('installed');if(!host)return;host.replaceChildren();
+ for(const app of installedApps){
+  const card=el('article',undefined,'family'),line=el('div',undefined,'row spread'),title=el('div');title.append(el('h3',app.name),el('p','Instalada: '+app.version+' · Manifiesto: '+(app.manifestVersion||'sin versión'),'muted'));line.append(title,el('span','Instalado','tag active'));card.append(line);
+  const a=el('div',undefined,'row'),save=el('button','Guardar copia instalada','green');save.onclick=()=>linkTask(()=>archiveInstalled(app));a.append(save);
+  const options=rows.filter(r=>norm(r.name)===norm(app.name)).filter(r=>{try{updateFiles(r,app);return true;}catch{return false;}});
+  if(options.length){const select=el('select');select.setAttribute('aria-label','Versión de '+app.name);for(const r of options.sort((x,y)=>y.date.localeCompare(x.date))){const o=el('option',r.version+(r.active?' (preferida)':''));o.value=r.id;select.append(o);}const apply=el('button','Aplicar / restaurar versión','primary');apply.onclick=()=>{const r=options.find(x=>x.id===select.value);if(r)linkTask(()=>applyVersion(app,r));};a.append(select,apply);}
+  else a.append(el('span','Guarda o importa una versión con los nombres originales de sus archivos para poder aplicarla.','muted'));
+  card.append(a);host.append(card);
+ }
+}
+$('linkRoot').onclick=()=>linkTask(linkRoot);
+$('scanRoot').onclick=()=>linkTask(()=>scan(true));
+$('unlinkRoot').onclick=()=>linkTask(async()=>{if(!confirm('¿Desvincular la carpeta? Las copias guardadas no se borrarán.'))return;await setting('delete');linkedRoot=null;installedApps=[];renderInstalled();linkStatus('Carpeta desvinculada. Puedes revocar los permisos de archivos del sitio en Chrome.');});
+$('copyPath').onclick=async()=>{try{await navigator.clipboard.writeText($('fusionPath').textContent);linkStatus('Ruta copiada. Pégala en la barra de dirección del selector de carpetas.');}catch{linkStatus('Selecciona y copia manualmente la ruta mostrada.');}};
+
+lock(true);openDB().then(x=>{db=x;return refresh();}).then(()=>{lock(false);status('Biblioteca local disponible.');initLink().catch(e=>linkStatus(e.message));}).catch(e=>{status('No se pudo abrir la biblioteca: '+e.message);});
 })();
