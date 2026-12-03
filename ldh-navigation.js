@@ -16,9 +16,10 @@
   }
 
   // R2: window controls belong to LDH, not the applications.
-  const shell = new URL('ldh-module-window.html?v=2', root);
+  const shell = new URL('ldh-module-window.html?v=3', root);
   const externalApps = [
     new URL('https://romanfreebiker.github.io/nexo/'),
+    new URL('https://romanfreebiker.github.io/fusion-vr-studio/kubika/'),
     new URL('https://tallermantenimiento.github.io/control-vehiculos/'),
     new URL('https://tallermantenimiento.github.io/compras-mantenimiento-app/')
   ];
