@@ -1,4 +1,4 @@
-/* LDH OT planning R5 - collapsible P0 section; same work_orders database, separate event stream. */
+/* LDH OT planning R6 - persistent bidirectional order notes; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -49,12 +49,38 @@ async function mark(item,dismiss){
  try{await ctx.setDoc(ctx.doc(ctx.col,item.id),{readAtMs:item.readAtMs||Date.now(),readBy:ctx.auth.currentUser.uid,...(dismiss?{dismissedAtMs:Date.now()}: {})},{merge:true});}
  catch(e){alert('No se pudo actualizar el aviso: '+e.message)}
 }
+// Manual messages are order instructions, independent of inbox dismissal.
+function isInstruction(item){return item.kind==='message'&&['direccion','taller'].includes(item.sender)&&['direccion','taller'].includes(item.recipient)}
+function notesFor(id){return events.filter(item=>isInstruction(item)&&String(item.orderId)===String(id)&&(item.sender===role||item.recipient===role)).sort((a,b)=>Number(a.createdAtMs||0)-Number(b.createdAtMs||0)||clean(a.id).localeCompare(clean(b.id)))}
+function renderNotes(slot,id){
+ const notes=notesFor(id);
+ const list=el('div');list.style.cssText='display:flex;flex-direction:column;gap:6px;margin-top:8px;white-space:normal;font-family:system-ui,sans-serif;text-align:left;min-width:0;font-weight:400';
+ for(const item of notes){
+  const fromDirection=item.sender==='direccion',own=item.sender===role;
+  const note=el('div');
+  note.style.cssText='border:1px solid '+(fromDirection?'#d29a31':'#4899cb')+';border-left:4px solid '+(fromDirection?'#c4871c':'#267cad')+';background:'+(fromDirection?'#fff1c8':'#e2f2ff')+';color:'+(fromDirection?'#533700':'#153f60')+';border-radius:7px;padding:8px 9px;white-space:normal;overflow-wrap:anywhere;box-shadow:0 2px 3px #0001;min-width:0';
+  const route=fromDirection?'DIRECCIÓN → TALLER':'TALLER → DIRECCIÓN';
+  const header=el('div',route+' · '+(own?'ENVIADO':'RECIBIDO'));header.style.cssText='font-size:10px;font-weight:850;letter-spacing:.02em;line-height:1.35';
+  const detail=el('div',item.detail);detail.style.cssText='margin:5px 0;font-size:13px;font-weight:650;line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere';
+  const status=el('div',fmt(item.createdAtMs)+' · '+(item.readAtMs?'✓ Leído'+(own?' por destinatario':''):'Pendiente de lectura'));status.style.cssText='font-size:10px;line-height:1.4';
+  note.append(header,detail,status);
+  if(!own&&!item.readAtMs&&ready){
+   const b=button('✓ Marcar leído',()=>mark(item,false));b.style.cssText='margin-top:5px;font-size:11px;padding:4px 7px';note.append(b);
+  }
+  list.append(note);
+ }
+ slot.replaceChildren(...(notes.length?[list]:[]));
+}
+function refreshNotes(){
+ for(const slot of document.querySelectorAll('[data-ldh-order-notes]'))renderNotes(slot,slot.dataset.ldhOrderNotes);
+}
 function draw(){
  const root=document.getElementById('woPlanningR1');if(!root)return;
  const p0=planningOrders(orders());
  const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open;
  box.style.cssText='border:1px solid #d59b46;border-radius:12px;padding:12px;margin:12px 0;background:rgba(213,155,70,.07)';
- const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')');summary.style.cssText='cursor:pointer;font-size:15px;font-weight:800;line-height:1.5;overflow-wrap:anywhere';
+ const p0Unread=p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
+ const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'+(p0Unread?' · '+p0Unread+' aviso(s) sin leer':''));summary.style.cssText='cursor:pointer;font-size:15px;font-weight:800;line-height:1.5;overflow-wrap:anywhere';
  box.append(summary);
  box.append(el('p','No autorizadas para fabricar. No forman parte de la cola de ejecución.'));
  if(!p0.length)box.append(el('p','No hay órdenes pendientes de planificación.'));
@@ -62,6 +88,7 @@ function draw(){
   const row=el('div');row.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid #8885;padding:9px 0';
   const identity=el('div');identity.style.cssText='flex:1 1 270px;min-width:0';
   identity.append(heading(description(o)),metadata(orderMetadata(o)));
+  const noteSlot=el('div');noteSlot.dataset.ldhOrderNotes=String(o.id);identity.append(noteSlot);
   row.append(identity);
   if(role==='direccion'){
    row.append(button('Editar',()=>window.WorkOrders.openEdit(o.id)));
@@ -82,15 +109,15 @@ function draw(){
   row.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')));
   const detail=el('p',item.detail);detail.style.cssText='margin:7px 0;white-space:pre-wrap;overflow-wrap:anywhere';row.append(detail);
   row.append(el('small',item.dismissedAtMs?'Archivado · '+fmt(item.dismissedAtMs):item.readAtMs?'Leído · '+fmt(item.readAtMs):'Pendiente de lectura'));
-  if(item.recipient===role&&!item.dismissedAtMs){if(!item.readAtMs)row.append(button('Marcar leído',()=>mark(item,false)));row.append(button('Quitar aviso',()=>mark(item,true)));messages.append(row)}
+  if(item.recipient===role&&!item.dismissedAtMs){if(!item.readAtMs)row.append(button('Marcar leído',()=>mark(item,false)));row.append(button('Quitar del buzón',()=>mark(item,true)));messages.append(row)}
   const copy=el('div');copy.style.cssText='padding:8px 0;border-top:1px solid #8885';copy.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')),el('div',item.detail),metadata(item.readAtMs?'Leído '+fmt(item.readAtMs):'Sin leer'));history.append(copy);
  }
- messages.append(history);root.replaceChildren(box,messages);
+ messages.append(history);root.replaceChildren(box,messages);refreshNotes();
 }
 function mount(args){
  if(ctx)return;ctx=args;role=args.role;
  args.onSnapshot(args.col,snap=>{events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;lastError='';draw()},err=>{ready=false;lastError=err.message;draw()});
  draw();
 }
-window.LDHOTPlanning={P0,isP0,eventForSave,publishOptional,mount,draw,send};
+window.LDHOTPlanning={P0,isP0,eventForSave,publishOptional,mount,draw,send,refreshNotes};
 })();
