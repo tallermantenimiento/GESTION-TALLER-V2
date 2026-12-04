@@ -1,4 +1,4 @@
-/* LDH OT planning R8 - responsive non-overlapping notice actions; same work_orders database, separate event stream. */
+/* LDH OT planning R9 - shared read confirmation in both portals; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -7,6 +7,7 @@ let ctx=null,events=[],ready=false,role='',lastError='';
 const withdrawing=new Set();
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n};
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
+const readLabel=item=>item.readAtMs?'✓ Leído por '+(item.recipient==='direccion'?'Dirección':'Taller')+' · '+fmt(item.readAtMs):'Pendiente de lectura';
 const orders=()=>window.WorkOrders?.orders||[];
 const clean=v=>String(v??'').trim();
 const description=o=>clean(o?.description)||'Trabajo sin descripción';
@@ -60,7 +61,7 @@ async function mark(item,dismiss){
  const current=events.find(e=>e.id===item.id);
  if(!ready||!ctx?.auth?.currentUser||!current||current.withdrawnAtMs||current.recipient!==role)return;
  item=current;
- try{await ctx.setDoc(ctx.doc(ctx.col,item.id),{readAtMs:item.readAtMs||Date.now(),readBy:ctx.auth.currentUser.uid,...(dismiss?{dismissedAtMs:Date.now()}: {})},{merge:true});}
+ try{await ctx.setDoc(ctx.doc(ctx.col,item.id),{...(!item.readAtMs?{readAtMs:Date.now(),readBy:ctx.auth.currentUser.uid}:{}),...(dismiss?{dismissedAtMs:Date.now()}: {})},{merge:true});}
  catch(e){alert('No se pudo actualizar el aviso: '+e.message)}
 }
 // Manual messages are order instructions, independent of inbox dismissal.
@@ -102,7 +103,7 @@ function renderNotes(slot,id){
   const route=fromDirection?'DIRECCIÓN → TALLER':'TALLER → DIRECCIÓN';
   const header=el('div',route+' · '+(own?'ENVIADO':'RECIBIDO'));header.style.cssText='font-size:10px;font-weight:850;letter-spacing:.02em;line-height:1.35';
   const detail=el('div',item.detail);detail.style.cssText='margin:5px 0;font-size:13px;font-weight:650;line-height:1.4;white-space:pre-wrap;overflow-wrap:anywhere';
-  const status=el('div',fmt(item.createdAtMs)+' · '+(item.readAtMs?'✓ Leído'+(own?' por destinatario':''):'Pendiente de lectura'));status.style.cssText='font-size:10px;line-height:1.4';
+  const status=el('div',fmt(item.createdAtMs)+' · '+readLabel(item));status.style.cssText='font-size:10px;line-height:1.4';
   note.append(header,detail,status);
   const actions=noticeActions();
   if(!own&&!item.readAtMs&&ready)actions.append(noticeAction('✓ Marcar leído',()=>mark(item,false)));
@@ -150,14 +151,14 @@ function draw(){
   const route=item.sender==='direccion'?'DIRECCIÓN → TALLER':'TALLER → DIRECCIÓN';
   row.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')));
   const detail=el('p',item.detail);detail.style.cssText='margin:7px 0;white-space:pre-wrap;overflow-wrap:anywhere';row.append(detail);
-  const readStatus=el('small',item.dismissedAtMs?'Archivado · '+fmt(item.dismissedAtMs):item.readAtMs?'Leído · '+fmt(item.readAtMs):'Pendiente de lectura');readStatus.style.cssText='display:block;position:static;float:none;white-space:normal;overflow-wrap:anywhere';row.append(readStatus);
+  const readStatus=el('small',readLabel(item)+(item.dismissedAtMs?' · Archivado '+fmt(item.dismissedAtMs):''));readStatus.style.cssText='display:block;position:static;float:none;white-space:normal;overflow-wrap:anywhere';row.append(readStatus);
   if(item.recipient===role&&!item.dismissedAtMs&&!item.withdrawnAtMs){
    const actions=noticeActions();
    if(!item.readAtMs)actions.append(noticeAction('Marcar leído',()=>mark(item,false)));
    actions.append(noticeAction('Quitar del buzón',()=>mark(item,true)));
    row.append(actions);messages.append(row);
   }
-  const copy=el('div');copy.style.cssText='padding:8px 0;border-top:1px solid #8885';copy.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')),el('div',item.withdrawnAtMs?'Aviso eliminado por el emisor':item.detail),metadata(item.withdrawnAtMs?'Retirado · '+fmt(item.withdrawnAtMs):item.readAtMs?'Leído '+fmt(item.readAtMs):'Sin leer'));history.append(copy);
+  const copy=el('div');copy.style.cssText='padding:8px 0;border-top:1px solid #8885';copy.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')),el('div',item.withdrawnAtMs?'Aviso eliminado por el emisor':item.detail),metadata(item.withdrawnAtMs?'Retirado · '+fmt(item.withdrawnAtMs):readLabel(item)));history.append(copy);
  }
  messages.append(history);root.replaceChildren(box,messages);refreshNotes();
 }
