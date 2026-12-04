@@ -1,4 +1,4 @@
-/* LDH OT planning R13 - render active queue heading with shared planning blocks; same work_orders database, separate event stream. */
+/* LDH OT planning R14 - return active orders to planning with shared notice; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -42,6 +42,7 @@ function event(kind,order,detail){
 }
 function eventForSave(row,previous){
  if(!previous&&isP0(row))return event('p0_created',row,'Nueva orden pendiente de planificación.');
+ if(previous&&!isP0(previous)&&isP0(row))return event('planning_deferred',row,'Orden devuelta a prioridad 0 · sin fecha de entrega · anterior: '+(previous.deliveryDate||'sin fecha')+' · prioridad anterior: '+previous.priority);
  if(previous&&isP0(previous)&&!isP0(row))return event('activated',row,'Activada · entrega '+row.deliveryDate+' · prioridad '+row.priority);
  if(previous&&!isP0(row)&&(previous.priority!==row.priority||previous.deliveryDate!==row.deliveryDate))return event('planning_changed',row,'Entrega: '+(previous.deliveryDate||'sin fecha')+' → '+(row.deliveryDate||'sin fecha')+' · prioridad: '+previous.priority+' → '+row.priority);
  return null;
