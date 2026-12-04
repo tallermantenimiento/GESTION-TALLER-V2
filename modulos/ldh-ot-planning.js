@@ -20,6 +20,11 @@ function eventForSave(row,previous){
  if(previous&&!isP0(row)&&(previous.priority!==row.priority||previous.deliveryDate!==row.deliveryDate))return event('planning_changed',row,'Entrega: '+(previous.deliveryDate||'sin fecha')+' → '+(row.deliveryDate||'sin fecha')+' · prioridad: '+previous.priority+' → '+row.priority);
  return null;
 }
+async function publishOptional(row,previous){
+ if(!ready||!previous||isP0(row)||isP0(previous))return;
+ try{const item=eventForSave(row,previous);if(item)await ctx.setDoc(ctx.doc(ctx.col,item.id),{...item,createdAt:ctx.serverTimestamp()});}
+ catch(e){console.warn('[LDH] Aviso adicional no guardado; la OT conserva el guardado original',e);}
+}
 async function send(orderId){
  const order=orders().find(o=>o.id===orderId);if(!order)return;
  const value=prompt('Aviso para '+(role==='direccion'?'Taller':'Dirección')+' · '+order.reference);
@@ -75,5 +80,5 @@ function mount(args){
  args.onSnapshot(args.col,snap=>{events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;lastError='';draw()},err=>{ready=false;lastError=err.message;draw()});
  draw();
 }
-window.LDHOTPlanning={P0,isP0,eventForSave,mount,draw};
+window.LDHOTPlanning={P0,isP0,eventForSave,publishOptional,mount,draw};
 })();

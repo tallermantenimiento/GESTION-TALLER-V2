@@ -3250,18 +3250,41 @@ ensureAutomaticAccess();
             return;
           }
         }
-        const planningEvent = window.LDHOTPlanning?.eventForSave(row,existingBeforeSave);
-        if(planningEvent && !this.cloud?.saveOrders){this.discardPrintTarget(printWindow);alert('Conecta la sincronización antes de guardar.');return;}
+        // P0: commit cloud first, including its event. Never create a local ghost.
+        const planningTransition = row.status==='planning_pending' || existingBeforeSave?.status==='planning_pending';
+        if(planningTransition){
+          if(!this.cloud?.saveOrders || !window.LDHOTPlanning){this.discardPrintTarget(printWindow);alert('Conecta la sincronización antes de guardar la OT P0.');return false;}
+          const staged=Object.create(this);
+          staged.orders=this.orders.map(o=>({...o}));
+          const changed=staged.resequencePending(row,row.priority);
+          try{
+            const evt=window.LDHOTPlanning.eventForSave(row,existingBeforeSave);
+            await this.cloud.saveOrders(changed,evt);
+          }catch(error){
+            console.error('[LDH P0] Guardado rechazado',error);
+            this.updateSyncStatus('OT P0 no confirmada · comprueba la conexión y permisos',false);
+            alert('No se ha confirmado la OT P0 en la nube. El formulario sigue abierto. Comprueba los permisos y la conexión antes de volver a guardar.');
+            return false;
+          }
+          const merged=new Map(this.orders.map(o=>[o.id,o]));
+          changed.forEach(o=>{const current=merged.get(o.id);if(!current || Number(current.updatedAtMs||0)<=Number(o.updatedAtMs||0))merged.set(o.id,o);});
+          this.orders=Array.from(merged.values());
+          writeOrders(this.orders);this.render();this.closeModal();
+          this.updateSyncStatus('Sincronización: OT confirmada en nube',true);
+          if(shouldPrint)this.printOrder(row,printWindow);
+          return true;
+        }
         const changedRows = this.resequencePending(row,row.priority);
         writeOrders(this.orders);
         this.render();
         this.closeModal();
         if(this.cloud?.saveOrders || this.cloud?.saveOrder){
           try{
-            if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows,planningEvent);
+            if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows);
             else await Promise.all(changedRows.map(item=>this.cloud.saveOrder(item)));
             this.updateSyncStatus('Sincronización: orden y posiciones guardadas',true);
-            const notification = planningEvent ? null : isNew
+            window.LDHOTPlanning?.publishOptional(row,existingBeforeSave);
+            const notification = isNew
               ? this.buildNotification('new_order',row,{newPriority:row.priority})
               : (previousPriority !== Number(row.priority)
                   ? this.buildNotification('priority_changed',row,{
@@ -3298,16 +3321,16 @@ ensureAutomaticAccess();
       const previous = {...order};
       const previousPriority = Number(order.priority)||0;
       const changedRows = this.resequencePending(order,input.value);
-      const planningEvent=window.LDHOTPlanning?.eventForSave(order,previous);
       const newPriority = Number(order.priority)||0;
       writeOrders(this.orders);
       this.render();
       if(this.cloud?.saveOrders || this.cloud?.saveOrder){
         try{
-          if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows,planningEvent);
+          if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows);
           else await Promise.all(changedRows.map(item=>this.cloud.saveOrder(item)));
           this.updateSyncStatus('Sincronización: orden de ejecución actualizado',true);
-          if(!planningEvent && previousPriority !== newPriority && this.cloud.createNotification){
+          window.LDHOTPlanning?.publishOptional(order,previous);
+          if(previousPriority !== newPriority && this.cloud.createNotification){
             try{
               await this.cloud.createNotification(
                 this.buildNotification('priority_changed',order,{
