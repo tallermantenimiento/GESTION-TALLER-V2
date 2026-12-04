@@ -87,7 +87,7 @@ async function withdraw(id){
 function unreadEvents(){return events.filter(x=>x.recipient===role&&!x.withdrawnAtMs&&!x.dismissedAtMs&&!x.readAtMs)}
 function updateHeader(){
  const b=document.getElementById('ldhPlanningNewAlerts');if(!b)return;
- const count=unreadEvents().length;
+ const count=role==='taller'?0:unreadEvents().length;
  b.hidden=!count;
  b.textContent=count?'🔔 '+count+' '+(count===1?'AVISO NUEVO':'AVISOS NUEVOS')+' DE '+(role==='taller'?'DIRECCIÓN':'TALLER')+' · VER AHORA':'';
  b.style.setProperty('display',count?'inline-flex':'none','important');
@@ -185,7 +185,7 @@ function refreshPrivateNotes(){
 window.addEventListener('focus',()=>{privateCache.clear();refreshPrivateNotes();});
 
 function refreshNotes(){
- for(const slot of document.querySelectorAll('[data-ldh-order-notes]'))renderNotes(slot,slot.dataset.ldhOrderNotes);
+ for(const slot of document.querySelectorAll('[data-ldh-order-notes]')){if(role==='taller')slot.replaceChildren();else renderNotes(slot,slot.dataset.ldhOrderNotes);}
  refreshPrivateNotes();
 }
 function draw(){
@@ -194,7 +194,7 @@ function draw(){
  const p0=planningOrders(orders()).filter(o=>role!=='direccion'||(!o.cancellationPendingV1&&o.cancellationRequestV1?.status!=='pending'));
  const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open;
  box.style.cssText='border:2px solid #d97706;border-radius:12px;padding:12px;margin:16px 0;background:#fffbeb;color:#78350f';
- const p0Unread=p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
+ const p0Unread=role==='taller'?0:p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
  const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'+(p0Unread?' · '+p0Unread+' aviso(s) sin leer':''));summary.style.cssText='cursor:pointer;font-size:17px;font-weight:900;line-height:1.5;overflow-wrap:anywhere;background:#92400e;color:#fff;padding:12px;border-radius:7px';
  box.append(summary);
  box.append(el('p','No autorizadas para fabricar. No forman parte de la cola de ejecución.'));
@@ -218,7 +218,7 @@ function draw(){
    if(o.compositeV1?.parts?.length>=2)row.append(button('Partidas ('+o.compositeV1.parts.length+')',()=>window.LDH_CompositeAgendaV1?.open(o.id)));
    else {row.append(button('Desglosar',()=>window.LDH_CompositeAgendaV1?.open(o.id)));row.append(button('Abrir Cálculo',()=>window.WorkOrders.sendToCalculation(o.id)));}
   }
-  row.append(button(role==='direccion'?'Avisar a Taller':'Avisar a Dirección',()=>send(o.id)));
+  if(role!=='taller')row.append(button('Avisar a Taller',()=>send(o.id)));
   box.append(row);
  }
  const messages=el('section');messages.id='ldhPlanningInbox';messages.style.cssText='border:1px solid #64748b;border-radius:12px;padding:12px;margin:12px 0;scroll-margin-top:115px';
@@ -249,7 +249,7 @@ function draw(){
  messages.append(history);
  const execution=el('h3','TRABAJOS EN EJECUCIÓN · COLA ACTIVA','ldh-execution-banner');execution.id='ldhExecutionBanner';
  for(const [k,v] of Object.entries({'display':'block','background':'#1e40af','color':'#ffffff','border':'2px solid #60a5fa','border-radius':'8px','padding':'13px 15px','margin':'22px 0 8px','font-size':'17px','font-weight':'900','line-height':'1.4','box-sizing':'border-box','visibility':'visible','opacity':'1'}))execution.style.setProperty(k,v,'important');
- root.replaceChildren(box,messages,execution);refreshNotes();
+ root.replaceChildren(...(role==='taller'?[box,execution]:[box,messages,execution]));refreshNotes();
 }
 function mountStockVisibility(args){
  const key='directionIronStockVisible';
