@@ -5,6 +5,7 @@ const P0='planning_pending';
 const isP0=o=>o&&o.status===P0;
 let ctx=null,events=[],ready=false,role='',lastError='';
 const withdrawing=new Set();
+const reading=new Set();
 const openConversations=new Set();
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n};
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
@@ -116,7 +117,7 @@ function renderNotes(slot,id){
   const status=receipt(item);
   note.append(header,detail,metadata('Enviado: '+fmt(item.createdAtMs)),status);
   const actions=noticeActions();
-  if(!own&&!item.readAtMs&&ready)actions.append(noticeAction('✓ Marcar leído',()=>mark(item,false)));
+  // Read receipts are automatic when the recipient opens communications.
   if(canWithdraw(item))actions.append(noticeAction('Eliminar aviso',()=>withdraw(item.id),true));
   if(actions.childElementCount)note.append(actions);
   list.append(note);
@@ -130,7 +131,17 @@ function renderNotes(slot,id){
  summary.append(document.createTextNode('Comunicaciones ('+notes.length+')'+(unread?' · 🔔 '+unread+' SIN LEER':'')));
  if(sent.length){const count=el('span',' · '+sent.length+' enviados · ✓ '+confirmed+'/'+sent.length+' leídos');count.style.cssText='font-size:12px;font-weight:850;color:'+(unread?'#fff':confirmed===sent.length?'#166534':'#475569');summary.append(count);}
  conversation.append(summary,list);
- conversation.addEventListener('toggle',()=>{if(conversation.open)openConversations.add(key);else openConversations.delete(key);});
+ conversation.addEventListener('toggle',()=>{
+  if(!conversation.isConnected)return;
+  if(!conversation.open){openConversations.delete(key);return;}
+  openConversations.add(key);
+  if(!ready||!ctx?.auth?.currentUser||document.visibilityState!=='visible'||!conversation.getClientRects().length)return;
+  for(const item of notesFor(key)){
+   if(item.recipient!==role||item.readAtMs||reading.has(item.id))continue;
+   reading.add(item.id);
+   Promise.resolve(mark(item,false)).finally(()=>reading.delete(item.id));
+  }
+ });
  slot.replaceChildren(conversation);
 }
 
