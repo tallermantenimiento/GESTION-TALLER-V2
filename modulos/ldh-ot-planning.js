@@ -1,4 +1,4 @@
-/* LDH OT planning R10 - prominent unread alerts and explicit sender; same work_orders database, separate event stream. */
+/* LDH OT planning R11 - concise notice labels and shared Direction stock visibility; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -9,7 +9,7 @@ const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.te
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
 const readLabel=item=>item.readAtMs?'✓ Leído por '+(item.recipient==='direccion'?'Dirección':'Taller')+' · '+fmt(item.readAtMs):'Pendiente de lectura';
 const senderLabel=item=>(item.sender==='direccion'?'DIRECCIÓN':'TALLER');
-const senderBadge=item=>{const n=el('div','DE: '+senderLabel(item)+(item.sender===role?' · ENVIADO POR NOSOTROS':' · RECIBIDO')+(!item.readAtMs&&item.recipient===role?' · NUEVO':''));n.style.cssText='display:block;width:fit-content;max-width:100%;box-sizing:border-box;padding:5px 9px;border-radius:5px;font-size:13px;font-weight:900;line-height:1.4;overflow-wrap:anywhere;background:'+(item.sender==='direccion'?'#854d0e':'#075985')+';color:#fff';return n};
+const senderBadge=item=>{const n=el('div',item.sender===role?'ENVIADO':'RECIBIDO');n.style.cssText='display:block;width:fit-content;max-width:100%;box-sizing:border-box;padding:5px 9px;border-radius:5px;font-size:13px;font-weight:900;line-height:1.4;overflow-wrap:anywhere;background:'+(item.sender==='direccion'?'#854d0e':'#075985')+';color:#fff';return n};
 const orders=()=>window.WorkOrders?.orders||[];
 const clean=v=>String(v??'').trim();
 const description=o=>clean(o?.description)||'Trabajo sin descripción';
@@ -169,8 +169,21 @@ function draw(){
  }
  messages.append(history);root.replaceChildren(box,messages);refreshNotes();
 }
+function mountStockVisibility(args){
+ const key='directionIronStockVisible';
+ const b=document.getElementById('ldhDirectionStockToggle');
+ let visible=false,loaded=false,busy=false;
+ function render(){
+  if(args.role==='direccion')document.documentElement.classList.toggle('ldh-direction-stock-visible',visible);
+  if(b){b.disabled=!loaded||busy;b.textContent='Stock en Dirección: '+(loaded?(visible?'VISIBLE · Ocultar':'OCULTO · Mostrar'):'Sin confirmar');b.setAttribute('aria-pressed',String(visible));b.style.background=visible?'#166534':'#475569';}
+ }
+ render();
+ args.onSnapshot(args.baseRef,snap=>{visible=snap.data()?.[key]===true;loaded=!snap.metadata?.fromCache;render();},err=>{loaded=false;visible=false;render();console.warn('[LDH] Visibilidad de stock no disponible',err);});
+ if(b&&args.role==='taller')b.addEventListener('click',async()=>{if(!loaded||busy||!args.auth.currentUser)return;busy=true;render();try{await args.setDoc(args.baseRef,{[key]:!visible},{merge:true});}catch(e){alert('No se pudo cambiar la visibilidad: '+e.message);}finally{busy=false;render();}});
+}
 function mount(args){
  if(ctx)return;ctx=args;role=args.role;
+ if(args.baseRef)mountStockVisibility(args);
  args.onSnapshot(args.col,snap=>{events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;lastError='';draw()},err=>{ready=false;lastError=err.message;draw()});
  draw();
 }
