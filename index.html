@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- BASE BUENA 23/07/2026 · Accesorios fuera del cómputo · Chapas conservadas -->
-<html lang="es">
+<html lang="es" data-ldh-ot-r1-mode="home">
 <head>
 <meta charset="utf-8"/>
 <script id="LDH_GLOBAL_ALARM_LOADER" src="alarma_global.js?v=20260814-1"></script>
@@ -2682,6 +2682,7 @@ html body .hero.ldh-hero-final .ldh-status-grid-final{background:#000!important;
 @media(max-width:1120px){html body .hero.ldh-hero-final .ldh-hero-content-final{grid-template-columns:1fr!important}html body .hero.ldh-hero-final .ldh-status-grid-final{border-left:0}}
 </style>
 <script defer src="ldh-banner-integration.js?v=1"></script>
+<link rel="stylesheet" href="modulos/ldh-ot-planning-v1.css?v=1">
 </head>
 <body>
 <div class="app">
@@ -2732,19 +2733,20 @@ html body .hero.ldh-hero-final .ldh-status-grid-final{background:#000!important;
     </div>
     <button class="ldh-home-alerts-toggle" type="button" id="ldhHomeAlertToggle">Ver / Ocultar</button>
   </div>
-  <div class="ldh-home-alerts-body">
+  <div class="ldh-r1-alert-tools"><div class="ldh-r1-profile" id="ldhOtR1Profile"></div><button type="button" class="ldh-r1-btn" data-ldh-r1-alert-action="read">Marcar todas como leídas</button><button type="button" class="ldh-r1-btn danger" data-ldh-r1-alert-action="delete">Limpiar todas las alertas</button></div>
+<div class="ldh-home-alerts-body">
     <div class="ldh-home-alerts-group">
       <h4>Agenda diaria</h4>
       <div id="ldhHomeDateAlerts" class="ldh-alert-list"></div>
       <div class="ldh-alert-foot">
-        <span>Cada aviso se quita desde su propia ficha al pulsar Ver.</span>
+        <span>Los estados personales de lectura y eliminación se sincronizan con tu perfil LDH.</span>
       </div>
     </div>
     <div class="ldh-home-alerts-group">
       <h4>Órdenes de Trabajo</h4>
       <div id="ldhHomeOrderAlerts" class="ldh-alert-list"></div>
       <div class="ldh-alert-foot">
-        <span>Solo se muestran avisos creados desde otro equipo. Se limpian con VISTO en su línea.</span>
+        <span>Los avisos de planificación y Dirección conservan su historial aunque elimines su alerta.</span>
       </div>
     </div>
   </div>
@@ -8255,7 +8257,7 @@ function ldhRefreshWeightUI(){
     return m ? `${m[3]}/${m[2]}/${m[1]}` : String(iso||'');
   }
   function dismissed(){
-    return safeJson(readStore(DISMISS_KEY), {});
+    return window.LDHOtR1?.profileReady() ? {} : safeJson(readStore(DISMISS_KEY), {});
   }
   function writeDismissed(obj){
     const raw = JSON.stringify(obj || {});
@@ -8618,6 +8620,7 @@ function ldhRefreshWeightUI(){
         // 'cambio de prioridad' propios que luego no tienen boton VISTO.
         if(WORK_ORDER_CLIENT_ID && String(n.sourceClientId || '').trim() === WORK_ORDER_CLIENT_ID) return false;
         if(n.type !== 'new_order' && n.type !== 'priority_changed') return false;
+        if(n.otR1EventId && window.LDHOtR1?.hasEvent(n.otR1EventId)) return false;
         const created = Number(n.createdAtMs || n.createdAt || 0);
         return created && created >= ORDER_NOTICE_CUTOVER_MS;
       })
@@ -8645,17 +8648,20 @@ function ldhRefreshWeightUI(){
       return;
     }
     el.innerHTML = rows.map(row=>`
-      <div class="ldh-alert-row">
+      <div class="ldh-alert-row${row.read?' ldh-r1-alert-read':''}">
         <div class="ldh-alert-icon ${esc(row.kind)}">${esc(row.icon)}</div>
-        <div class="ldh-alert-main"><b>${esc(row.title)}</b><small>${esc(row.subtitle)}</small></div>
-        <a class="ldh-alert-action" href="${esc(row.href)}">Ver</a>
+        <div class="ldh-alert-main"><b>${esc(row.title)}</b><small>${esc(row.subtitle)}</small><small>${row.read?'Leída':'Pendiente de lectura'}</small></div>
+        <div class="ldh-r1-alert-actions"><a class="ldh-alert-action" href="${esc(row.href)}" data-ldh-r1-alert-open="${esc(row.id)}">Ver</a>${row.read?'':`<button type="button" class="ldh-r1-btn" data-ldh-r1-alert-action="read" data-ldh-r1-alert-id="${esc(row.id)}">Marcar leída</button>`}<button type="button" class="ldh-r1-btn danger" data-ldh-r1-alert-action="delete" data-ldh-r1-alert-id="${esc(row.id)}">Eliminar</button></div>
       </div>
     `).join('');
   }
   function render(){
-    const dateAlerts = collectDateAlerts();
-    const orderAlerts = collectOrderAlerts();
-    const total = dateAlerts.length + orderAlerts.length;
+    const api=window.LDHOtR1;
+    const baseDates=collectDateAlerts(),baseOrders=collectOrderAlerts().concat(api?.newAlerts()||[]);
+    const dateAlerts=api?api.filterAlerts(baseDates):baseDates;
+    const orderAlerts=api?api.filterAlerts(baseOrders):baseOrders;
+    api?.setVisibleRows([...dateAlerts,...orderAlerts]);
+    const total = [...dateAlerts,...orderAlerts].filter(a=>!a.read).length;
 
     renderList($('ldhHomeDateAlerts'), dateAlerts, 'No hay avisos de fecha pendientes.');
     renderList($('ldhHomeOrderAlerts'), orderAlerts, 'No hay órdenes nuevas ni cambios pendientes.');
@@ -8669,13 +8675,14 @@ function ldhRefreshWeightUI(){
     speakAgendaVoice(false);
   }
 
-  function clearDateAlerts(){
+  async function clearDateAlerts(){
     const rows = collectDateAlerts();
     if(!rows.length){
       alert('No hay avisos de fecha para borrar.');
       return;
     }
     if(!confirm('¿Borrar manualmente los avisos de fecha actuales? No se modifican trabajos ni órdenes.')) return;
+    try{if(await window.LDHOtR1?.dismissDateAlerts(rows.map(row=>row.id))){render();return;}}catch(error){alert(error.message);return;}
     const off = dismissed();
     rows.forEach(row=>{ off[row.id] = Date.now(); });
     writeDismissed(off);
@@ -8684,7 +8691,7 @@ function ldhRefreshWeightUI(){
 
   function readLocalOrders(){
     const rows = safeJson(readStore(WORK_KEY), []);
-    if(Array.isArray(rows)) state.orders = rows;
+    if(!state.cloudReady && Array.isArray(rows)) state.orders = rows;
     render();
   }
 
@@ -8693,27 +8700,30 @@ function ldhRefreshWeightUI(){
       const {initializeApp,getApps,getApp} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js');
       const {getAuth,onAuthStateChanged,signInAnonymously} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js');
       const {getFirestore,collection,onSnapshot} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js');
-      const appName = 'ldh-index-work-orders-alerts';
+      const appName = 'ldh-ot-profile-v1';
       const app = getApps().some(a=>a.name === appName) ? getApp(appName) : initializeApp(firebaseConfig, appName);
       const auth = getAuth(app);
       const db = getFirestore(app);
-      const start = () => {
+      let mountedUid='',stops=[],loginPending=false;
+      const stop=()=>{stops.forEach(fn=>fn());stops=[];mountedUid='';state.cloudReady=false;state.orders=[];state.notifications=[];};
+      const start = user => {
+        if(mountedUid===user.uid)return;stop();mountedUid=user.uid;
         const ordersCol = collection(db,'taller_data','work_orders','orders');
         const notificationsCol = collection(db,'taller_data','work_orders','notifications');
-        onSnapshot(ordersCol, snap=>{
+        stops.push(onSnapshot(ordersCol, snap=>{
           state.cloudReady = true;
           state.orders = snap.docs.map(d=>({id:d.id,...d.data()}));
           render();
-        }, err=>{ console.warn('[Inicio avisos] órdenes nube no disponibles', err); render(); });
-        onSnapshot(notificationsCol, snap=>{
+        }, err=>{ console.warn('[Inicio avisos] órdenes nube no disponibles', err); render(); }));
+        stops.push(onSnapshot(notificationsCol, snap=>{
           state.cloudReady = true;
           state.notifications = snap.docs.map(d=>({id:d.id,...d.data()}));
           render();
-        }, err=>{ console.warn('[Inicio avisos] avisos nube no disponibles', err); render(); });
+        }, err=>{ console.warn('[Inicio avisos] avisos nube no disponibles', err); render(); }));
       };
       onAuthStateChanged(auth, user=>{
-        if(user) start();
-        else signInAnonymously(auth).then(start).catch(()=>start());
+        if(user) start(user);
+        else {stop();render();if(!loginPending){loginPending=true;signInAnonymously(auth).catch(error=>console.warn('[Inicio] Acceso anónimo no disponible',error)).finally(()=>loginPending=false);}}
       });
     }catch(error){
       console.warn('[Inicio avisos] lectura nube no disponible', error);
@@ -8738,6 +8748,7 @@ function ldhRefreshWeightUI(){
     initCloud();
     setInterval(()=>{ readLocalOrders(); render(); }, 60000);
   });
+  window.addEventListener('ldh:ot-r1-change',render);
   window.addEventListener('storage', e=>{
     if([WORK_KEY,'ldh_db','TallerFlowDB',DISMISS_KEY,VOICE_ACK_KEY,VOICE_ENABLED_KEY,CUSTOM_REMINDERS_KEY].includes(e.key)) readLocalOrders();
   });
@@ -8897,5 +8908,6 @@ console.info('[Inicio] Avisos de orden: se ignoran los generados desde este mism
   setTimeout(apply,100);setTimeout(apply,500);setTimeout(apply,1200);
 })();
 </script>
+<script type="module" src="modulos/ldh-ot-planning-ui-v1.mjs?v=1"></script>
 </body>
 </html>
