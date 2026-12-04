@@ -91,7 +91,7 @@ async function withdraw(id){
 function unreadEvents(){return events.filter(x=>x.recipient===role&&!x.withdrawnAtMs&&!x.dismissedAtMs&&!x.readAtMs)}
 function updateHeader(){
  const b=document.getElementById('ldhPlanningNewAlerts');if(!b)return;
- const count=0; // No general communications inbox
+ const count=unreadEvents().filter(isInstruction).length;
  b.hidden=!count;
  b.textContent=count?'🔔 '+count+' '+(count===1?'AVISO NUEVO':'AVISOS NUEVOS')+' DE '+(role==='taller'?'DIRECCIÓN':'TALLER')+' · VER AHORA':'';
  b.style.setProperty('display',count?'inline-flex':'none','important');
@@ -102,8 +102,7 @@ function updateHeader(){
 function openInbox(){
  if(role==='taller')window.LDH_agendaSwitchTabSafe?.('orders');
  else window.WorkOrders?.showPanel?.('orders');
- const target=document.getElementById('ldhPlanningInbox');
- if(target)target.scrollIntoView({block:'start',behavior:'smooth'});
+ setTimeout(()=>{const ids=new Set(unreadEvents().filter(isInstruction).map(n=>String(n.orderId)));const target=Array.from(document.querySelectorAll('[data-ldh-order-notes]')).find(n=>ids.has(n.dataset.ldhOrderNotes));if(target){const p0=target.closest('#ldhPlanningP0Details');if(p0)p0.open=true;target.scrollIntoView({block:'center',behavior:'smooth'});}},150);
 }
 function notesFor(id){return events.filter(item=>isInstruction(item)&&!item.withdrawnAtMs&&String(item.orderId)===String(id)&&(item.sender===role||item.recipient===role)).sort((a,b)=>Number(a.createdAtMs||0)-Number(b.createdAtMs||0)||clean(a.id).localeCompare(clean(b.id)))}
 function renderNotes(slot,id){
@@ -227,8 +226,8 @@ function draw(){
  const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open||(!launchOpened&&!!launchChat&&p0.some(o=>String(o.id)===launchChat));
  box.style.cssText='border:2px solid #d97706;border-radius:12px;padding:12px;margin:16px 0;background:#fffbeb;color:#78350f';
  const p0Unread=p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
- const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'+(p0Unread?' · '+p0Unread+' aviso(s) sin leer':''));summary.style.cssText='cursor:pointer;font-size:17px;font-weight:900;line-height:1.5;overflow-wrap:anywhere;background:#92400e;color:#fff;padding:12px;border-radius:7px';
- box.append(summary);
+ const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'+'');summary.style.cssText='cursor:pointer;font-size:17px;font-weight:900;line-height:1.5;overflow-wrap:anywhere;background:#92400e;color:#fff;padding:12px;border-radius:7px';
+ if(p0Unread){const alert=el('span','🔔 '+p0Unread+(p0Unread===1?' MENSAJE SIN LEER':' MENSAJES SIN LEER'));alert.style.cssText='display:inline-block;margin:4px 8px;padding:6px 12px;border:2px solid #fca5a5;border-radius:6px;background:#b91c1c;color:white;font:900 15px/1.4 system-ui,sans-serif;box-shadow:0 0 0 2px #dc2626';summary.append(alert);}box.append(summary);
  box.append(el('p','No autorizadas para fabricar. No forman parte de la cola de ejecución.'));
  if(!p0.length)box.append(el('p','No hay órdenes pendientes de planificación.'));
  for(const o of p0){
@@ -281,7 +280,7 @@ function draw(){
  messages.append(history);
  const execution=el('h3','TRABAJOS EN EJECUCIÓN · COLA ACTIVA','ldh-execution-banner');execution.id='ldhExecutionBanner';
  for(const [k,v] of Object.entries({'display':'block','background':'#1e40af','color':'#ffffff','border':'2px solid #60a5fa','border-radius':'8px','padding':'13px 15px','margin':'22px 0 8px','font-size':'17px','font-weight':'900','line-height':'1.4','box-sizing':'border-box','visibility':'visible','opacity':'1'}))execution.style.setProperty(k,v,'important');
- root.replaceChildren(box,execution);refreshNotes();
+ const activeIds=new Set(orders().filter(o=>!isP0(o)).map(o=>String(o.id)));const activeUnread=unreadEvents().filter(n=>isInstruction(n)&&activeIds.has(String(n.orderId))).length;if(activeUnread){const alert=el('span','🔔 '+activeUnread+(activeUnread===1?' MENSAJE SIN LEER':' MENSAJES SIN LEER'));alert.style.cssText='display:inline-block;margin-left:12px;padding:6px 12px;border:2px solid #fca5a5;border-radius:6px;background:#b91c1c;color:white;font:900 15px/1.4 system-ui,sans-serif';execution.append(alert);}root.replaceChildren(box,execution);refreshNotes();
 }
 function mountStockVisibility(args){
  const key='directionIronStockVisible';
