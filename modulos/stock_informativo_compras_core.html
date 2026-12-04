@@ -2987,6 +2987,7 @@ ensureAutomaticAccess();
               ${['finished','cancelled'].includes(workflow.state)?`<button type="button" class="wo-small-btn wo-archive-btn" onclick="WorkOrders.archiveOrder('${esc(o.id)}')">📁 Archivar</button>`:''}
               <button type="button" class="wo-small-btn" onclick="WorkOrders.printExisting('${esc(o.id)}')">🖨 Imprimir</button>
               <button type="button" class="wo-small-btn" onclick="WorkOrders.openEdit('${esc(o.id)}')">✎ Editar</button>
+              ${this.canDeferPlanning(o)?`<button type="button" class="wo-small-btn" style="background:#92400e;color:#fff;border-color:#d97706" data-order-id="${esc(o.id)}" onclick="WorkOrders.deferPlanning(this.dataset.orderId,this)">↩ Pasar a prioridad 0</button>`:''}
               ${workflow.state==='cancelled'?'':`<button type="button" class="wo-small-btn wo-danger-btn" onclick="WorkOrders.cancelOrder('${esc(o.id)}')">Anular</button>`}
             </div></td>
           </tr>`;
@@ -3111,6 +3112,25 @@ ensureAutomaticAccess();
       this.openModal();
     },
 
+    canDeferPlanning(order){
+      return !!(order&&order.status==='pending'&&!order.archivedV2&&!order.cancellationPendingV1&&!normalizeCancellationRequest(order.cancellationRequestV1)&&!order.inProgress&&!order.startedAtMs&&['','queued'].includes(normalizeWorkflowState(order))&&!Object.values(phaseFlow(order)).some(v=>v>0));
+    },
+    async deferPlanning(id,input){
+      const order=this.orders.find(o=>o.id===id);
+      if(!this.canDeferPlanning(order)){alert('La orden ya tiene actividad de taller o no está disponible. Debe coordinarse con Taller antes de retirarla de la cola.');return;}
+      if(!this.cloud?.deferPlanning || !window.LDHOTPlanning){alert('Conecta la sincronización antes de pasar a prioridad 0.');return;}
+      if(this._ldhDeferring)return;
+      if(!confirm('¿Pasar '+order.reference+' a prioridad 0? Se quitará la fecha de entrega y saldrá de la cola activa. Se conservará la referencia y el resto de datos.'))return;
+      this._ldhDeferring=true;if(input)input.disabled=true;
+      try{
+        const row={...order,status:'planning_pending',priority:0,deliveryDate:'',updatedAtMs:Date.now()};
+        const evt=window.LDHOTPlanning.eventForSave(row,order);
+        if(!evt)throw Error('Aviso de planificación no disponible');
+        await this.cloud.deferPlanning(order,evt);
+        this.updateSyncStatus('Orden devuelta a prioridad 0 · confirmada en nube',true);
+      }catch(error){alert('No se pudo devolver la orden a prioridad 0: '+error.message);this.updateSyncStatus('Cambio de planificación no confirmado',false);}
+      finally{this._ldhDeferring=false;if(input)input.disabled=false;}
+    },
     openPlanningActivation(id){
       const o=this.orders.find(x=>x.id===id&&x.status==='planning_pending');if(!o)return;
       this.openEdit(id);this.planningActivationId=id;
@@ -3717,6 +3737,22 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
         async saveOrder(order){
           const payload = cleanOrder({...order,updatedAt:serverTimestamp(),updatedAtMs:Date.now()});
           await setDoc(doc(ordersCol,order.id),payload,{merge:true});
+        },
+        async deferPlanning(order,evt){
+          const snapshot=await getDocs(ordersCol);
+          const refs=snapshot.docs.map(d=>d.ref);
+          if(refs.length>450)throw Error('Demasiadas órdenes para reorganizar la cola con seguridad.');
+          await runTransaction(db,async tx=>{
+            const docs=await Promise.all(refs.map(ref=>tx.get(ref)));
+            const rows=docs.filter(d=>d.exists()).map(d=>({ref:d.ref,raw:d.data(),order:normalizeOrder({...d.data(),id:d.id})}));
+            const target=rows.find(x=>x.order.id===order.id);
+            if(!target||!window.WorkOrders.canDeferPlanning(target.order)||Number(target.order.updatedAtMs)!==Number(order.updatedAtMs))throw Error('La orden ha cambiado. Actualiza y vuelve a comprobar su estado.');
+            const now=Date.now();
+            tx.set(target.ref,{status:'planning_pending',priority:0,deliveryDate:'',updatedAtMs:now,updatedAt:serverTimestamp()},{merge:true});
+            const active=rows.filter(x=>x.order.id!==order.id&&x.order.status==='pending'&&!x.order.cancellationPendingV1&&!x.order.cancellationRequestV1).sort((a,b)=>a.order.priority-b.order.priority||String(a.order.deliveryDate||'9999').localeCompare(String(b.order.deliveryDate||'9999'))||a.order.createdAtMs-b.order.createdAtMs);
+            active.forEach((x,i)=>{if(x.order.priority!==i+1)tx.set(x.ref,{priority:i+1,updatedAtMs:now,updatedAt:serverTimestamp()},{merge:true});});
+            tx.set(doc(planningCol,evt.id),{...evt,createdAt:serverTimestamp()});
+          });
         },
         async saveOrders(orders,planningEvent){
           const rows = Array.isArray(orders) ? orders : [];
@@ -5844,6 +5880,6 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
  .ldh-planning-note-actions > button.ldh-planning-note-action {flex:1 1 100%!important;}
 }
 </style>
-<script src="./ldh-ot-planning.js?v=20261204-r13"></script>
+<script src="./ldh-ot-planning.js?v=20261204-r14"></script>
 </body>
 </html>
