@@ -7,6 +7,7 @@ let ctx=null,events=[],ready=false,role='',lastError='';
 const withdrawing=new Set();
 const reading=new Set();
 const openConversations=new Set();
+const launchParams=new URLSearchParams(location.search);const launchChat=launchParams.get('ldhKind')==='communication'?launchParams.get('ldhTarget'):null;let launchOpened=false;
 const chatDrafts=new Map(), chatSending=new Set();
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n};
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
@@ -214,6 +215,7 @@ function refreshPrivateNotes(){
 window.addEventListener('focus',()=>{privateCache.clear();refreshPrivateNotes();});
 
 function refreshNotes(){
+ if(launchChat&&!launchOpened){const slots=Array.from(document.querySelectorAll('[data-ldh-order-notes]'));const slot=slots.find(n=>n.dataset.ldhOrderNotes===launchChat);if(slot){const p0=slot.closest('#ldhPlanningP0Details');if(p0)p0.open=true;openConversations.add(launchChat);launchOpened=true;setTimeout(()=>{const current=Array.from(document.querySelectorAll('[data-ldh-order-notes]')).find(n=>n.dataset.ldhOrderNotes===launchChat);current?.scrollIntoView({block:'center',behavior:'smooth'});},200);}}
  for(const b of document.querySelectorAll('button')){if(/^Avisar a (Dirección|Taller)$/i.test(b.textContent.trim())){b.hidden=true;b.style.setProperty('display','none','important');}}
  for(const slot of document.querySelectorAll('[data-ldh-order-notes]'))renderNotes(slot,slot.dataset.ldhOrderNotes);
  refreshPrivateNotes();
@@ -222,7 +224,7 @@ function draw(){
  updateHeader();
  const root=document.getElementById('woPlanningR1');if(!root)return;
  const p0=planningOrders(orders()).filter(o=>role!=='direccion'||(!o.cancellationPendingV1&&o.cancellationRequestV1?.status!=='pending'));
- const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open;
+ const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open||(!launchOpened&&!!launchChat&&p0.some(o=>String(o.id)===launchChat));
  box.style.cssText='border:2px solid #d97706;border-radius:12px;padding:12px;margin:16px 0;background:#fffbeb;color:#78350f';
  const p0Unread=p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
  const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'+(p0Unread?' · '+p0Unread+' aviso(s) sin leer':''));summary.style.cssText='cursor:pointer;font-size:17px;font-weight:900;line-height:1.5;overflow-wrap:anywhere;background:#92400e;color:#fff;padding:12px;border-radius:7px';
