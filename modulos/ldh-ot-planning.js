@@ -1,4 +1,4 @@
-/* LDH OT planning R17 - collapsed per-order conversations and stronger order identity; same work_orders database, separate event stream. */
+/* LDH OT planning R18 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -157,6 +157,11 @@ function draw(){
   if(role==='direccion'){
    row.append(button('Editar',()=>window.WorkOrders.openEdit(o.id)));
    row.append(button('Activar / planificar',()=>window.WorkOrders.openPlanningActivation(o.id)));
+  }
+  if(role==='taller'){
+   row.append(button('Editar / configurar',()=>window.WorkOrders.openEdit(o.id)));
+   if(o.compositeV1?.parts?.length>=2)row.append(button('Partidas ('+o.compositeV1.parts.length+')',()=>window.LDH_CompositeAgendaV1?.open(o.id)));
+   else {row.append(button('Desglosar',()=>window.LDH_CompositeAgendaV1?.open(o.id)));row.append(button('Abrir Cálculo',()=>window.WorkOrders.sendToCalculation(o.id)));}
   }
   row.append(button(role==='direccion'?'Avisar a Taller':'Avisar a Dirección',()=>send(o.id)));
   box.append(row);
