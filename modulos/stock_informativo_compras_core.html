@@ -3482,9 +3482,40 @@ ensureAutomaticAccess();
       }
     },
 
+    async cancelPlanningOrder(order){
+      if(this._p0CancelBusy)return;
+      if(normalizeCancellationRequest(order.cancellationRequestV1)){alert('La solicitud ya está pendiente de aprobación.');return;}
+      if(typeof this.cloud?.requestPlanningCancellation!=='function'){alert('No hay conexión de escritura con Agenda. Comprueba la sincronización.');return;}
+      this._p0CancelBusy=true;
+      let dialog;
+      try{
+        const approved=await new Promise(resolve=>{
+          dialog=document.createElement('dialog');
+          dialog.style.cssText='max-width:min(440px,90vw);border:1px solid #64748b;border-radius:12px;background:#152238;color:#fff;padding:22px';
+          const title=document.createElement('h3');title.textContent='¿Solicitar la anulación de '+order.reference+'?';
+          const message=document.createElement('p');message.textContent='Central LDH deberá aprobar la solicitud. No se eliminará ningún dato hasta entonces.';
+          const yes=document.createElement('button');yes.type='button';yes.className='wo-small-btn wo-danger-btn';yes.textContent='Solicitar anulación';
+          const no=document.createElement('button');no.type='button';no.className='wo-small-btn';no.textContent='Volver';no.style.marginLeft='10px';
+          yes.onclick=()=>resolve(true);no.onclick=()=>resolve(false);
+          dialog.addEventListener('cancel',e=>{e.preventDefault();resolve(false);},{once:true});
+          dialog.append(title,message,yes,no);document.body.append(dialog);dialog.showModal();
+        });
+        dialog.remove();dialog=null;if(!approved)return;
+        this.updateSyncStatus('Enviando solicitud de anulación '+order.reference+'…',true);
+        const request=await this.cloud.requestPlanningCancellation(order);
+        const current=this.orders.find(o=>o.id===order.id);
+        if(current){current.cancellationRequestV1=request;current.cancellationPendingV1=true;current.updatedAtMs=Date.now();}
+        try{writeOrders(this.orders);}catch(error){console.warn('Copia local no disponible',error);}
+        this.render();
+        this.updateSyncStatus('Solicitud de anulación confirmada en nube · '+order.reference,true);
+      }catch(error){console.error('[P0 anulación]',error);this.updateSyncStatus('Error de anulación: '+String(error?.message||error),false);alert('No se ha podido confirmar la solicitud: '+String(error?.message||error));}
+      finally{dialog?.remove();this._p0CancelBusy=false;}
+    },
+
     async cancelOrder(id){
       const order=this.orders.find(o=>o.id===id&&['pending','planning_pending'].includes(o.status));
-      if(!order) return;
+      if(!order){alert('No se encuentra la OT. Actualiza el listado.');return;}
+      if(order.status==='planning_pending')return this.cancelPlanningOrder(order);
       if(normalizeCancellationRequest(order.cancellationRequestV1)) return;
       if(!this.cloud?.saveOrder && !this.cloud?.saveOrders){
         alert('Espera a que aparezca “Sincronización: conectada” antes de solicitar la anulación.');
@@ -3754,6 +3785,20 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
         async saveOrder(order){
           const payload = cleanOrder({...order,updatedAt:serverTimestamp(),updatedAtMs:Date.now()});
           await setDoc(doc(ordersCol,order.id),payload,{merge:true});
+        },
+        async requestPlanningCancellation(order){
+          const ref=doc(ordersCol,order.id);
+          return runTransaction(db,async tx=>{
+            const snap=await tx.get(ref);
+            if(!snap.exists())throw Error('La OT ya no existe en la nube.');
+            const current=snap.data();
+            if(current.status!=='planning_pending')throw Error('La OT ha cambiado de prioridad. Actualiza el listado.');
+            if(current.cancellationRequestV1?.status==='pending')return current.cancellationRequestV1;
+            const now=Date.now();
+            const request={status:'pending',requestId:'cancel_'+order.id+'_'+now,requestedAtMs:now,requestedBy:'informativa',sourceClientId:String(window.WorkOrders?.getClientId?.()||'direccion'),originalPriority:0,originalWorkflowStateV2:String(current.workflowStateV2||''),originalPhaseFlowV2:current.phaseFlowV2||{fabricacion:0,pintura:0,almacen:0,entregado:0}};
+            tx.update(ref,{cancellationRequestV1:request,cancellationPendingV1:true,updatedAtMs:now,updatedAt:serverTimestamp()});
+            return request;
+          });
         },
         async deferPlanning(order,evt,editedRow){
           const snapshot=await getDocs(ordersCol);
