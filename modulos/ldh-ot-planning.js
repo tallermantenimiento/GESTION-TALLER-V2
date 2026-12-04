@@ -177,8 +177,8 @@ function renderPrivateNotes(slot,id){
  }
  const rows=privateCache.get(key);
  const d=el('details');d.dataset.ldhPrivateNotes=key;d.open=privateOpen.has(key);d.style.cssText='margin-top:7px;min-width:0;max-width:100%;white-space:normal;text-align:left';
- const summary=privateHelp(el('summary',rows===null?'Notas internas · no disponibles':!rows?'Notas internas · …':'📝 Notas internas'+(rows.length?' · '+rows.length:'')),'Notas internas','Recordatorios privados de este portal y usuario, guardados en este navegador. No se envían a la otra parte.');
- const active=!!rows?.length;summary.style.cssText='cursor:pointer;padding:7px 9px;border-radius:7px;font:700 13px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;border:1px solid '+(active?'#d97706':'#94a3b8')+';background:'+(active?'#fef3c7':'#e2e8f0')+';color:'+(active?'#92400e':'#334155');
+ const summary=privateHelp(el('summary',rows===null?'Notas internas (Post-it) · no disponibles':!rows?'Notas internas (Post-it) · …':'📝 Notas internas (Post-it)'+(rows.length?' · '+rows.length:'')),'Notas internas','Recordatorios privados de este portal y usuario, guardados en este navegador. No se envían a la otra parte.');
+ const active=!!rows?.length;summary.style.cssText='cursor:pointer;padding:7px 9px;border-radius:7px;font:700 13px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;border:1px solid '+(active?'#b45309':'#d6b653')+';background:'+(active?'#fde68a':'#fff7cc')+';color:#78350f';
  d.append(summary);d.addEventListener('toggle',()=>{if(d.open)privateOpen.add(key);else privateOpen.delete(key);});
  const panel=el('div');panel.style.cssText='padding:9px;margin-top:5px;border:1px solid #d97706;border-radius:7px;background:#fffbeb;color:#78350f;white-space:normal;overflow-wrap:anywhere;font:13px/1.5 system-ui,sans-serif';
  panel.append(metadata('PRIVADAS · '+(role==='direccion'?'DIRECCIÓN':'CENTRAL LDH')+' · Este navegador'));
@@ -200,8 +200,15 @@ function renderPrivateNotes(slot,id){
 }
 function refreshPrivateNotes(){
  for(const slot of document.querySelectorAll('[data-ldh-order-notes]')){
+  const id=slot.dataset.ldhOrderNotes;
+  const row=slot.closest('tr');
+  const priorityRow=slot.parentElement?.parentElement;
+  const target=row?(row.querySelector('td.wo-desc')||row.cells?.[row.cells.length-1]):priorityRow;
+  if(!target){slot.querySelector('[data-ldh-private-notes]')?.remove();renderPrivateNotes(slot,id);continue;}
+  let host=Array.from(target.children).find(n=>n.dataset.ldhPostitHost===id);
+  if(!host){host=el('div');host.dataset.ldhPostitHost=id;host.style.cssText='display:block;flex:0 1 240px;min-width:0;width:fit-content;max-width:100%;margin:12px 0 4px;clear:both';target.append(host);}
   slot.querySelector('[data-ldh-private-notes]')?.remove();
-  renderPrivateNotes(slot,slot.dataset.ldhOrderNotes);
+  host.replaceChildren();renderPrivateNotes(host,id);
  }
 }
 window.addEventListener('focus',()=>{privateCache.clear();refreshPrivateNotes();});
