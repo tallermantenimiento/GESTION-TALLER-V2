@@ -134,7 +134,7 @@ function renderNotes(slot,id){
  const sent=notes.filter(x=>x.sender===role),confirmed=sent.filter(x=>x.readAtMs).length;
  const conversation=el('details');conversation.open=openConversations.has(key);
  conversation.style.cssText='margin-top:8px;max-width:100%;min-width:0;white-space:normal';
- const summary=el('summary','');summary.style.cssText='cursor:pointer;list-style-position:inside;padding:8px 10px;border-radius:7px;border:1px solid '+(unread?'#dc2626':'#94a3b8')+';background:'+(unread?'#b91c1c':'#e2e8f0')+';color:'+(unread?'#fff':'#1e293b')+';font-size:13px;font-weight:850;line-height:1.6;overflow-wrap:anywhere';
+ const summary=el('summary','');summary.style.cssText='cursor:pointer;list-style-position:inside;padding:8px 10px;border-radius:7px;border:1px solid '+(unread?'#ef4444':'#52718d')+';background:'+(unread?'#b91c1c':'#cbddeb')+';color:'+(unread?'#fff':'#102b46')+';font-size:13px;font-weight:850;line-height:1.6;overflow-wrap:anywhere;box-shadow:'+(unread?'0 2px 6px rgba(127,29,29,.35)':'0 1px 3px rgba(0,0,0,.18)');
  summary.append(document.createTextNode('Comunicaciones ('+notes.length+')'+(unread?' · 🔔 '+unread+' SIN LEER':'')));
  if(sent.length){const count=el('span',' · '+sent.length+' enviados · ✓ '+confirmed+'/'+sent.length+' leídos');count.style.cssText='font-size:12px;font-weight:850;color:'+(unread?'#fff':confirmed===sent.length?'#166534':'#475569');summary.append(count);}
  const composer=el('div');composer.style.cssText='display:flex;flex-direction:column;gap:6px;padding:8px 0 0;min-width:0';
