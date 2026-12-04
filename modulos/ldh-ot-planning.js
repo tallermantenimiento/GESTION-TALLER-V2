@@ -1,4 +1,4 @@
-/* LDH OT planning R20 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
+/* LDH OT planning R27 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -133,8 +133,60 @@ function renderNotes(slot,id){
  conversation.addEventListener('toggle',()=>{if(conversation.open)openConversations.add(key);else openConversations.delete(key);});
  slot.replaceChildren(conversation);
 }
+
+/* Private notes: browser IndexedDB, never included in LDH shared backups or order payloads. */
+const privateOpen=new Set(),privateCache=new Map(),privateLoads=new Map();
+let privateDB=null;
+function privateScope(){const uid=ctx?.auth?.currentUser?.uid;return uid&&['taller','direccion'].includes(role)?role+':'+uid:null;}
+function privateDatabase(){
+ if(!privateDB)privateDB=new Promise((resolve,reject)=>{const req=indexedDB.open('LDH_Private_OT_Notes_V1',1);req.onupgradeneeded=()=>req.result.createObjectStore('notes');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+ return privateDB;
+}
+async function privateRead(key){const db=await privateDatabase();return new Promise((resolve,reject)=>{const req=db.transaction('notes','readonly').objectStore('notes').get(key);req.onsuccess=()=>resolve(Array.isArray(req.result)?req.result:[]);req.onerror=()=>reject(req.error);});}
+async function privateChange(key,change){
+ const db=await privateDatabase();return new Promise((resolve,reject)=>{const tx=db.transaction('notes','readwrite'),store=tx.objectStore('notes'),req=store.get(key);let next;req.onsuccess=()=>{try{next=change(Array.isArray(req.result)?req.result:[]);if(next.length)store.put(next,key);else store.delete(key);}catch(e){tx.abort();reject(e);}};tx.oncomplete=()=>resolve(next);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Guardado cancelado'));});
+}
+function privateHelp(node,title,detail){node.dataset.helpTitle=title;node.dataset.help=detail;node.title=detail;return node;}
+function renderPrivateNotes(slot,id){
+ const scope=privateScope();if(!scope)return;
+ const key=scope+':'+String(id);
+ if(!privateCache.has(key)&&!privateLoads.has(key)){
+  privateLoads.set(key,privateRead(key).then(rows=>{privateCache.set(key,rows);}).catch(e=>{privateCache.set(key,null);console.warn('[LDH notas internas]',e);}).finally(()=>{privateLoads.delete(key);refreshPrivateNotes();}));
+ }
+ const rows=privateCache.get(key);
+ const d=el('details');d.dataset.ldhPrivateNotes=key;d.open=privateOpen.has(key);d.style.cssText='margin-top:7px;min-width:0;max-width:100%;white-space:normal;text-align:left';
+ const summary=privateHelp(el('summary',rows===null?'Notas internas · no disponibles':!rows?'Notas internas · …':'📝 Notas internas'+(rows.length?' · '+rows.length:'')),'Notas internas','Recordatorios privados de este portal y usuario, guardados en este navegador. No se envían a la otra parte.');
+ const active=!!rows?.length;summary.style.cssText='cursor:pointer;padding:7px 9px;border-radius:7px;font:700 13px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;border:1px solid '+(active?'#d97706':'#94a3b8')+';background:'+(active?'#fef3c7':'#e2e8f0')+';color:'+(active?'#92400e':'#334155');
+ d.append(summary);d.addEventListener('toggle',()=>{if(d.open)privateOpen.add(key);else privateOpen.delete(key);});
+ const panel=el('div');panel.style.cssText='padding:9px;margin-top:5px;border:1px solid #d97706;border-radius:7px;background:#fffbeb;color:#78350f;white-space:normal;overflow-wrap:anywhere;font:13px/1.5 system-ui,sans-serif';
+ panel.append(metadata('PRIVADAS · '+(role==='direccion'?'DIRECCIÓN':'CENTRAL LDH')+' · Este navegador'));
+ const save=async(change)=>{try{if(privateScope()!==scope)throw Error('La sesión ha cambiado');const next=await privateChange(key,change);privateCache.set(key,next);privateOpen.add(key);refreshPrivateNotes();}catch(e){alert('No se pudo guardar la nota interna: '+e.message);}};
+ function editor(existing){
+  if(panel.querySelector('textarea'))return;
+  const area=el('textarea');area.value=existing?.text||'';area.maxLength=4000;area.rows=3;area.placeholder='Escribe un recordatorio interno…';area.style.cssText='width:100%;box-sizing:border-box;resize:vertical;margin:6px 0;padding:7px;background:#fff;color:#422006;border:1px solid #d97706;border-radius:5px';
+  const actions=noticeActions();const form=el('div');const ok=privateHelp(button('Guardar nota',async()=>{const text=area.value.trim();if(!text){area.focus();return;}ok.disabled=true;await save(list=>existing?list.map(n=>n.id===existing.id?{...n,text,updatedAtMs:Date.now()}:n):[...list,{id:crypto.randomUUID?.()||Date.now()+'_'+Math.random(),text,createdAtMs:Date.now(),updatedAtMs:Date.now()}]);ok.disabled=false;}),'Guardar nota','Guarda este recordatorio privado.');
+  actions.append(ok,button('Cancelar',()=>form.remove()));form.append(area,actions);panel.append(form);area.focus();
+ }
+ if(rows===null)panel.append(el('p','No se puede acceder al almacenamiento privado de este navegador.'));
+ else if(!rows)panel.append(el('p','Cargando notas…'));
+ else{
+  for(const n of rows){const item=el('div');item.style.cssText='border-top:1px solid #e6c982;padding:7px 0';const t=el('div',n.text);t.style.whiteSpace='pre-wrap';item.append(t,metadata(fmt(n.updatedAtMs||n.createdAtMs)));const actions=noticeActions();actions.append(privateHelp(button('Editar nota',()=>editor(n)),'Editar nota','Modifica el recordatorio privado.'),privateHelp(noticeAction('Eliminar nota',()=>{if(confirm('¿Eliminar esta nota interna?'))save(list=>list.filter(x=>x.id!==n.id));},true),'Eliminar nota','Borra únicamente este recordatorio privado.'));item.append(actions);panel.append(item);}
+  if(!rows.length)panel.append(metadata('No hay notas internas.'));
+  panel.append(privateHelp(button('+ Añadir nota',()=>editor(null)),'Añadir nota','Crea un recordatorio privado asociado a esta OT.'));
+ }
+ d.append(panel);slot.append(d);
+}
+function refreshPrivateNotes(){
+ for(const slot of document.querySelectorAll('[data-ldh-order-notes]')){
+  slot.querySelector('[data-ldh-private-notes]')?.remove();
+  renderPrivateNotes(slot,slot.dataset.ldhOrderNotes);
+ }
+}
+window.addEventListener('focus',()=>{privateCache.clear();refreshPrivateNotes();});
+
 function refreshNotes(){
  for(const slot of document.querySelectorAll('[data-ldh-order-notes]'))renderNotes(slot,slot.dataset.ldhOrderNotes);
+ refreshPrivateNotes();
 }
 function draw(){
  updateHeader();
