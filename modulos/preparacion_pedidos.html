@@ -24685,14 +24685,38 @@ window.LDH_PREP_NEGATIVOS_HISTORICOS_V99=true;
   try{
     const {initializeApp,getApps} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js');
     const {getAuth,onAuthStateChanged,signInAnonymously} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js');
-    const {getFirestore,collection,doc,getDoc,getDocs,query,where,setDoc,runTransaction} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js');
+    const {getFirestore,collection,doc,getDoc,getDocs,query,where,setDoc,runTransaction,onSnapshot,getDocFromServer,getDocsFromServer} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js');
     let app=getApps().find(a=>a.options&&a.options.projectId===firebaseConfig.projectId);
     if(!app) app=initializeApp(firebaseConfig,'ldh-workflow-v2-client');
     const auth=getAuth(app), db=getFirestore(app);
     const ordersCol=collection(db,'taller_data','work_orders','orders');
-    let authReady=false;
+    let authReady=false,priorityUnsub=null;
+    const priorityRows=new Map();
+    let priorityReady=false;
+    const normRef=v=>String(v||'').trim().toUpperCase();
+    const metaFor=ref=>{try{return JSON.parse(getAny(KM(ref))||'{}')}catch(_){return {}}};
+    function lookupPriority(ref){
+      const m=metaFor(ref),id=String(m.composite_master_order_id||m.compositeMasterOrderId||m.agenda_order_id||m.agendaOrderId||m.masterOrderId||m.orderId||'');
+      const root=normRef(m.composite_master_reference||m.compositeMasterReference||m.masterReference||ref);
+      const base=(root.match(/^OT-\d{6}-\d{3}/)||[])[0]||root;
+      const rows=[...priorityRows.values()];
+      const hit=(id&&priorityRows.get(id))||rows.find(o=>normRef(o.reference)===root)||rows.find(o=>normRef(o.reference)===base);
+      return {ready:priorityReady,order:hit||null,linked:!!id||/^OT-\d{6}-\d{3}/.test(root),id,base};
+    }
+    window.LDHPrepPriority={lookup:lookupPriority,async verify(ref){
+      const hit=lookupPriority(ref);
+      if(!authReady)throw Error('No se puede verificar la prioridad en Agenda.');
+      if(!hit.linked&&!hit.order)return true;
+      let order=null;
+      if(hit.order?.id||hit.id){const snap=await getDocFromServer(doc(ordersCol,hit.order?.id||hit.id));if(snap.exists())order=snap.data();}
+      if(!order&&hit.base){const snap=await getDocsFromServer(query(ordersCol,where('reference','==',hit.base)));if(snap.size===1)order=snap.docs[0].data();}
+      if(!order)throw Error('No se ha podido localizar la OT en Agenda.');
+      if(order.status==='planning_pending'||Number(order.priority)===0)throw Error('PRIORIDAD 0 · Pendiente de planificación. No autorizada para fabricar.');
+      if(order.status!=='pending'||!order.deliveryDate||order.cancellationPendingV1||order.cancellationRequestV1)throw Error('La OT no está autorizada para fabricar.');
+      return true;
+    }};
     onAuthStateChanged(auth,user=>{
-      if(user){ authReady=true; readyResolve(true); }
+      if(user){ authReady=true; readyResolve(true);if(!priorityUnsub)priorityUnsub=onSnapshot(ordersCol,{includeMetadataChanges:true},snap=>{priorityRows.clear();snap.docs.forEach(d=>priorityRows.set(d.id,{...d.data(),id:d.id}));priorityReady=!snap.metadata.fromCache;window.dispatchEvent(new Event('ldh:agenda-priority'));},err=>{priorityReady=false;window.dispatchEvent(new Event('ldh:agenda-priority'));console.warn(err);}); }
       else signInAnonymously(auth).catch(error=>{ console.error('[Workflow V2] login',error); readyResolve(false); });
     });
     setTimeout(()=>{ if(!authReady) readyResolve(false); },8000);
@@ -24706,7 +24730,7 @@ window.LDH_PREP_NEGATIVOS_HISTORICOS_V99=true;
         for(const candidate of candidates){
           const snap=await getDocs(query(ordersCol,where('reference','==',candidate)));
           const rows=snap.docs.map(d=>({id:d.id,...d.data()}))
-            .filter(x=>String(x.status||'pending')==='pending')
+            .filter(x=>['pending','planning_pending'].includes(String(x.status||'pending')))
             .sort((a,b)=>Number(b.updatedAtMs||0)-Number(a.updatedAtMs||0));
           if(rows[0]?.id) return rows[0].id;
         }
@@ -24722,6 +24746,7 @@ window.LDH_PREP_NEGATIVOS_HISTORICOS_V99=true;
       const ref=doc(ordersCol,orderId);
       const snap=await getDoc(ref);
       const current=snap.exists()?(snap.data()||{}):{};
+      if(current.status==='planning_pending'&&(['fabrication','painting','finished','installing'].includes(String(payload.state||payload.workflowStateV2||''))||Object.values(cleanFlow(payload.phaseFlowV2||payload.flow)).some(v=>v>0)))throw Error('Prioridad 0 no autorizada para producción');
       const now=Date.now();
       const flow=cleanFlow(payload.phaseFlowV2||payload.flow||current.phaseFlowV2||{});
       const state=stateFromFlow(flow,payload.state||payload.workflowStateV2||current.workflowStateV2||'');
@@ -30449,6 +30474,7 @@ window.LDH_PREP_V114_CIERRE_SEGURO_PLETINA='PREPARACION-V114-CIERRE-SEGURO-PLETI
     const reference=currentRef();
     if(!reference) return typeof baseConfirm==='function' ? baseConfirm.apply(this,arguments) : undefined;
 
+    try{if(!window.LDHPrepPriority)throw Error('Prioridad de Agenda no disponible.');await window.LDHPrepPriority.verify(reference);}catch(e){alert(e.message);return;}
     healCompositeGhostV138(reference);
     const stage=stageFor(reference);
     if(stage && stage!=='preparacion'){
@@ -30497,6 +30523,8 @@ window.LDH_PREP_V114_CIERRE_SEGURO_PLETINA='PREPARACION-V114-CIERRE-SEGURO-PLETI
 
     try{
       if(typeof window.mandarAFabricacion!=='function') throw new Error('No está disponible el envío a Fabricación.');
+      await window.LDHPrepPriority.verify(reference);
+      if(window.LDH_PREP_R194_ALLOW_SEND&&!window.LDH_PREP_R194_ALLOW_SEND(reference,true))return;
       window.mandarAFabricacion(units,false);
 
       const consumeFn=window.LDH_consumirStockAsignadoAlMandarFabricacion
@@ -34352,6 +34380,8 @@ function refresh(){
 }
 window.LDH_PREP_R194_REFRESH=refresh;
 window.LDH_PREP_R194_ALLOW_SEND=function(ref,show){
+ const priority=window.LDHPrepPriority?.lookup(ref);
+ if(!priority||!priority.ready||(priority.linked&&!priority.order)||(priority.order&&(priority.order.status!=='pending'||Number(priority.order.priority)===0||!priority.order.deliveryDate||priority.order.cancellationPendingV1||priority.order.cancellationRequestV1))){if(show)alert(priority?.order?.status==='planning_pending'?'PRIORIDAD 0 · Pendiente de planificación. No autorizada para fabricar.':'No se puede confirmar la autorización de Agenda.');return false;}
  const hit=lookup(ref);
  if(!hit?.ready){if(show)alert('No se pudo verificar el estado actual de Fabricación en la nube. Envío bloqueado para evitar duplicar unidades.');return false;}
  if(hit.found){
