@@ -1,10 +1,11 @@
-/* LDH OT planning R16 - unified priority selection and shared planning notices; same work_orders database, separate event stream. */
+/* LDH OT planning R17 - collapsed per-order conversations and stronger order identity; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
 const isP0=o=>o&&o.status===P0;
 let ctx=null,events=[],ready=false,role='',lastError='';
 const withdrawing=new Set();
+const openConversations=new Set();
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n};
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
 const readLabel=item=>item.readAtMs?'✓ Leído por '+(item.recipient==='direccion'?'Dirección':'Taller')+' · '+fmt(item.readAtMs):'Pendiente de lectura';
@@ -120,7 +121,17 @@ function renderNotes(slot,id){
   if(actions.childElementCount)note.append(actions);
   list.append(note);
  }
- slot.replaceChildren(...(notes.length?[list]:[]));
+ if(!notes.length){slot.replaceChildren();return;}
+ const key=String(id),unread=notes.filter(x=>x.recipient===role&&!x.readAtMs).length;
+ const sent=notes.filter(x=>x.sender===role),confirmed=sent.filter(x=>x.readAtMs).length;
+ const conversation=el('details');conversation.open=openConversations.has(key);
+ conversation.style.cssText='margin-top:8px;max-width:100%;min-width:0;white-space:normal';
+ const summary=el('summary','');summary.style.cssText='cursor:pointer;list-style-position:inside;padding:8px 10px;border-radius:7px;border:1px solid '+(unread?'#dc2626':'#94a3b8')+';background:'+(unread?'#b91c1c':'#e2e8f0')+';color:'+(unread?'#fff':'#1e293b')+';font-size:13px;font-weight:850;line-height:1.6;overflow-wrap:anywhere';
+ summary.append(document.createTextNode('Avisos ('+notes.length+')'+(unread?' · 🔔 '+unread+' SIN LEER':'')));
+ if(sent.length){const count=el('span',' · ✓ '+confirmed+'/'+sent.length+' leídos por destinatario');count.style.cssText='font-size:12px;font-weight:850;color:'+(unread?'#fff':confirmed===sent.length?'#166534':'#475569');summary.append(count);}
+ conversation.append(summary,list);
+ conversation.addEventListener('toggle',()=>{if(conversation.open)openConversations.add(key);else openConversations.delete(key);});
+ slot.replaceChildren(conversation);
 }
 function refreshNotes(){
  for(const slot of document.querySelectorAll('[data-ldh-order-notes]'))renderNotes(slot,slot.dataset.ldhOrderNotes);
@@ -137,9 +148,10 @@ function draw(){
  box.append(el('p','No autorizadas para fabricar. No forman parte de la cola de ejecución.'));
  if(!p0.length)box.append(el('p','No hay órdenes pendientes de planificación.'));
  for(const o of p0){
-  const row=el('div');row.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid #8885;padding:9px 0';
+  const row=el('div');row.style.cssText='display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;border:1px solid #d6ad70;border-left:5px solid #b45309;border-radius:9px;background:#fff;padding:12px;margin:10px 0;color:#422006';
   const identity=el('div');identity.style.cssText='flex:1 1 270px;min-width:0';
-  identity.append(heading(description(o)),metadata(orderMetadata(o)));
+  const ref=el('strong',clean(o.reference)||'Sin referencia');ref.style.cssText='display:block;width:fit-content;max-width:100%;background:#78350f;color:#fff;padding:5px 9px;border-radius:5px;font-size:15px;font-weight:900;letter-spacing:.025em;overflow-wrap:anywhere;margin-bottom:6px';
+  identity.append(ref,heading(description(o)),metadata([o.companyName,o.quantity!=null?o.quantity+' uds.':null,deliveryLabel(o)].filter(Boolean).join(' · ')));
   const noteSlot=el('div');noteSlot.dataset.ldhOrderNotes=String(o.id);identity.append(noteSlot);
   row.append(identity);
   if(role==='direccion'){
