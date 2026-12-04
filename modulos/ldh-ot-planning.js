@@ -1,4 +1,4 @@
-/* LDH OT planning R12 - prominent inbox, execution separation and read receipts; same work_orders database, separate event stream. */
+/* LDH OT planning R13 - render active queue heading with shared planning blocks; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -172,7 +172,10 @@ function draw(){
   }
   const copy=el('div');copy.style.cssText='padding:8px 0;border-top:1px solid #8885';copy.append(senderBadge(item),heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')),el('div',item.withdrawnAtMs?'Aviso eliminado por el emisor':item.detail),receipt(item));history.append(copy);
  }
- messages.append(history);root.replaceChildren(box,messages);refreshNotes();
+ messages.append(history);
+ const execution=el('h3','TRABAJOS EN EJECUCIÓN · COLA ACTIVA','ldh-execution-banner');execution.id='ldhExecutionBanner';
+ for(const [k,v] of Object.entries({'display':'block','background':'#1e40af','color':'#ffffff','border':'2px solid #60a5fa','border-radius':'8px','padding':'13px 15px','margin':'22px 0 8px','font-size':'17px','font-weight':'900','line-height':'1.4','box-sizing':'border-box','visibility':'visible','opacity':'1'}))execution.style.setProperty(k,v,'important');
+ root.replaceChildren(box,messages,execution);refreshNotes();
 }
 function mountStockVisibility(args){
  const key='directionIronStockVisible';
