@@ -134,8 +134,8 @@ function renderNotes(slot,id){
  const sent=notes.filter(x=>x.sender===role),confirmed=sent.filter(x=>x.readAtMs).length;
  const conversation=el('details');conversation.open=openConversations.has(key);
  conversation.style.cssText='margin-top:8px;max-width:100%;min-width:0;white-space:normal';
- const summary=el('summary','');summary.style.cssText='cursor:pointer;list-style-position:inside;padding:8px 10px;border-radius:7px;border:1px solid '+(unread?'#ef4444':'#52718d')+';background:'+(unread?'#b91c1c':'#cbddeb')+';color:'+(unread?'#fff':'#102b46')+';font-size:13px;font-weight:850;line-height:1.6;overflow-wrap:anywhere;box-shadow:'+(unread?'0 2px 6px rgba(127,29,29,.35)':'0 1px 3px rgba(0,0,0,.18)');
- summary.append(document.createTextNode('Comunicaciones ('+notes.length+')'+(unread?' · 🔔 '+unread+' SIN LEER':'')));
+ const summary=el('summary','');summary.style.cssText='cursor:pointer;list-style-position:inside;padding:8px 10px;border-radius:7px;border:1px solid '+(unread?'#ef4444':'#52718d')+';background:'+(unread?'#b91c1c':'#cbddeb')+';color:'+(unread?'#fff':'#102b46')+';font:900 14px/1.5 system-ui,sans-serif;letter-spacing:.025em;line-height:1.6;overflow-wrap:anywhere;box-shadow:'+(unread?'0 2px 6px rgba(127,29,29,.35)':'0 1px 3px rgba(0,0,0,.18)');
+ summary.append(document.createTextNode('COMUNICACIONES ('+notes.length+')'+(unread?' · 🔔 '+unread+' SIN LEER':'')));
  if(sent.length){const count=el('span',' · '+sent.length+' enviados · ✓ '+confirmed+'/'+sent.length+' leídos');count.style.cssText='font-size:12px;font-weight:850;color:'+(unread?'#fff':confirmed===sent.length?'#166534':'#475569');summary.append(count);}
  const composer=el('div');composer.style.cssText='display:flex;flex-direction:column;gap:6px;padding:8px 0 0;min-width:0';
  const area=privateHelp(el('textarea'),'Escribir mensaje','Escribe una comunicación para la otra parte. No es una nota privada.');area.dataset.ldhChatInput='1';area.rows=3;area.maxLength=2000;area.placeholder='Escribir mensaje a '+(role==='taller'?'Dirección':'Taller')+'…';area.value=chatDrafts.get(draftKey)||'';area.style.cssText='box-sizing:border-box;width:100%;min-width:0;resize:vertical;padding:8px;border:1px solid #94a3b8;border-radius:6px;background:#fff;color:#172033;font:13px/1.4 system-ui,sans-serif';
@@ -178,8 +178,8 @@ function renderPrivateNotes(slot,id){
  }
  const rows=privateCache.get(key);
  const d=el('details');d.dataset.ldhPrivateNotes=key;d.open=privateOpen.has(key);d.style.cssText='margin-top:7px;min-width:0;max-width:100%;white-space:normal;text-align:left';
- const summary=privateHelp(el('summary',rows===null?'Notas internas (Post-it) · no disponibles':!rows?'Notas internas (Post-it) · …':'📝 Notas internas (Post-it)'+(rows.length?' · '+rows.length:'')),'Notas internas','Recordatorios privados de este portal y usuario, guardados en este navegador. No se envían a la otra parte.');
- const active=!!rows?.length;summary.style.cssText='cursor:pointer;padding:7px 9px;border-radius:7px;font:700 13px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;border:1px solid '+(active?'#b45309':'#d6b653')+';background:'+(active?'#fde68a':'#fff7cc')+';color:#78350f';
+ const summary=privateHelp(el('summary',rows===null?'NOTAS INTERNAS (POST-IT) · no disponibles':!rows?'NOTAS INTERNAS (POST-IT) · …':'📝 NOTAS INTERNAS (POST-IT)'+(rows.length?' · '+rows.length:'')),'Notas internas','Recordatorios privados de este portal y usuario, guardados en este navegador. No se envían a la otra parte.');
+ const active=!!rows?.length;summary.style.cssText='cursor:pointer;padding:7px 9px;border-radius:7px;font:900 14px/1.5 system-ui,sans-serif;letter-spacing:.025em;overflow-wrap:anywhere;border:1px solid '+(active?'#b45309':'#d6b653')+';background:'+(active?'#fde68a':'#fff7cc')+';color:#78350f';
  d.append(summary);d.addEventListener('toggle',()=>{if(d.open)privateOpen.add(key);else privateOpen.delete(key);});
  const panel=el('div');panel.style.cssText='padding:9px;margin-top:5px;border:1px solid #d97706;border-radius:7px;background:#fffbeb;color:#78350f;white-space:normal;overflow-wrap:anywhere;font:13px/1.5 system-ui,sans-serif';
  panel.append(metadata('PRIVADAS · '+(role==='direccion'?'DIRECCIÓN':'CENTRAL LDH')+' · Este navegador'));
