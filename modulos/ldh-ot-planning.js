@@ -1,4 +1,4 @@
-/* LDH OT planning R4 - send alerts directly from original order rows; same work_orders database, separate event stream. */
+/* LDH OT planning R5 - collapsible P0 section; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -52,8 +52,10 @@ async function mark(item,dismiss){
 function draw(){
  const root=document.getElementById('woPlanningR1');if(!root)return;
  const p0=planningOrders(orders());
- const box=el('section');box.style.cssText='border:1px solid #d59b46;border-radius:12px;padding:12px;margin:12px 0;background:rgba(213,155,70,.07)';
- box.append(el('h3','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')'));
+ const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open;
+ box.style.cssText='border:1px solid #d59b46;border-radius:12px;padding:12px;margin:12px 0;background:rgba(213,155,70,.07)';
+ const summary=el('summary','PRIORIDAD 0 — PENDIENTE DE PLANIFICACIÓN ('+p0.length+')');summary.style.cssText='cursor:pointer;font-size:15px;font-weight:800;line-height:1.5;overflow-wrap:anywhere';
+ box.append(summary);
  box.append(el('p','No autorizadas para fabricar. No forman parte de la cola de ejecución.'));
  if(!p0.length)box.append(el('p','No hay órdenes pendientes de planificación.'));
  for(const o of p0){
@@ -73,7 +75,7 @@ function draw(){
  messages.append(el('h3','Avisos Dirección ↔ Taller ('+incoming.filter(x=>!x.readAtMs).length+' sin leer)'));
  messages.append(el('p',ready?'Sincronización de avisos conectada':('Avisos no disponibles'+(lastError?' · '+lastError:''))));
  if(!incoming.length)messages.append(metadata('No hay avisos recibidos pendientes.'));
- const history=el('details');history.open=!!root.querySelector('details')?.open;history.append(el('summary','Historial de avisos ('+events.length+')'));
+ const history=el('details');history.id='ldhPlanningHistoryDetails';history.open=!!root.querySelector('#ldhPlanningHistoryDetails')?.open;history.append(el('summary','Historial de avisos ('+events.length+')'));
  for(const item of events.filter(x=>x.sender===role||x.recipient===role).sort((a,b)=>b.createdAtMs-a.createdAtMs)){
   const row=el('div');row.style.cssText='padding:8px 0;border-top:1px solid #8885';
   const route=item.sender==='direccion'?'DIRECCIÓN → TALLER':'TALLER → DIRECCIÓN';
