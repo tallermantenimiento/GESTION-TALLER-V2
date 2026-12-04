@@ -1,9 +1,9 @@
-/* LDH OT planning R3 - visible grouped order picker; same work_orders database, separate event stream. */
+/* LDH OT planning R4 - send alerts directly from original order rows; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
 const isP0=o=>o&&o.status===P0;
-let ctx=null,events=[],ready=false,role='',selected='',lastError='';
+let ctx=null,events=[],ready=false,role='',lastError='';
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n};
 const fmt=v=>v?new Date(v).toLocaleString('es-ES'):'—';
 const orders=()=>window.WorkOrders?.orders||[];
@@ -13,60 +13,10 @@ const eventDescription=item=>clean(item.orderDescription)||clean(orders().find(o
 const eventCompany=item=>clean(item.companyName)||clean(orders().find(o=>o.id===item.orderId)?.companyName);
 const heading=(text)=>{const n=el('strong',text);n.style.cssText='display:block;font-size:16px;line-height:1.4;overflow-wrap:anywhere;white-space:pre-wrap';return n};
 const metadata=(text)=>{const n=el('div',text);n.style.cssText='font-size:12px;opacity:.82;line-height:1.5;overflow-wrap:anywhere';return n};
-const priority=o=>{const n=Number(o?.priority);return Number.isFinite(n)&&n>=1?n:Number.MAX_SAFE_INTEGER};
 const byReference=(a,b)=>clean(a.reference).localeCompare(clean(b.reference),'es',{numeric:true});
-const activeOrders=rows=>rows.filter(o=>o&&o.status==='pending'&&!o.cancellationPendingV1&&o.cancellationRequestV1?.status!=='pending').sort((a,b)=>priority(a)-priority(b)||byReference(a,b));
 const planningOrders=rows=>rows.filter(isP0).sort((a,b)=>Number(a.createdAtMs||0)-Number(b.createdAtMs||0)||byReference(a,b));
 const deliveryLabel=o=>{const raw=clean(o?.deliveryDate);const match=/^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);return raw?'Entrega: '+(match?match[3]+'/'+match[2]+'/'+match[1]:raw):'Sin fecha'};
 const orderMetadata=o=>[o.reference,o.companyName,o.quantity!=null?o.quantity+' uds.':null,deliveryLabel(o)].filter(Boolean).join(' · ');
-function makeOrderPicker(root){
- const pending=planningOrders(orders()),active=activeOrders(orders());
- const eligible=[...pending,...active];
- if(!eligible.some(o=>o.id===selected))selected='';
- const old=root.querySelector('[data-ldh-order-picker-scroll]');
- const previousScroll=old?.scrollTop||0;
- const focused=document.activeElement?.getAttribute('data-ldh-order-option');
- const panel=el('div');panel.style.cssText='margin:10px 0 14px';
- const title=el('h4','Selecciona la orden de trabajo para enviar un aviso');title.style.cssText='margin:0 0 8px;font-size:15px';panel.append(title);
- const list=el('div');list.dataset.ldhOrderPickerScroll='1';list.style.cssText='display:flex;flex-direction:column;gap:12px;max-height:460px;overflow:auto;overscroll-behavior:contain;padding:2px 5px 5px 2px';
- const optionButtons=[];
- const footer=el('div');footer.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px';
- const summary=metadata('Selecciona una OT de la lista');
- const sendButton=button('Enviar aviso',()=>{if(eligible.some(o=>o.id===selected))send(selected)});
- function reflectSelection(){
-  for(const entry of optionButtons){
-   const on=entry.id===selected;
-   entry.button.setAttribute('aria-pressed',String(on));
-   entry.button.style.borderColor=on?'#38bdf8':entry.p0?'#d59b46':'#64748b';
-   entry.button.style.background=on?'rgba(56,189,248,.15)':entry.p0?'rgba(213,155,70,.09)':'rgba(100,116,139,.07)';
-   entry.button.style.boxShadow=on?'inset 4px 0 0 #38bdf8':'none';
-  }
-  const picked=eligible.find(o=>o.id===selected);
-  summary.textContent=picked?'Seleccionada: '+description(picked)+' · '+clean(picked.reference):'Selecciona una OT de la lista';
-  sendButton.disabled=!picked||!ready;
- }
- function group(rows,p0){
-  const g=el('section');g.style.cssText='padding:9px;border:1px solid '+(p0?'#d59b46':'#64748b')+';border-radius:10px';
-  const h=el('h5',(p0?'PRIORIDAD 0 · PENDIENTES DE PLANIFICACIÓN':'ÓRDENES ACTIVAS · POR PRIORIDAD')+' ('+rows.length+')');h.style.cssText='font-size:12px;letter-spacing:.035em;margin:0 0 8px';if(p0)h.style.color='#b77a21';g.append(h);
-  if(!rows.length){g.append(metadata(p0?'No hay OT pendientes de planificación.':'No hay órdenes activas.'));return g}
-  const items=el('div');items.style.cssText='display:flex;flex-direction:column;gap:6px';
-  for(const o of rows){
-   const b=el('button');b.type='button';b.dataset.ldhOrderOption=String(o.id);b.style.cssText='display:flex;align-items:center;gap:12px;width:100%;text-align:left;color:inherit;font:inherit;cursor:pointer;border:1px solid;border-radius:9px;padding:10px;min-width:0';
-   const mark=el('span',p0?'P0':priority(o)===Number.MAX_SAFE_INTEGER?'—':'P'+priority(o));mark.style.cssText='flex:0 0 auto;min-width:46px;padding:7px 6px;border:1px solid '+(p0?'#d59b46':'#64748b')+';border-radius:7px;text-align:center;font-size:17px;font-weight:800;line-height:1.15;background:'+(p0?'rgba(213,155,70,.18)':'rgba(100,116,139,.15)');
-   const identity=el('span');identity.style.cssText='display:block;flex:1;min-width:0';
-   identity.append(heading(description(o)),metadata(orderMetadata(o)));
-   if(p0)identity.append(metadata('Pendiente de planificación'));
-   b.append(mark,identity);
-   b.addEventListener('click',()=>{selected=o.id;reflectSelection()});
-   optionButtons.push({id:o.id,button:b,p0});items.append(b);
-  }
-  g.append(items);return g;
- }
- list.append(group(pending,true),group(active,false));
- footer.append(summary,sendButton);panel.append(list,footer);
- reflectSelection();
- return {panel,restore(){list.scrollTop=previousScroll;if(focused){const entry=optionButtons.find(x=>String(x.id)===focused);entry?.button.focus({preventScroll:true})}}};
-}
 const button=(text,fn)=>{const b=el('button',text,'wo-small-btn');b.type='button';b.addEventListener('click',fn);return b};
 function event(kind,order,detail){
   if(!ctx||!ctx.auth.currentUser)throw Error('Conexión de avisos no disponible');
@@ -86,10 +36,11 @@ async function publishOptional(row,previous){
  catch(e){console.warn('[LDH] Aviso adicional no guardado; la OT conserva el guardado original',e);}
 }
 async function send(orderId){
- const order=orders().find(o=>o.id===orderId);if(!order)return;
+ const order=orders().find(o=>String(o.id)===String(orderId));
+ if(!order||(!isP0(order)&&order.status!=='pending')){alert('La orden ya no está disponible. Actualiza el listado.');return;}
+ if(!ready||!ctx?.auth?.currentUser){alert('Avisos sin conexión. No se ha enviado nada.');return;}
  const value=prompt('Aviso para '+(role==='direccion'?'Taller':'Dirección')+' · '+description(order)+'\n'+order.reference+' · '+order.companyName);
  if(!value||!value.trim())return;
- if(!ready){alert('Avisos sin conexión. No se ha enviado nada.');return}
  try{const item=event('message',order,value.trim());await ctx.setDoc(ctx.doc(ctx.col,item.id),{...item,createdAt:ctx.serverTimestamp()});}
  catch(e){alert('No se pudo enviar el aviso: '+e.message)}
 }
@@ -114,14 +65,14 @@ function draw(){
    row.append(button('Editar',()=>window.WorkOrders.openEdit(o.id)));
    row.append(button('Activar / planificar',()=>window.WorkOrders.openPlanningActivation(o.id)));
   }
-  row.append(button('Aviso',()=>send(o.id)));
+  row.append(button(role==='direccion'?'Avisar a Taller':'Avisar a Dirección',()=>send(o.id)));
   box.append(row);
  }
  const messages=el('section');messages.style.cssText='border:1px solid #64748b;border-radius:12px;padding:12px;margin:12px 0';
  const incoming=events.filter(x=>x.recipient===role&&!x.dismissedAtMs);
  messages.append(el('h3','Avisos Dirección ↔ Taller ('+incoming.filter(x=>!x.readAtMs).length+' sin leer)'));
  messages.append(el('p',ready?'Sincronización de avisos conectada':('Avisos no disponibles'+(lastError?' · '+lastError:''))));
- const picker=makeOrderPicker(root);messages.append(picker.panel);
+ if(!incoming.length)messages.append(metadata('No hay avisos recibidos pendientes.'));
  const history=el('details');history.open=!!root.querySelector('details')?.open;history.append(el('summary','Historial de avisos ('+events.length+')'));
  for(const item of events.filter(x=>x.sender===role||x.recipient===role).sort((a,b)=>b.createdAtMs-a.createdAtMs)){
   const row=el('div');row.style.cssText='padding:8px 0;border-top:1px solid #8885';
@@ -132,12 +83,12 @@ function draw(){
   if(item.recipient===role&&!item.dismissedAtMs){if(!item.readAtMs)row.append(button('Marcar leído',()=>mark(item,false)));row.append(button('Quitar aviso',()=>mark(item,true)));messages.append(row)}
   const copy=el('div');copy.style.cssText='padding:8px 0;border-top:1px solid #8885';copy.append(heading(eventDescription(item)),metadata([item.reference,eventCompany(item),route,fmt(item.createdAtMs)].filter(Boolean).join(' · ')),el('div',item.detail),metadata(item.readAtMs?'Leído '+fmt(item.readAtMs):'Sin leer'));history.append(copy);
  }
- messages.append(history);root.replaceChildren(box,messages);picker.restore();
+ messages.append(history);root.replaceChildren(box,messages);
 }
 function mount(args){
  if(ctx)return;ctx=args;role=args.role;
  args.onSnapshot(args.col,snap=>{events=snap.docs.map(d=>({id:d.id,...d.data()}));ready=true;lastError='';draw()},err=>{ready=false;lastError=err.message;draw()});
  draw();
 }
-window.LDHOTPlanning={P0,isP0,eventForSave,publishOptional,mount,draw};
+window.LDHOTPlanning={P0,isP0,eventForSave,publishOptional,mount,draw,send};
 })();
