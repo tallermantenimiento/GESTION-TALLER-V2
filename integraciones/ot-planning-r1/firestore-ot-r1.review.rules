@@ -1,0 +1,117 @@
+rules_version = '2';
+// CANDIDATO DE PRUEBA EXCLUSIVAMENTE. No sustituir las reglas desplegadas.
+// Integrar estas restricciones en las reglas reales y probar todos los módulos.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function member() {
+      return request.auth != null && request.auth.token.ldhRole in ['direction','workshop','admin']
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+    function direction() { return member() && request.auth.token.ldhRole in ['direction','admin']; }
+    function workshop() { return member() && request.auth.token.ldhRole in ['workshop','admin']; }
+    function enabled() {
+      let c = get(/databases/$(database)/documents/taller_data/work_orders/ot_config_v1/security).data;
+      return c.version == 1 && c.enabled == true;
+    }
+    function p0(d) { return d.get('status','') == 'planning'; }
+    function active(d) { return d.get('status','') == 'pending' && d.get('archivedV2',false) == false && d.get('cancellationPendingV1',false) == false; }
+    function safeP0(d) {
+      return p0(d) && d.priority == 0 && d.inProgress == false && d.startedAtMs == 0
+        && d.workflowStateV2 == '' && d.workflowState == ''
+        && d.phaseFlowV2 == {'fabricacion':0,'pintura':0,'almacen':0,'entregado':0}
+        && d.planningV1.activatedAtMs == 0 && d.planningV1.activatedByUid == '';
+    }
+    function orderBefore(id) { return get(/databases/$(database)/documents/taller_data/work_orders/orders/$(id)).data; }
+    function orderAfter(id) { return getAfter(/databases/$(database)/documents/taller_data/work_orders/orders/$(id)).data; }
+    function eventAfter(id) { return getAfter(/databases/$(database)/documents/taller_data/work_orders/ot_events_v1/$(id)).data; }
+    function samePlanningOrigin() {
+      return request.resource.data.planningV1.createdByUid == resource.data.planningV1.createdByUid
+        && request.resource.data.planningV1.createdAtMs == resource.data.planningV1.createdAtMs;
+    }
+    function planningEdit() {
+      return safeP0(request.resource.data) && samePlanningOrigin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'identification','workIdentification','workLabel','displayReference','display_ref','description','companyId','companyName','quantity','material','ral','ironType','primer','deliveryDate','planningV1','updatedAt','updatedAtMs']);
+    }
+    function activation(id) {
+      let d=request.resource.data;
+      let e=eventAfter(d.planningV1.activationEventId);
+      return d.status == 'pending' && d.priority is int && d.priority > 0
+        && d.deliveryDate is string && d.deliveryDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && samePlanningOrigin() && d.planningV1.activatedAtMs > 0 && d.planningV1.activatedByUid == request.auth.uid
+        && d.diff(resource.data).affectedKeys().hasOnly(['status','priority','deliveryDate','planningV1','updatedAt','updatedAtMs'])
+        && e.type == 'planning_activated' && e.orderId == id && e.authorUid == request.auth.uid && e.previousPriority == 0 && e.newPriority == d.priority;
+    }
+    match /taller_data/work_orders {
+      allow read: if member();
+      // La regla real del documento contador deberá conservar sus controles actuales.
+      allow create,update: if member();
+      match /orders/{id} {
+        allow read: if member();
+        allow create: if (workshop() && !p0(request.resource.data) && !request.resource.data.keys().hasAny(['planningV1']))
+          || (direction() && enabled() && safeP0(request.resource.data)
+            && request.resource.data.planningV1.createdByUid == request.auth.uid
+            && eventAfter('created_'+id).type == 'planning_created' && eventAfter('created_'+id).orderId == id);
+        allow update: if (p0(resource.data) && direction() && enabled() && (planningEdit() || activation(id)))
+          || (!p0(resource.data) && !p0(request.resource.data)
+            && request.resource.data.get('planningV1',null) == resource.data.get('planningV1',null)
+            && (workshop() || (direction() && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'priority','deliveryDate','companyId','companyName','quantity','description','material','ral','ironType','primer','updatedAt','updatedAtMs','cancellationRequestV1','cancellationPendingV1','archivedV2','archivedAtMs','completedDate','completedAtMs','status'])
+              && (request.resource.data.status == resource.data.status
+                || (request.resource.data.status == 'completed' && resource.data.get('workflowStateV2','') in ['finished','cancelled'])))));
+        allow delete: if workshop() && !p0(resource.data);
+      }
+      match /ot_config_v1/{name} {
+        allow read: if member();
+        allow write: if false; // Solo Admin SDK / consola autorizada.
+      }
+      match /ot_events_v1/{eventId} {
+        function common() {
+          let d=request.resource.data;
+          return member() && enabled() && d.id == eventId && d.authorUid == request.auth.uid
+            && d.readBy is map && d.readBy.size() == 0 && d.createdAt == request.time && d.createdAtMs is int
+            && d.reference == orderAfter(d.orderId).reference;
+        }
+        function validEvent() {
+          let d=request.resource.data;
+          let o=orderAfter(d.orderId);
+          return (direction() && d.sender == 'direction' && d.target == 'workshop'
+            && ((d.type == 'planning_created' && p0(o) && o.planningV1.createdByUid == request.auth.uid && eventId == 'created_'+d.orderId)
+              || (d.type == 'planning_activated' && o.status == 'pending' && o.planningV1.activationEventId == eventId && d.previousPriority == 0 && d.newPriority == o.priority)
+              || (d.type == 'priority_changed' && d.previousPriority == orderBefore(d.orderId).priority && d.newPriority == o.priority && d.previousPriority != d.newPriority)
+              || (d.type == 'delivery_date_changed' && d.previousDate == orderBefore(d.orderId).get('deliveryDate','') && d.newDate == o.deliveryDate && d.previousDate != d.newDate)
+              || (d.type == 'direction_message' && (p0(o)||active(o)) && d.message is string && d.message.size() > 0 && d.message.size() <= 4000)))
+            || (workshop() && d.sender == 'workshop' && d.target == 'direction' && d.type == 'workshop_message'
+              && (p0(o)||active(o)) && d.message is string && d.message.size() > 0 && d.message.size() <= 4000);
+        }
+        allow read: if member();
+        allow create: if common() && validEvent();
+        allow update: if member() && enabled() && resource.data.type in ['direction_message','workshop_message']
+          && resource.data.authorUid != request.auth.uid && (request.auth.token.ldhRole == resource.data.target || request.auth.token.ldhRole == 'admin')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy'])
+          && request.resource.data.readBy.diff(resource.data.readBy).affectedKeys().hasOnly([request.auth.uid])
+          && !resource.data.readBy.keys().hasAny([request.auth.uid])
+          && request.resource.data.readBy[request.auth.uid] is int;
+        allow delete: if false;
+      }
+      match /ot_operations_v1/{op} {
+        allow read: if direction();
+        allow create: if direction() && enabled() && request.resource.data.authorUid == request.auth.uid;
+        allow update,delete: if false;
+      }
+      match /alert_profiles_v1/{uid}/receipts/{receipt} {
+        function own() { return member() && request.auth.uid == uid; }
+        function valid() { return request.resource.data.keys().hasOnly(['alertId','readAtMs','deletedAtMs'])
+          && request.resource.data.alertId is string && request.resource.data.readAtMs is int
+          && request.resource.data.get('deletedAtMs',0) is int; }
+        allow read: if own();
+        allow create: if own() && enabled() && valid();
+        allow update: if own() && enabled() && valid() && request.resource.data.alertId == resource.data.alertId
+          && request.resource.data.get('deletedAtMs',0) >= resource.data.get('deletedAtMs',0);
+        allow delete: if false;
+      }
+      match /notifications/{id} { allow read,create,update,delete: if member(); }
+      match /deleted/{id} { allow read: if member(); allow write: if workshop(); }
+    }
+  }
+}
