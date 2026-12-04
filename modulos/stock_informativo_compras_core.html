@@ -2982,7 +2982,7 @@ ensureAutomaticAccess();
             newOrderNotice ? 'wo-new-order-row' : ''
           ].filter(Boolean).join(' ');
           return `<tr${rowClasses ? ` class="${rowClasses}"` : ''}>
-            <td><select class="wo-priority" aria-label="Elegir orden de ejecución de ${esc(o.reference)}" title="Seleccionar posición" onchange="WorkOrders.changePriority('${esc(o.id)}',this)"><option value="0" style="color:#92400e;font-weight:bold"${this.canDeferPlanning(o)?'':' disabled'}>0 — Pasar a pendiente de planificación</option>${Array.from({length:rows.length},(_,position)=>`<option value="${position+1}"${Number(o.priority)===position+1?' selected':''}>${position+1}</option>`).join('')}</select></td>
+            <td><select class="wo-priority" aria-label="Elegir orden de ejecución de ${esc(o.reference)}" title="Seleccionar posición" onchange="WorkOrders.changePriority('${esc(o.id)}',this)"><option value="0" style="color:#92400e;font-weight:bold"${this.canDeferPlanning(o)?'':' disabled'}>0 — ${this.canDeferPlanning(o)?'Pasar a pendiente de planificación':'No disponible · actividad de taller'}</option>${Array.from({length:rows.length},(_,position)=>`<option value="${position+1}"${Number(o.priority)===position+1?' selected':''}>${position+1}</option>`).join('')}</select></td>
             <td class="wo-reference">${esc(o.reference)}${workflow.label?`<span class="wo-workflow-pill ${workflow.pillClass}"><span class="wo-workflow-dot"></span>${esc(workflow.label)}</span>`:''}${o.operationalNoticeV1?`<span class="wo-operational-notice-pill">⚠ AVISO · ${esc(o.operationalNoticeV1)}</span>`:''}${phasePills(o)}${newOrderNotice?'<span class="wo-new-order-pill">＋ NUEVA ORDEN</span>':''}<div style="margin-top:7px;white-space:normal"><button type="button" class="wo-small-btn" style="font-family:system-ui,sans-serif;font-size:12px;white-space:nowrap" data-ldh-send-notice="${esc(o.id)}" onclick="window.LDHOTPlanning?.send(this.dataset.ldhSendNotice)">Avisar a Taller</button></div><div data-ldh-order-notes="${esc(o.id)}" style="white-space:normal;max-width:290px;min-width:135px"></div></td>
             <td>${esc(fmtDate(o.entryDate))}</td>
             <td>${esc(fmtDate(o.deliveryDate))}</td>
@@ -3133,7 +3133,7 @@ ensureAutomaticAccess();
     },
     normalizePlanningOrder(raw){return normalizeOrder(raw);},
     canDeferPlanning(order){
-      return !!(order&&order.status==='pending'&&!order.archivedV2&&!order.cancellationPendingV1&&!normalizeCancellationRequest(order.cancellationRequestV1)&&!order.inProgress&&!order.startedAtMs&&['','queued'].includes(normalizeWorkflowState(order))&&!Object.values(phaseFlow(order)).some(v=>v>0));
+      return !!(order&&order.status==='pending'&&!order.archivedV2&&!order.cancellationPendingV1&&!normalizeCancellationRequest(order.cancellationRequestV1)&&!order.inProgress&&!order.startedAtMs&&!order.completedAtMs&&!order.directPaintV1?.active&&normalizeWorkflowState(order)===''&&!Object.values(phaseFlow(order)).some(v=>v>0)&&!(order.workflowHistoryV2||[]).some(h=>String(h?.state||h?.workflowState||'').trim()!=='')&&!(order.compositeV1?.parts||[]).some(p=>Number(p.openedAtMs)>0||Number(p.inPreparationAtMs)>0||!!String(p.prepStatus||'').trim()));
     },
     async deferPlanning(id,input,editedRow=null){
       const order=this.orders.find(o=>o.id===id);
@@ -3818,7 +3818,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
             const docs=await Promise.all(refs.map(ref=>tx.get(ref)));
             const rows=docs.filter(d=>d.exists()).map(d=>({ref:d.ref,raw:d.data(),order:window.WorkOrders.normalizePlanningOrder({...d.data(),id:d.id})}));
             const target=rows.find(x=>x.order.id===order.id);
-            if(!target||!window.WorkOrders.canDeferPlanning(target.order)||Number(target.order.updatedAtMs)!==Number(order.updatedAtMs))throw Error('La orden ha cambiado. Actualiza y vuelve a comprobar su estado.');
+            if(!target||!window.WorkOrders.canDeferPlanning({...target.order,directPaintV1:target.raw.directPaintV1,startedAtMs:target.raw.startedAtMs||target.order.startedAtMs})||Number(target.order.updatedAtMs)!==Number(order.updatedAtMs))throw Error('La orden ha cambiado. Actualiza y vuelve a comprobar su estado.');
             const now=Date.now();
             const edits=editedRow?Object.fromEntries(['companyId','companyName','quantity','material','description','ironType','primer','ral'].map(k=>[k,editedRow[k]])):{};
             tx.set(target.ref,{...edits,status:'planning_pending',priority:0,deliveryDate:'',updatedAtMs:now,updatedAt:serverTimestamp()},{merge:true});
@@ -5415,7 +5415,12 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
     ['#ldhIronDepartmentView .wo-new-btn','Inicio del flujo de trabajo','Aquí comienza el flujo de una nueva orden de trabajo. Crea el pedido indicando empresa, cantidad, descripción, acabados y fecha prevista. Después podrá continuar por Cálculo → Preparación → Fabricación → Pintura → Almacén hasta su finalización.'],
     ['.wo-new-btn','Nueva orden de trabajo','Abre el formulario para crear una nueva orden en el departamento activo.'],
     ['.wo-operational-notice-pill','Aviso operativo','Añade una circunstancia especial o información temporal sobre este trabajo. El aviso puede convivir con cualquier estado y no modifica cantidades, materiales ni el flujo de la orden. Ej.: “Falta la chapa”, “Pendiente de medidas” o “Cliente no disponible”.'],
-    ['.wo-priority','Orden de ejecución','Define la posición de este trabajo dentro de la cola. El número 1 corresponde a la prioridad más alta.'],
+    ['.wo-priority','Orden de ejecución','El 1 es la primera posición. El 0 devuelve una OT sin actividad de taller a pendiente de planificación; queda bloqueado si ha iniciado alguna fase.'],
+    ['#ldhPlanningP0Details > summary','Prioridad 0','Órdenes pendientes de planificación, sin fecha obligatoria y no autorizadas para fabricar. Pulsa para desplegarlas.'],
+    ['#ldhPriorityHint','Fecha y prioridad','La prioridad 0 no requiere fecha de entrega. Una orden activa sí.'],
+    ['#ldhPlanningNewAlerts','Nuevos avisos','Abre los avisos pendientes de lectura enviados por Taller.'],
+    ['#ldhPlanningHistoryDetails > summary','Historial de avisos','Consulta los avisos intercambiados con Taller.'],
+    ['#ldhExecutionBanner','Cola activa','Órdenes con prioridad superior a cero. La prioridad determina su posición de ejecución.'],
     ['.wo-new-order-pill','Nueva orden','Indica que esta orden es nueva y todavía tiene un aviso pendiente de lectura.'],
     ['.ldh-info-composite-pill','Pedido compuesto','Indica que esta orden contiene varias partidas técnicas vinculadas a la misma solicitud.'],
     ['#woHistoryCompany','Filtrar por empresa','Limita el histórico a los trabajos de la empresa seleccionada.'],
@@ -5427,7 +5432,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
     ['#woReference','Referencia automática','Identificador único de la orden. Se genera automáticamente y acompaña al trabajo durante todo el proceso.'],
     ['#woCompany','Empresa receptora','Empresa a la que se asigna esta orden de trabajo.'],
     ['#woQuantity','Cantidad a fabricar','Número total de unidades solicitadas en la orden.'],
-    ['#woPriority','Orden de ejecución','Posición inicial del trabajo en la cola de prioridades. El 1 es el primero.'],
+    ['#woPriority','Orden de ejecución','Selecciona una prioridad. Por defecto se propone la última posición libre; el 0 deja la OT pendiente de planificación y sin fecha obligatoria.'],
     ['#woDescription','Descripción del trabajo','Explica qué trabajo debe realizarse. Conviene incluir aquí la información necesaria para identificarlo con claridad.'],
     ['#woIronType','Tipo de hierro','Indica si el trabajo se realiza con hierro negro o galvanizado.'],
     ['#woRal','Lacado RAL','Indica el código RAL del acabado cuando corresponda.'],
@@ -5448,6 +5453,13 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
     const btn=el.closest('button');
     if(!btn || btn===toggle) return null;
     const txt=textOf(btn).toLowerCase();
+    if(txt.includes('activar / planificar')) return ['Activar / planificar','Asigna fecha de entrega y prioridad positiva a una OT pendiente de planificación.'];
+    if(txt.includes('avisar a taller')) return ['Avisar a Taller','Envía instrucciones asociadas a esta OT; permanecen visibles en su fila.'];
+    if(txt.includes('marcar leído')||txt.includes('marcar leido')) return ['Marcar leído','Confirma que has leído el aviso recibido.'];
+    if(txt.includes('quitar del buzón')||txt.includes('quitar del buzon')) return ['Quitar del buzón','Retira el aviso de tu buzón sin eliminarlo de la orden.'];
+    if(txt.includes('eliminar aviso')) return ['Eliminar aviso','Retira un aviso propio de ambas partes, conservando el registro histórico.'];
+    if(txt.includes('solicitar anulación')) return ['Solicitar anulación','Envía a Central LDH la solicitud; la OT solo se elimina tras aprobación.'];
+    if(txt==='volver') return ['Volver','Cierra la confirmación sin enviar la solicitud.'];
     if(txt.includes('confirmar lectura')) return ['Confirmar lectura','Marca este aviso como revisado y lo retira del centro de notificaciones.'];
     if(txt.includes('archivar')) return ['Archivar','Mueve una orden terminada o anulada al Histórico. No borra la orden.'];
     if(txt.includes('imprimir orden')) return ['Imprimir orden','Guarda los datos actuales de la orden y abre su hoja de impresión.'];
