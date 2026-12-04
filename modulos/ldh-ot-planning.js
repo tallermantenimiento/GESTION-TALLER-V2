@@ -1,4 +1,4 @@
-/* LDH OT planning R19 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
+/* LDH OT planning R20 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -139,7 +139,7 @@ function refreshNotes(){
 function draw(){
  updateHeader();
  const root=document.getElementById('woPlanningR1');if(!root)return;
- const p0=planningOrders(orders());
+ const p0=planningOrders(orders()).filter(o=>role!=='direccion'||(!o.cancellationPendingV1&&o.cancellationRequestV1?.status!=='pending'));
  const box=el('details');box.id='ldhPlanningP0Details';box.open=!!root.querySelector('#ldhPlanningP0Details')?.open;
  box.style.cssText='border:2px solid #d97706;border-radius:12px;padding:12px;margin:16px 0;background:#fffbeb;color:#78350f';
  const p0Unread=p0.reduce((n,o)=>n+notesFor(o.id).filter(item=>item.recipient===role&&!item.readAtMs).length,0);
@@ -157,8 +157,10 @@ function draw(){
   if(role==='direccion'){
    row.append(button('Editar',()=>window.WorkOrders.openEdit(o.id)));
    row.append(button('Activar / planificar',()=>window.WorkOrders.openPlanningActivation(o.id)));
+   const cancel=button('Anular',()=>window.WorkOrders.cancelOrder(o.id));cancel.style.cssText+=';color:#991b1b;border:1px solid #dc2626;background:#fef2f2';row.append(cancel);
   }
   if(role==='taller'){
+   if(o.cancellationPendingV1||o.cancellationRequestV1?.status==='pending'){identity.append(metadata('ANULACIÓN PENDIENTE · Dirección ha solicitado anular esta OT'));box.append(row);continue;}
    row.append(button('Editar / configurar',()=>window.WorkOrders.openEdit(o.id)));
    const remove=button('Eliminar OT',()=>window.WorkOrders.approveCancellation(o.id));remove.style.cssText+=';color:#991b1b;border:1px solid #dc2626;background:#fef2f2';row.append(remove);
    if(o.compositeV1?.parts?.length>=2)row.append(button('Partidas ('+o.compositeV1.parts.length+')',()=>window.LDH_CompositeAgendaV1?.open(o.id)));
