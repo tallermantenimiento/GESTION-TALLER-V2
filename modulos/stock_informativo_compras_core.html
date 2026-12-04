@@ -691,6 +691,7 @@ body.ldh-help-active [data-ldh-helpable="1"]{cursor:help!important}
     </div>
 
     <div id="woOrdersPanel" class="wo-panel">
+      <div id="woPlanningR1"></div>
       <div class="wo-table-wrap">
         <table class="wo-table">
           <thead>
@@ -775,7 +776,7 @@ body.ldh-help-active [data-ldh-helpable="1"]{cursor:help!important}
           </div>
           <div class="wo-field">
             <label>Fecha de entrega <span class="wo-required">*</span></label>
-            <input type="date" id="woDeliveryDate" required>
+            <input type="date" id="woDeliveryDate">
           </div>
           <div class="wo-field">
             <label>Referencia automática</label>
@@ -794,7 +795,7 @@ body.ldh-help-active [data-ldh-helpable="1"]{cursor:help!important}
           </div>
           <div class="wo-field">
             <label>Orden de ejecución <span class="wo-required">*</span></label>
-            <input type="number" id="woPriority" min="1" step="1" value="1" required>
+            <input type="number" id="woPriority" min="0" step="1" value="0" required>
           </div>
 
           <div class="wo-field w12">
@@ -2339,6 +2340,7 @@ ensureAutomaticAccess();
    */
   function normalizeWorkflowState(raw){
     const o = raw && typeof raw === 'object' ? raw : {};
+    if(o.status === 'planning_pending') return '';
     const value = normText(o.workflowStateV2 || o.workflowState || o.workState || o.orderState)
       .toLocaleLowerCase('es')
       .replace(/[\s-]+/g,'_');
@@ -2493,7 +2495,7 @@ ensureAutomaticAccess();
       // V53: aviso operativo creado en Agenda; es informativo y compatible con cualquier estado.
       operationalNoticeV1: normText(o.operationalNoticeV1 || o.operationalNotice || o.avisoOperativo || o.aviso),
       operationalNoticeUpdatedAtMs: Number(o.operationalNoticeUpdatedAtMs || o.avisoUpdatedAtMs)||0,
-      priority: Math.max(1, Math.round(Number(o.priority)||1)),
+      priority: o.status === 'planning_pending' ? 0 : Math.max(1, Math.round(Number(o.priority)||1)),
       status: normText(o.status) || 'pending',
       workflowState,
       inProgress: ['fabrication','painting'].includes(workflowState),
@@ -2916,6 +2918,10 @@ ensureAutomaticAccess();
     },
 
     resequencePending(movingOrder,desiredPosition){
+      if(movingOrder.status==='planning_pending'){
+        movingOrder.priority=0;movingOrder.updatedAtMs=Date.now();
+        this.orders=[...this.orders.filter(o=>o.id!==movingOrder.id),movingOrder];return [movingOrder];
+      }
       // Las ordenes con anulacion pendiente se conservan en datos, pero NO participan
       // en la cola visible ni pueden provocar huecos al mover prioridades.
       const isHiddenCancellation = order=>!!normalizeCancellationRequest(order?.cancellationRequestV1);
@@ -2941,7 +2947,7 @@ ensureAutomaticAccess();
         }
       });
       this.orders = [
-        ...this.orders.filter(o=>o.status !== 'pending'),
+        ...this.orders.filter(o=>o.status !== 'pending' && o.id !== movingOrder.id),
         ...hiddenPending,
         ...pending
       ];
@@ -2986,6 +2992,7 @@ ensureAutomaticAccess();
         }).join('');
       }
       this.renderHistory();
+      window.LDHOTPlanning?.draw();
     },
 
     renderHistory(){
@@ -3078,16 +3085,20 @@ ensureAutomaticAccess();
     },
 
     openNew(){
+      this.planningActivationId='';
       const entry = todayISO();
       document.getElementById('woEditId').value = '';
       document.getElementById('woModalTitle').textContent = 'Nueva orden de trabajo';
       document.getElementById('woEntryDate').value = entry;
-      document.getElementById('woDeliveryDate').value = entry;
+      document.getElementById('woDeliveryDate').value = '';
+      document.getElementById('woDeliveryDate').required=false;
       document.getElementById('woReference').value = this.previewReference(entry);
       document.getElementById('woQuantity').value = '1';
       const nextPosition = this.sortedPending().length + 1;
       document.getElementById('woPriority').max = String(nextPosition);
-      document.getElementById('woPriority').value = String(nextPosition);
+      document.getElementById('woPriority').value = '0';
+      document.getElementById('woPriority').readOnly=true;
+      document.getElementById('woPriority').min='0';
       document.getElementById('woMaterial').value = '';
       document.getElementById('woDescription').value = '';
       document.getElementById('woIronType').value = 'negro';
@@ -3098,7 +3109,15 @@ ensureAutomaticAccess();
       this.openModal();
     },
 
+    openPlanningActivation(id){
+      const o=this.orders.find(x=>x.id===id&&x.status==='planning_pending');if(!o)return;
+      this.openEdit(id);this.planningActivationId=id;
+      document.getElementById('woModalTitle').textContent='Activar orden · fecha y prioridad obligatorias';
+      const p=document.getElementById('woPriority');p.readOnly=false;p.min='1';p.max=String(this.sortedPending().length+1);p.value=p.max;
+      document.getElementById('woDeliveryDate').required=true;
+    },
     openEdit(id){
+      this.planningActivationId='';
       const o = this.orders.find(x=>x.id===id);
       if(!o) return;
       document.getElementById('woEditId').value = o.id;
@@ -3111,6 +3130,9 @@ ensureAutomaticAccess();
       document.getElementById('woQuantity').value = String(o.quantity);
       document.getElementById('woPriority').max = String(Math.max(1,this.sortedPending().length));
       document.getElementById('woPriority').value = String(o.priority);
+      document.getElementById('woPriority').readOnly=o.status==='planning_pending';
+      document.getElementById('woPriority').min=o.status==='planning_pending'?'0':'1';
+      document.getElementById('woDeliveryDate').required=o.status!=='planning_pending';
       document.getElementById('woMaterial').value = o.material;
       document.getElementById('woDescription').value = o.description;
       document.getElementById('woIronType').value = o.ironType;
@@ -3135,6 +3157,9 @@ ensureAutomaticAccess();
     collectForm(){
       const companySelect = document.getElementById('woCompany');
       const companyOption = companySelect?.selectedOptions?.[0];
+      const editId=normText(document.getElementById('woEditId').value);
+      const old=this.orders.find(o=>o.id===editId);
+      const planning=!old || (old.status==='planning_pending'&&this.planningActivationId!==editId);
       const row = normalizeOrder({
         id:normText(document.getElementById('woEditId').value) || uid(),
         reference:normText(document.getElementById('woReference').value),
@@ -3143,13 +3168,13 @@ ensureAutomaticAccess();
         companyId:normText(companySelect?.value),
         companyName:normText(companyOption?.dataset?.name || companyOption?.textContent),
         quantity:Number(document.getElementById('woQuantity').value),
-        priority:Number(document.getElementById('woPriority').value),
+        priority:planning?0:Number(document.getElementById('woPriority').value),
         material:normText(document.getElementById('woMaterial').value),
         description:normText(document.getElementById('woDescription').value),
         ironType:document.getElementById('woIronType').value,
         primer:document.getElementById('woPrimer').checked,
         ral:normText(document.getElementById('woRal').value),
-        status:'pending',
+        status:planning?'planning_pending':'pending',
         createdBy:'direccion'
       });
       const existing = this.orders.find(o=>o.id===row.id);
@@ -3176,7 +3201,7 @@ ensureAutomaticAccess();
     },
 
     validate(row){
-      if(!row.deliveryDate) return 'Selecciona la fecha de entrega.';
+      if(row.status!=='planning_pending' && !row.deliveryDate) return 'Selecciona la fecha de entrega.';
       if(!row.companyId || !row.companyName) return 'Selecciona una empresa receptora del Stock.';
       if(!row.quantity || row.quantity < 1) return 'La cantidad debe ser como mínimo 1.';
       if(!row.description) return 'Escribe la descripción del trabajo.';
@@ -3201,7 +3226,7 @@ ensureAutomaticAccess();
       if(!shouldPrint && saveButton) saveButton.textContent = 'Guardando…';
       try{
         const row = this.collectForm();
-        const validation = this.validate(row);
+        const validation = shouldPrint && row.status==='planning_pending' ? 'Una OT P0 no se puede imprimir como orden de fabricación. Guarda el borrador primero.' : this.validate(row);
         if(validation){
           this.discardPrintTarget(printWindow);
           alert(validation);
@@ -3225,16 +3250,18 @@ ensureAutomaticAccess();
             return;
           }
         }
+        const planningEvent = window.LDHOTPlanning?.eventForSave(row,existingBeforeSave);
+        if(planningEvent && !this.cloud?.saveOrders){this.discardPrintTarget(printWindow);alert('Conecta la sincronización antes de guardar.');return;}
         const changedRows = this.resequencePending(row,row.priority);
         writeOrders(this.orders);
         this.render();
         this.closeModal();
         if(this.cloud?.saveOrders || this.cloud?.saveOrder){
           try{
-            if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows);
+            if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows,planningEvent);
             else await Promise.all(changedRows.map(item=>this.cloud.saveOrder(item)));
             this.updateSyncStatus('Sincronización: orden y posiciones guardadas',true);
-            const notification = isNew
+            const notification = planningEvent ? null : isNew
               ? this.buildNotification('new_order',row,{newPriority:row.priority})
               : (previousPriority !== Number(row.priority)
                   ? this.buildNotification('priority_changed',row,{
@@ -3267,17 +3294,20 @@ ensureAutomaticAccess();
     async changePriority(id,input){
       const order = this.orders.find(o=>o.id===id);
       if(!order) return;
+      if(order.status==='planning_pending')return;
+      const previous = {...order};
       const previousPriority = Number(order.priority)||0;
       const changedRows = this.resequencePending(order,input.value);
+      const planningEvent=window.LDHOTPlanning?.eventForSave(order,previous);
       const newPriority = Number(order.priority)||0;
       writeOrders(this.orders);
       this.render();
       if(this.cloud?.saveOrders || this.cloud?.saveOrder){
         try{
-          if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows);
+          if(this.cloud.saveOrders) await this.cloud.saveOrders(changedRows,planningEvent);
           else await Promise.all(changedRows.map(item=>this.cloud.saveOrder(item)));
           this.updateSyncStatus('Sincronización: orden de ejecución actualizado',true);
-          if(previousPriority !== newPriority && this.cloud.createNotification){
+          if(!planningEvent && previousPriority !== newPriority && this.cloud.createNotification){
             try{
               await this.cloud.createNotification(
                 this.buildNotification('priority_changed',order,{
@@ -3628,6 +3658,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
     const ordersCol = collection(db,'taller_data','work_orders','orders');
     const deletedCol = collection(db,'taller_data','work_orders','deleted');
     const notificationsCol = collection(db,'taller_data','work_orders','notifications');
+    const planningCol = collection(db,'taller_data','work_orders','planning_events');
     let mounted = false;
 
     function cleanOrder(order){
@@ -3662,7 +3693,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
           const payload = cleanOrder({...order,updatedAt:serverTimestamp(),updatedAtMs:Date.now()});
           await setDoc(doc(ordersCol,order.id),payload,{merge:true});
         },
-        async saveOrders(orders){
+        async saveOrders(orders,planningEvent){
           const rows = Array.isArray(orders) ? orders : [];
           if(!rows.length) return;
           const batch = writeBatch(db);
@@ -3671,6 +3702,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
             const payload = cleanOrder({...order,updatedAt:serverTimestamp(),updatedAtMs:now});
             batch.set(doc(ordersCol,order.id),payload,{merge:true});
           });
+          if(planningEvent) batch.set(doc(planningCol,planningEvent.id),{...planningEvent,createdAt:serverTimestamp()});
           await batch.commit();
         },
         async createNotification(notification){
@@ -3710,6 +3742,7 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
       };
 
       window.WorkOrders?.attachCloud(cloud);
+      window.LDHOTPlanning?.mount({role:'direccion',auth,col:planningCol,doc,setDoc,onSnapshot,serverTimestamp});
 
       // El listener entrega tambien el estado inicial; evitamos una lectura duplicada.
       onSnapshot(deletedCol,snapshot=>{
@@ -5757,5 +5790,6 @@ El trabajo se ocultará inmediatamente en la Informativa, pero no se eliminará 
 
 <!-- Panel IA independiente cargado por stock_informativo_compras.html -->
 
+<script src="./ldh-ot-planning.js"></script>
 </body>
 </html>
