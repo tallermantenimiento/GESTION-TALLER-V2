@@ -138,6 +138,8 @@ function openDialog(id,target=''){
 function renderDialogMessages(){
   const root=$('ldhOtDialogEvents');if(!root)return;
   root.replaceChildren();
+  const legacy=rowById(dialogId);
+  if(legacy?.operationalNoticeV1){const row=e('article','','ldh-r1-event from-workshop');row.append(e('strong','⚠ TALLER → DIRECCIÓN · Aviso operativo anterior'),e('small',legacy.operationalNoticeUpdatedAtMs?dateTime(legacy.operationalNoticeUpdatedAtMs)+' · Autor no registrado':'Autor y fecha no registrados','ldh-r1-muted'),e('p',legacy.operationalNoticeV1));root.append(row);}
   for(const event of state.events.filter(x=>x.orderId===dialogId)){
     const row=e('article','','ldh-r1-event '+(event.sender==='direction'?'from-direction':'from-workshop'));
     row.id='ldhOtEvent-'+event.id;
@@ -240,6 +242,8 @@ function homeAction(action,id){
   store.manageAlerts(ids,action).catch(error=>alert(error.message));
 }
 window.LDHOtR1={version:D.VERSION,profileReady,newAlerts,filterAlerts:rows=>state.enabled&&!state.receiptsReady?[]:D.visibleAlerts(rows,state.receipts),setVisibleRows:rows=>{visible=rows;},homeAction,openDialog,renderCounters,
+  hasEvent:id=>state.eventsReady&&state.events.some(x=>x.id===id&&D.isRecipient(x,state.actor)),
+  dismissDateAlerts:async ids=>{if(!state.enabled)return false;if(!profileReady())throw Error('El perfil aún no está sincronizado.');await store.manageAlerts(ids,'delete');return true;},
   markHomeRead:async id=>{if(profileReady())await store.manageAlerts([id],'read');}};
 document.addEventListener('click',event=>{
   const message=event.target.closest('[data-ldh-r1-messages]');
