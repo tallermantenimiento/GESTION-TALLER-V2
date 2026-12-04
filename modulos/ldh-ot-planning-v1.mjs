@@ -124,7 +124,7 @@ export function alertFromEvent(e){
   return {id:'ot-r1|'+e.id,kind:isMessage(e)?'message':e.type==='planning_created'?'planning':'priority',title:names[e.type]||e.type,subtitle:e.reference+' — '+detail,icon:isMessage(e)?'✉':e.type==='planning_created'?'P0':'↕',orderRank:3,href:'modulos/agenda_diaria.html?otR1='+encodeURIComponent(e.orderId)+(isMessage(e)?'&otR1Message='+encodeURIComponent(e.id):'')+'#orders'};
 }
 export function receiptDocId(id){
-  const encoded=encodeURIComponent(text(id,900));if(!encoded||encoded.length>1450)fail('Identificador de alerta inválido.');return encoded;
+  const encoded=encodeURIComponent(String(id??''));if(!encoded||encoded.length>1450)fail('Identificador de alerta inválido.');return encoded;
 }
 export function visibleAlerts(rows,receipts){
   const seen=new Set();return rows.filter(r=>r?.id&&!seen.has(r.id)&&seen.add(r.id)&&!receipts?.[r.id]?.deletedAtMs).map(r=>({...r,read:!!receipts?.[r.id]?.readAtMs}));
@@ -182,11 +182,19 @@ export class OtStore{
       if(!current)fail('La orden ya no existe.');
       if(options.expected!==undefined&&Number(current.updatedAtMs)!==Number(options.expected))fail('La OT ha cambiado en otro equipo. Cierra y abre de nuevo el formulario.');
       const plan=planChange(rows,current,input,actor,now,options);
+      if(options.activate)plan.patch.planningV1={...plan.patch.planningV1,activationEventId:op+'_planning_activated'};
       const final={...current,...plan.patch};
       for(const q of plan.queue)if(q.id!==id)tx.update(this.order(q.id),{priority:q.priority,updatedAtMs:now,updatedAt:fs.serverTimestamp()});
       tx.update(this.order(id),{...plan.patch,updatedAt:fs.serverTimestamp()});
       tx.set(base,{queueRevisionV1:revision+1,updatedAt:fs.serverTimestamp()},{merge:true});
-      for(const e of plan.events){const eid=op+'_'+e.type;const {type,...detail}=e;tx.set(this.event(eid),{...makeEvent(eid,type,final,actor,now,detail),createdAt:fs.serverTimestamp()});}
+      for(const e of plan.events){
+        const eid=op+'_'+e.type;const {type,...detail}=e;
+        tx.set(this.event(eid),{...makeEvent(eid,type,final,actor,now,detail),createdAt:fs.serverTimestamp()});
+        if(type==='priority_changed'||type==='planning_activated'){
+          const nid='notice_priority_'+op;
+          tx.set(fs.doc(this.col('notifications'),nid),{id:nid,type:'priority_changed',orderId:id,reference:final.reference,companyName:final.companyName,description:final.description,previousPriority:detail.previousPriority,newPriority:detail.newPriority,createdAtMs:now,createdAt:fs.serverTimestamp(),sourceClientId:'direction_r1_'+actor.uid,otR1EventId:eid});
+        }
+      }
       tx.set(operationRef,{orderId:id,authorUid:actor.uid,createdAt:fs.serverTimestamp()});
       return final;
     });

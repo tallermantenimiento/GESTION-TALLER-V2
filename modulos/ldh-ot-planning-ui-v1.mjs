@@ -38,7 +38,7 @@ async function begin(user){
     state.actor=actor;await store.assertEnabled();if(epoch!==state.epoch)return;
     state.enabled=true;state.status='Perfil '+actor.name+' · '+actor.role;
     const listen=(ref,onData,onError)=>state.unsub.push(fs.onSnapshot(ref,{includeMetadataChanges:true},snap=>{if(epoch!==state.epoch||snap.metadata.fromCache||snap.metadata.hasPendingWrites)return;onData(snap);emit();},error=>{if(epoch!==state.epoch)return;onError();state.status='No se ha podido sincronizar: '+error.code;emit();}));
-    listen(store.col('orders'),snap=>{state.rows=snap.docs.map(d=>({...d.data(),id:d.id}));state.ordersReady=true;},()=>state.ordersReady=false);
+    listen(store.col('orders'),snap=>{state.rows=snap.docs.map(d=>({...d.data(),id:d.id}));state.ordersReady=true;if(!home&&W())W().mergeFromCloud(state.rows);},()=>state.ordersReady=false);
     listen(store.col('ot_events_v1'),snap=>{state.events=snap.docs.map(d=>({...d.data(),id:d.id})).sort((a,b)=>a.createdAtMs-b.createdAtMs||a.id.localeCompare(b.id));state.eventsReady=true;},()=>state.eventsReady=false);
     listen(store.profile(actor.uid),snap=>{state.receipts=Object.fromEntries(snap.docs.map(d=>[d.data().alertId,d.data()]));state.receiptsReady=true;},()=>state.receiptsReady=false);
     emit();
@@ -65,7 +65,7 @@ function renderProfile(){
   text.textContent=state.status+(state.enabled&&(!state.ordersReady||!state.eventsReady||!state.receiptsReady)?' · sincronizando…':'');
   if(!place.contains(text))place.append(text);
   let control=$('ldhOtR1Login');if(!control){control=btn('Conectar perfil',()=>auth.currentUser&&!auth.currentUser.isAnonymous?signOut(auth).catch(x=>notify(x.message)):showLogin());control.id='ldhOtR1Login';place.append(control);}
-  control.textContent=auth.currentUser&&!auth.currentUser.isAnonymous?'Cambiar perfil':'Conectar perfil';
+  control.textContent=auth.currentUser&&!auth.currentUser.isAnonymous?'Cerrar sesión del perfil':'Conectar perfil';
 }
 function documentList(row){
   const list=e('div','','ldh-r1-docs');
@@ -219,13 +219,13 @@ function openDeepLink(){
   if(home||deepLinkHandled||!canRead())return;
   const params=new URLSearchParams(location.search),id=params.get('otR1');
   if(!id)return;
-  if(!rowById(id))return;
+  if(!rowById(id)){deepLinkHandled=true;notify('La orden vinculada ya no está disponible.');return;}
   deepLinkHandled=true;
   if(!dir&&window.LDH_agendaSwitchTabSafe)window.LDH_agendaSwitchTabSafe('orders');else W()?.showPanel('orders');
   openDialog(id,params.get('otR1Message')||'');
 }
 function newAlerts(){
-  if(!state.eventsReady||!state.actor)return [];
+  if(!state.eventsReady||!state.actor||!profileReady())return [];
   return state.events.filter(x=>D.isRecipient(x,state.actor)).map(x=>{
     const row=D.alertFromEvent(x);
     if(x.target==='direction')row.href=row.href.replace('modulos/agenda_diaria.html','modulos/stock_informativo_compras.html');
@@ -239,7 +239,7 @@ function homeAction(action,id){
   if(action==='delete'&&!id&&!confirm('¿Limpiar todas las alertas de tu perfil? No se borrarán órdenes, mensajes ni historial.'))return;
   store.manageAlerts(ids,action).catch(error=>alert(error.message));
 }
-window.LDHOtR1={version:D.VERSION,profileReady,newAlerts,filterAlerts:rows=>D.visibleAlerts(rows,state.receipts),setVisibleRows:rows=>{visible=rows;},homeAction,openDialog,renderCounters,
+window.LDHOtR1={version:D.VERSION,profileReady,newAlerts,filterAlerts:rows=>state.enabled&&!state.receiptsReady?[]:D.visibleAlerts(rows,state.receipts),setVisibleRows:rows=>{visible=rows;},homeAction,openDialog,renderCounters,
   markHomeRead:async id=>{if(profileReady())await store.manageAlerts([id],'read');}};
 document.addEventListener('click',event=>{
   const message=event.target.closest('[data-ldh-r1-messages]');
