@@ -1,4 +1,4 @@
-/* LDH OT planning R18 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
+/* LDH OT planning R19 - technical preparation of priority zero orders; same work_orders database, separate event stream. */
 (function(){
 'use strict';
 const P0='planning_pending';
@@ -160,6 +160,7 @@ function draw(){
   }
   if(role==='taller'){
    row.append(button('Editar / configurar',()=>window.WorkOrders.openEdit(o.id)));
+   const remove=button('Eliminar OT',()=>window.WorkOrders.approveCancellation(o.id));remove.style.cssText+=';color:#991b1b;border:1px solid #dc2626;background:#fef2f2';row.append(remove);
    if(o.compositeV1?.parts?.length>=2)row.append(button('Partidas ('+o.compositeV1.parts.length+')',()=>window.LDH_CompositeAgendaV1?.open(o.id)));
    else {row.append(button('Desglosar',()=>window.LDH_CompositeAgendaV1?.open(o.id)));row.append(button('Abrir Cálculo',()=>window.WorkOrders.sendToCalculation(o.id)));}
   }
