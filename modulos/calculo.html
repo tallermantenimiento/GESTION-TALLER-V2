@@ -295,6 +295,15 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 })();
 
 </script>
+<style>
+  .wrap.ldh-quick-mode > :not(.hero):not(#ldhQuickComposite) {display:none}
+  #ldhQuickComposite[hidden], #ldhQuickStart[hidden] {display:none}
+  .ldh-quick-part {border:1px solid #38506a;border-radius:12px;padding:12px;margin:8px 0}
+  .ldh-quick-fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(80px,130px) auto;gap:12px;align-items:end}
+  .ldh-quick-fields > button {min-height:40px}
+  .ldh-quick-totals {overflow-x:auto}
+  @media(max-width:550px){.ldh-quick-fields {grid-template-columns:minmax(0,1fr) minmax(75px,95px);gap:8px}.ldh-quick-fields > button {justify-self:start}}
+</style>
 </head>
 <body>
 <!-- LDH_CALC_V23_RAL_AGENDA_AUTO_20260902 -->
@@ -347,6 +356,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 
       <div class="toolbar">
         <button class="btn green" onclick="App.calculate()">🧮 Calcular ahora</button>
+        <button class="btn" type="button" id="ldhQuickStart" hidden>Cálculo conjunto rápido</button>
         <button class="btn" onclick="App.printReport()">🧾 Generar hoja de pedido</button>
         <button class="btn orange" onclick="App.sendToPrep()">➡ Preparación de pedido</button>
       </div>
@@ -2180,7 +2190,7 @@ function normalizeMaterial(name,linked,iron){return linked?`id:${linked}|t:${nor
 function partDefs(){return payload.parts.map((p,index)=>{
  const c=getConcept(p),keys=Array.isArray(c?.vars)?c.vars.slice():['cantidad'];
  if(!keys.includes('cantidad'))keys.unshift('cantidad');
- return {p,c,keys:keys.filter(x=>norm(x)!=='color'),index};
+ return {p,c,keys:keys.filter(x=>norm(x)!=='color'),index:p.quickIndex??index};
 });}
 // V8.3: Recuperación verificable de despieces ya almacenados y biblioteca local.
 // Nunca deducimos longitudes a partir de los milímetros totales: se requiere
@@ -2240,6 +2250,15 @@ function extractRecipeCuts(p,c,source,lineIndex){
  }
  return '';
 }
+function recipeCuts(p,c,source,j,line,mm,count){
+ const raw=extractRecipeCuts(p,c,source,j);
+ const exact=validCandidate(raw,mm,p.partReference,line.name);
+ if(exact || !raw || mm==null || !Number.isInteger(count) || count<1 || Math.abs(line.qty*count-mm)>0.05)return exact;
+ const one=validCandidate(raw,line.qty,p.partReference,line.name);
+ if(!one)return null;
+ const parsed=parseCuts(one,line.qty,p.partReference,line.name);
+ return parsed.cuts.length*count<=2000?compressCuts(Array.from({length:count},()=>parsed.cuts).flat()):null;
+}
 function expectedLineMillimeters(p,line){
  const count=Math.max(1,Math.round(n(p.partQuantity)||1));
  // Sólo autocompletar fórmulas dependientes de cantidad; las otras variables
@@ -2259,16 +2278,9 @@ function restoreCuts(){
    const line=parseRow(source),node=document.getElementById(`ldhBulkCuts_${index}_${j}`);
    if(!node||!line||norm(line.name).includes('pletina'))return;
    const mm=expectedLineMillimeters(p,line);
-   const recipeRaw=extractRecipeCuts(p,c,source,j);
-   let explicit=validCandidate(recipeRaw,mm,p.partReference,line.name);
-   if(!explicit&&recipeRaw&&mm!==null&&norm(line.multVar)==='cantidad'){
-    // La receta puede expresar el despiece de UNA unidad: multiplicar las piezas, no su longitud.
-    const one=validCandidate(recipeRaw,line.qty,p.partReference,line.name);
-    if(one){const parsed=parseCuts(one,line.qty,p.partReference,line.name);const qty=Math.max(1,Math.round(n(p.partQuantity)||1));
-      if(parsed.cuts.length*qty<=2000)explicit=compressCuts(Array.from({length:qty},()=>parsed.cuts).flat());
-    }
-   }
-   const key=cutLibraryId(p,line,Math.max(1,Math.round(n(p.partQuantity)||1)),mm);
+   const count=Math.max(1,Math.round(n(p.partQuantity)||1));
+   const explicit=recipeCuts(p,c,source,j,line,mm,count);
+   const key=cutLibraryId(p,line,count,mm);
    const savedValue=validCandidate(library[key],mm,p.partReference,line.name);
    if(explicit){node.value=explicit;node.dataset.cutOrigin='recipe';recipe++;}
    else if(savedValue){node.value=savedValue;node.dataset.cutOrigin='library';saved++;}
@@ -2320,7 +2332,7 @@ function parseCuts(raw, expected, partRef, materialName){
 }
 function calculate(){
  const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs();
- if(!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
+ if(!payload.quick&&!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
  for(const {p,c,keys,index} of parts){
   if(!c){errors.push(`Partida ${p.partReference}: concepto no encontrado (${p.partConcept}).`);continue;}
   const variables={};
@@ -2340,7 +2352,8 @@ function calculate(){
    let cuts=[];
    if(!isPletina){
      const input=document.getElementById(`ldhBulkCuts_${index}_${lineIndex}`);
-     const result=parseCuts(input?.value,mm,p.partReference,line.name);
+     const configured=payload.quick?recipeCuts(p,c,source,lineIndex,line,mm,multiplier):null;
+     const result=parseCuts(configured||input?.value,mm,p.partReference,line.name);
      if(result.reason){
        row.unresolved.push({reference:p.partReference,mm,reason:result.reason});
        (result.missing?missingCuts:errors).push(result.reason);
@@ -2364,7 +2377,7 @@ function calculate(){
   }
   detail.push(partLine);
  }
- const kerf=Math.max(0,n(document.getElementById('ldhBulkKerf')?.value));
+ const kerf=payload.quick?3:Math.max(0,n(document.getElementById('ldhBulkKerf')?.value));
  if(kerf>20)errors.push('El espesor de corte es mayor de 20 mm; verifica la configuración.');
  const material=[...grouped.values()];
  for(const item of material){
@@ -2393,11 +2406,13 @@ function calculate(){
 }
 function render(){
  const body=document.getElementById('ldhBulkTotals');if(!body||!plan)return;
- body.innerHTML=plan.materials.map(m=>`<tr><td>${esc(m.name)}<div style="font-size:10px;color:#9fb0c8">${esc(m.ironType||'Sin tipo especificado')}</div></td><td style="text-align:right">${m.mm.toLocaleString('es-ES',{maximumFractionDigits:1})} mm</td><td style="text-align:right"><b>${m.pletina?'mm':m.kind==='unit'?Number(m.qty.toFixed(3))+' ud':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+' barras'}</b></td><td style="text-align:right">${m.pletina||m.kind==='unit'?'—':m.estimated?'No calculable':Math.round(m.remainder)+' mm'}</td></tr>`).join('');
+ body.innerHTML=plan.materials.map(m=>`<tr><td>${esc(m.name)}<div style="font-size:10px;color:#9fb0c8">${esc(m.ironType||'Sin tipo especificado')}</div></td><td style="text-align:right">${payload.quick&&m.kind==='unit'?'—':m.mm.toLocaleString('es-ES',{maximumFractionDigits:1})+' mm'}</td><td style="text-align:right"><b>${m.pletina?'mm':m.kind==='unit'?Number(m.qty.toFixed(3))+' ud':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+' barras'}</b></td><td style="text-align:right">${m.pletina||m.kind==='unit'?'—':m.estimated?'No calculable':Math.round(m.remainder)+' mm'}</td></tr>`).join('');
  const warnings=plan.errors.map(x=>`<div style="color:#fecaca">⚠ ${esc(x)}</div>`);
- if(plan.missingCuts.length)warnings.push(`<details style="padding:8px 0;color:#fde68a"><summary style="cursor:pointer;font-weight:800">${plan.missingCuts.length} despieces no definidos · barras mínimas teóricas · ver detalle</summary>${plan.missingCuts.map(x=>`<div style="font-size:11px;margin:4px 0">ℹ ${esc(x)}</div>`).join('')}</details>`);
+ if(plan.missingCuts.length&&payload.quick)warnings.push('<p class="muted">Las barras marcadas como teóricas se calculan con el total de milímetros y barras de 6.000 mm.</p>');
+ else if(plan.missingCuts.length)warnings.push(`<details style="padding:8px 0;color:#fde68a"><summary style="cursor:pointer;font-weight:800">${plan.missingCuts.length} despieces no definidos · barras mínimas teóricas · ver detalle</summary>${plan.missingCuts.map(x=>`<div style="font-size:11px;margin:4px 0">ℹ ${esc(x)}</div>`).join('')}</details>`);
  document.getElementById('ldhBulkErrors').innerHTML=warnings.join('');
  const send=document.getElementById('ldhBulkSend');
+ if(!send)return;
  send.disabled=plan.errors.length>0;
  send.title=send.disabled?'Corrige los errores de cálculo antes de crear el conjunto.':'Los despieces no definidos son estimaciones: comprobar antes de cortar.';
 }
@@ -2425,9 +2440,138 @@ async function send(){
    alert('No se ha podido guardar la compra conjunta. El cálculo sigue abierto. '+error.message);
  }
 }
+
+function quickCatalog(){
+ const standard=(window.App?.dbInfo?.db?.concepts||[]).filter(c=>t(c?.name))
+   .map(c=>({name:c.name,recipe:c}));
+ const latest=new Map();
+ const stamp=v=>Number(v._ldhUpdatedAtMs??v.updatedAtMs??v.updatedAt??0)||Date.parse(v.updatedAt)||0;
+ for(const key of ['ldh_db','TallerFlowDB','LDH_VARIABLE_CONCEPTS_PROTECTED_V9','LDH_VARIABLE_CONCEPTS_PROTECTED_V1']){
+  for(const storage of [localStorage,sessionStorage]){
+   let rows;
+   try{const value=JSON.parse(storage.getItem(key)||'null');rows=Array.isArray(value)?value:value?.variableConceptsV1;}catch(_){}
+   for(const v of Array.isArray(rows)?rows:[]){
+    if(!v?.id||!t(v.name))continue;
+    const prev=latest.get(String(v.id));
+    if(!prev||stamp(v)>stamp(prev)||(stamp(v)===stamp(prev)&&(v.archived||(!prev.archived&&!prev.recipe&&v.recipe))))latest.set(String(v.id),v);
+   }
+  }
+ }
+ const variables=[...latest.values()].filter(v=>v.type!=='compound'&&!v.archived&&v.designStatus!=='pending'&&
+   (v.recipe?.lines?.length||v.recipe?.units?.length||v.recipe?.lineales?.length||v.recipe?.unidades?.length))
+   .map(v=>({name:v.name,label:v.name+' · Variable',recipe:v.recipe}));
+ return [...standard,...variables].sort((a,b)=>a.name.localeCompare(b.name,'es'));
+}
+function initQuick(){
+ const start=document.getElementById('ldhQuickStart'),main=document.querySelector('main.wrap');
+ if(!start||!main)return;
+ let section;
+ start.hidden=false;
+ start.onclick=()=>{
+  if(section){section.hidden=false;main.classList.add('ldh-quick-mode');section.querySelector('select')?.focus();return;}
+  const concepts=quickCatalog();
+  section=document.createElement('section');
+  section.id='ldhQuickComposite';section.className='card no-print';
+  section.innerHTML=`
+   <div class="toolbar"><button class="btn" type="button" id="ldhQuickBack">← Cálculo individual</button></div>
+   <h2>Cálculo conjunto rápido</h2>
+   <div id="ldhQuickParts"></div>
+   <p class="muted" id="ldhQuickState" role="status"></p>
+   <div class="toolbar">
+    <button class="btn" type="button" id="ldhQuickAdd">+ Añadir concepto</button>
+    <button class="btn green" type="button" id="ldhQuickRun">Calcular conjunto</button>
+   </div>
+   <div id="ldhQuickResult" hidden>
+    <h3>Resumen conjunto del material</h3>
+    <div class="ldh-quick-totals"><table><thead><tr><th>Material</th><th class="right">Total lineal</th><th class="right">Barras / unidades</th><th class="right">Resto</th></tr></thead><tbody id="ldhBulkTotals"></tbody></table></div>
+    <div id="ldhBulkErrors"></div>
+   </div>`;
+  main.append(section);main.classList.add('ldh-quick-mode');
+  const get=id=>document.getElementById(id);
+  const holder=get('ldhQuickParts'),result=get('ldhQuickResult'),state=get('ldhQuickState');
+  const add=get('ldhQuickAdd'),run=get('ldhQuickRun');
+  const selected=new Map();
+  let nextIndex=0;
+  function changed(){
+   result.hidden=true;
+   state.textContent=concepts.length?'':'No hay conceptos cargados. Revisa el catálogo en Configuración.';
+  }
+  function addPart(initial='',quantity=1,focus=true){
+   const index=nextIndex++;
+   const row=document.createElement('div');row.className='ldh-quick-part';
+   const qtyId='ldhBulkVar_'+index+'_cantidad',selectId='ldhQuickConcept_'+index;
+   row.innerHTML=`<div class="ldh-quick-fields">
+    <div><label for="${selectId}">Concepto</label><select id="${selectId}"><option value="">— Elige un concepto —</option></select></div>
+    <div><label for="${qtyId}">Cantidad</label><input id="${qtyId}" type="number" min="1" step="1" required></div>
+    <button class="btn" type="button">Quitar</button>
+   </div><div class="grid-vars" hidden></div>`;
+   holder.append(row);
+   const select=get(selectId),qty=get(qtyId),extra=row.querySelector('.grid-vars');
+   concepts.forEach((c,i)=>select.add(new Option(c.label||c.name,String(i))));
+   qty.value=quantity;
+   function selectConcept(){
+    const item=select.value===''?null:concepts[Number(select.value)];
+    selected.set(index,{item,qty});
+     const keys=Array.isArray(item?.recipe.vars)?item.recipe.vars:[];
+    const variables=[...new Set(keys)].filter(key=>t(key)&&!['cantidad','color'].includes(norm(key)));
+    extra.hidden=!variables.length;
+    extra.replaceChildren();
+    for(const key of variables){
+     const id=`ldhBulkVar_${index}_${key.replace(/[^\w]/g,'_')}`;
+     const group=document.createElement('div');
+     group.innerHTML=`<label for="${id}">${esc(key)}</label><input id="${id}" type="number" min="0" step="any" value="0">`;
+     extra.append(group);
+    }
+    changed();
+   }
+   select.onchange=selectConcept;
+   row.querySelector('button').onclick=()=>{
+    selected.delete(index);row.remove();
+    if(!selected.size)addPart();
+    changed();
+   };
+   const initialIndex=initial?concepts.findIndex(c=>c.name===initial):-1;
+   if(initialIndex>=0)select.value=String(initialIndex);
+   selectConcept();
+   if(focus)select.focus();
+  }
+  add.onclick=()=>addPart();
+  run.onclick=()=>{
+   const entries=[...selected.entries()];
+   if(entries.some(([,part])=>!part.item)){
+    state.textContent='Elige un concepto en cada fila o quita las filas vacías.';
+    return;
+   }
+   const invalid=entries.find(([,part])=>!part.qty.checkValidity()||!Number.isSafeInteger(Number(part.qty.value)));
+   if(invalid){
+    state.textContent='Introduce una cantidad entera mayor que cero en cada fila.';
+    invalid[1].qty.focus();
+    return;
+   }
+   payload={quick:true,parts:entries.map(([index,{item,qty}])=>({
+    quickIndex:index,partId:'quick-'+index,partReference:item.name,partConcept:item.name,
+    partDescription:item.name,partQuantity:Number(qty.value),conceptSnapshotV1:item.recipe
+   }))};
+   const report=calculate();
+   state.textContent=report.materials.length?'':'Los conceptos elegidos no aportan materiales con estas cantidades y variables.';
+   result.hidden=false;
+  };
+  section.addEventListener('input',event=>{if(event.target.matches('input'))changed();});
+  get('ldhQuickBack').onclick=()=>{
+   section.hidden=true;main.classList.remove('ldh-quick-mode');
+   start.focus();
+  };
+  add.disabled=run.disabled=!concepts.length;
+  addPart(window.App?.concept?.name||'',document.getElementById('var_cantidad')?.value||1);
+ };
+}
+
 function init(){
  const params=new URLSearchParams(location.search);
- if(!params.has('bulkComposite'))return;
+ if(!params.has('bulkComposite')){
+  if(!params.has('fromAgenda')&&!params.has('ldhCompraPendiente'))initQuick();
+  return;
+ }
  payload=read(HANDOFF);
  const expectedOrder=params.get('orderId'),expectedReference=params.get('masterRef');
  if(!payload?.bulkCompositeV1||!Array.isArray(payload.parts)||payload.parts.length<2||
