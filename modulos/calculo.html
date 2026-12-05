@@ -2257,8 +2257,39 @@ function render(){
  send.disabled=plan.errors.length>0;
  send.title=send.disabled?'Corrige los errores de cálculo antes de crear el conjunto.':'Los despieces no definidos son estimaciones: comprobar antes de cortar.';
 }
+function saveCompositeWrites(writes){
+ const previous=writes.map(([key])=>[key,localStorage.getItem(key)]);
+ const written=[];
+ try{
+   for(let i=0;i<writes.length;i++){
+     const [key,value]=writes[i];
+     localStorage.setItem(key,value);
+     written.push(previous[i]);
+   }
+ }catch(error){
+   // Remove new entries before restoring old values, so rollback can reuse their space.
+   for(const [key] of written)localStorage.removeItem(key);
+   for(const [key,value] of written)if(value!==null)localStorage.setItem(key,value);
+   throw error;
+ }
+}
+function releaseCurrentHandoff(){
+ const raw=localStorage.getItem(HANDOFF);
+ if(!raw)return null;
+ try{
+   const handoff=JSON.parse(raw);
+   if(!handoff.bulkCompositeV1||handoff.orderId!==payload.orderId||
+      handoff.compositeGroupId!==payload.compositeGroupId||handoff.createdAtMs!==payload.createdAtMs)return null;
+   // This is the consumed transfer from Agenda, not an order or a stock record.
+   const saved=sessionStorage.getItem(HANDOFF);
+   if(saved!==null&&saved!==raw)return null;
+   if(saved===null)sessionStorage.setItem(HANDOFF,raw);
+   if(sessionStorage.getItem(HANDOFF)!==raw||localStorage.getItem(HANDOFF)!==raw)return null;
+   localStorage.removeItem(HANDOFF);
+   return raw;
+ }catch(_){return null;}
+}
 function send(){
- 
  const obj=calculate();if(obj.errors.length)return alert('Corrige los errores de cálculo antes de enviar el conjunto.');
  if(obj.missingCuts.length){
    const ok=document.getElementById('ldhBulkTheoryOK');
@@ -2266,9 +2297,6 @@ function send(){
    if(!confirm('Este grupo contiene perfiles sin despiece. Se crearán barras mínimas TEÓRICAS y el reparto será por milímetros, sin validar el aprovechamiento de corte. ¿Continuar con una estimacion que debe comprobarse antes del corte?'))return;
    obj.theoreticalMmAllocation=true;obj.cutsUnverified=true;
  }
- rememberVerifiedCuts();
- try{localStorage.setItem(PREFIX+obj.groupId,JSON.stringify(obj));sessionStorage.setItem(PREFIX+obj.groupId,JSON.stringify(obj));localStorage.setItem(LAST,obj.groupId);sessionStorage.setItem(LAST,obj.groupId);}
- catch(e){alert('No se ha podido guardar el conjunto: '+e.message);return;}
  // V8: crear fichas reales de Preparación sin adjudicar/recibir material por segunda vez.
  // Las recepciones y los cortes quedan gobernados por el libro físico común.
  // Se admite convertir una OT compuesta antigua SOLO si no tiene ninguna recepción ni adjudicación previa.
@@ -2308,14 +2336,30 @@ function send(){
      tipo_hierro:part.ironType||oldMeta?.tipo_hierro||'',ral:part.ral||oldMeta?.ral||'',fecha:oldMeta?.fecha||at,estado:'pendiente',fase:'preparacion',
      en_fabricacion:false,en_almacen:false,entregado:false,
      createdAt:new Date(at).toISOString()}}));
- // Guardamos snapshots previos para restaurar si falla cualquier escritura local.
- const prior=staged.map(x=>({key:x.key,metaKey:x.metaKey,lines:localStorage.getItem(x.key),meta:localStorage.getItem(x.metaKey)}));
+ // The plan and all part records belong to the same persistent transaction.
+ const writes=[
+   ...staged.flatMap(x=>[[x.key,JSON.stringify(x.lines)],[x.metaKey,JSON.stringify(x.meta)]]),
+   [PREFIX+obj.groupId,JSON.stringify(obj)],[LAST,obj.groupId]
+ ];
+ let released=null;
  try{
-   staged.forEach(x=>{localStorage.setItem(x.key,JSON.stringify(x.lines));localStorage.setItem(x.metaKey,JSON.stringify(x.meta));});
+   try{saveCompositeWrites(writes);}
+   catch(error){
+     if(error.name!=='QuotaExceededError')throw error;
+     released=releaseCurrentHandoff();
+     if(released===null)throw error;
+     saveCompositeWrites(writes);
+   }
  }catch(error){
-   prior.forEach(x=>{try{x.lines===null?localStorage.removeItem(x.key):localStorage.setItem(x.key,x.lines);x.meta===null?localStorage.removeItem(x.metaKey):localStorage.setItem(x.metaKey,x.meta);}catch(_){}});
-   alert('No se pudieron crear todas las partidas: '+error.message);return;
+   if(released!==null&&localStorage.getItem(HANDOFF)===null)try{localStorage.setItem(HANDOFF,released);}catch(_){}
+   alert(error.name==='QuotaExceededError'
+     ?'No hay espacio en este navegador para guardar todas las fichas del conjunto. El cálculo sigue abierto y no se han enviado las partidas.'
+     :'No se pudo guardar el conjunto: '+error.message);
+   return;
  }
+ // Only the persistent copy is needed in Preparación. A failed secondary cache is not a failed send.
+ try{sessionStorage.removeItem(PREFIX+obj.groupId);sessionStorage.setItem(LAST,obj.groupId);}catch(_){}
+ rememberVerifiedCuts();
  location.href='preparacion_pedidos.html?ldhCompositeV8=1&groupId='+encodeURIComponent(obj.groupId);
 }
 function init(){
