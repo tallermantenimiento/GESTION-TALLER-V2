@@ -20,7 +20,7 @@
 <meta name="ldh-prep-nav-build" content="PREPARACION-V168-MENU-SIEMPRE-LISTA-NAVEGACION-LOCAL-20260908" />
 <meta name="ldh-prep-debt-reciprocal-build" content="PREPARACION-V169-DEUDA-PINTURA-RECIPROCA-CABINA-20260909" />
 <meta name="ldh-prep-composite-guard-build" content="PREPARACION-V170-COMPUESTO-GUARD-GRUPO-20260921" />
-<meta name="ldh-prep-visual-load-build" content="PREPARACION-R200-VISIBILIDAD-ESTABLE-IDENTIFICACION-20261028" />
+<meta name="ldh-prep-visual-load-build" content="PREPARACION-LISTA-TRAS-VERIFICACION-20261205" />
 <meta name="ldh-prep-advanced-list-build" content="PREPARACION-V193-FASE-REAL-FIRESTORE-20261021" />
 <meta name="ldh-prep-nav-safe-build" content="PREPARACION-V177-NO-REHIDRATAR-FAB-20261014" />
 <meta name="ldh-prep-import-guard-build" content="PREPARACION-V176-GUARD-IMPORTACION-UNIVERSAL-20260921" />
@@ -16742,6 +16742,18 @@ function LDH_prepVolverMenu(){
   let deferredRemote = null;
   let remoteTimer = null;
   let refreshDetail = false;
+  let initialServerRead = false;
+  let initialListReady = false;
+
+  function confirmInitialRead(snap){
+    if(!initialServerRead && snap?.metadata?.fromCache === false && !snap.metadata.hasPendingWrites){
+      initialServerRead = true;
+      return true;
+    }
+    return false;
+  }
+
+  window.LDHPrepInitialListReady = () => initialListReady;
 
   function cid(){
     try{
@@ -16907,7 +16919,15 @@ function LDH_prepVolverMenu(){
       const reopenDetail = refreshDetail;
       refreshDetail = false;
       const ref = currentRef();
-      try{ if(typeof cargarLista === "function") cargarLista(); }catch(e){}
+      try{
+        if(typeof cargarLista === "function"){
+          cargarLista();
+          if(initialServerRead && !initialListReady){
+            initialListReady = true;
+            window.dispatchEvent(new Event("ldh:prep-initial-list-ready"));
+          }
+        }
+      }catch(e){}
       if(ref){
         if(reopenDetail){
           try{ if(typeof abrirPedido === "function") { abrirPedido(ref); return; } }catch(e){}
@@ -17236,7 +17256,8 @@ function LDH_prepVolverMenu(){
     if(!snap.exists || snap.metadata?.hasPendingWrites) return;
     const remote = snap.data() || {};
     const at = Number(remote.updatedAt || 0);
-    if(at && at <= lastRemoteAt) return;
+    const needsInitialRead = !initialServerRead && snap.metadata?.fromCache === false;
+    if(!needsInitialRead && at && at <= lastRemoteAt) return;
     if(window.__LDH_PREP_V64_BUSY){
       if(!deferredRemote || at >= deferredRemote.at) deferredRemote = {snap, at};
       if(!remoteTimer) remoteTimer = setTimeout(function(){
@@ -17247,10 +17268,13 @@ function LDH_prepVolverMenu(){
       }, 500);
       return;
     }
-    const hash = stableHash(remote.data);
-    lastRemoteAt = at || Date.now();
-    lastRemoteHash = hash;
-    if(String(remote.updatedBy || "") !== cid()) applyRemote(remote, hash);
+    if(!at || at > lastRemoteAt || needsInitialRead && at === lastRemoteAt){
+      const hash = stableHash(remote.data);
+      lastRemoteAt = at || Date.now();
+      lastRemoteHash = hash;
+      if(needsInitialRead || String(remote.updatedBy || "") !== cid()) applyRemote(remote, hash);
+    }
+    if(confirmInitialRead(snap)) refreshViews(true);
     status("Preparación nube conectada");
   }
 
@@ -17286,6 +17310,7 @@ function LDH_prepVolverMenu(){
         await pushNow("crear_doc_v6");
       }
       lastLocalHash = stableHash(collectData());
+      confirmInitialRead(snap);
       refreshViews(true);
     }catch(e){ console.warn("Prep V6 initial", e); }
     try{
@@ -17339,8 +17364,8 @@ function LDH_prepVolverMenu(){
   window.__ldhPrepSyncV6Debug = function(){ return {cid:cid(), lastLocalHash:lastLocalHash, lastRemoteAt:lastRemoteAt, data:collectData()}; };
 
   const iv = setInterval(function(){ if(ensureFirebase()){ clearInterval(iv); boot(); } }, 300);
-  window.addEventListener("load", function(){ setTimeout(boot, 700); });
-  document.addEventListener("DOMContentLoaded", function(){ setTimeout(boot, 700); });
+  window.addEventListener("load", boot, {once:true});
+  document.addEventListener("DOMContentLoaded", boot, {once:true});
 })();
 </script>
 
@@ -34070,7 +34095,7 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
 })();
 
 </script>
-<script src="../asistente_ia_global.js?v=20261125-r69" data-ldh-ai-global-loader="preparacion"></script>
+<script defer src="../asistente_ia_global.js?v=20261125-r69" data-ldh-ai-global-loader="preparacion"></script>
 <!-- /LDH_AI_GLOBAL_PREPARACION_OPERATIVA_R1_20261008 -->
 <!-- LDH_PREP_V193_FASE_REAL_SOLO_LECTURA_20261021 -->
 <script id="LDH_PREP_V193_FASE_REAL_SOLO_LECTURA_20261021">
@@ -34102,48 +34127,34 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
    return 'unknown';
  }
  let phaseMap=new Map(), cloudLoaded=false, lastError='';
- // R195: el render inicial local NO se expone hasta la primera reconciliacion
- // con un snapshot remoto. En modo offline se requiere aceptar expresamente
- // la vista provisional (no se bloquea el detalle ni se borra informacion).
+ // La primera lista se publica tras leer Preparación y validar las fases de Fabricación.
  let baseListRendered=false, localFallbackAccepted=false, cloudAttempts=0;
  let cacheHold=false, snapshotEpoch=0, verifiedEpoch=-1;
- // R200: esperar a que el render y los cambios asincronos se estabilicen.
- let stableFrom=0, revealTimer=null;
- const stableDelay=1400;
- function cancelReveal(){if(revealTimer!==null){clearTimeout(revealTimer);revealTimer=null;}}
- const initialStatus=()=>document.getElementById('ldhPrepSyncStatusV195');
+ const prepReady=()=>window.LDHPrepInitialListReady?.()===true;
  function showLocalOption(reason){
-   if(cloudLoaded||localFallbackAccepted)return;
-   const status=initialStatus(), message=document.getElementById('ldhPrepSyncTextV195');
+   if((cloudLoaded&&prepReady())||localFallbackAccepted)return;
+   const status=document.getElementById('ldhPrepSyncStatusV195'), message=document.getElementById('ldhPrepSyncTextV195');
    const button=document.getElementById('ldhPrepShowLocalV195');
    if(message)message.textContent='No se pudo verificar el estado de las OTs en Firestore. '+
      String(reason||'Puedes consultar provisionalmente los datos locales.');
    if(button)button.hidden=false;
    if(status)status.dataset.ldhPrepLocalOnly='true';
  }
- function revealIfVerified(){
-   if(!baseListRendered || cacheHold || !(cloudLoaded||localFallbackAccepted))return;
-   if(verifiedEpoch!==snapshotEpoch && !localFallbackAccepted)return;
-   cancelReveal();
-   const epoch=snapshotEpoch;
-   const ms=Math.max(0,stableDelay-(Date.now()-stableFrom));
-   revealTimer=setTimeout(()=>{
-     revealTimer=null;
-     if(cacheHold || !baseListRendered || !(cloudLoaded||localFallbackAccepted) ||
-       (verifiedEpoch!==snapshotEpoch && !localFallbackAccepted) || epoch!==snapshotEpoch)return;
-     const host=document.getElementById('lista');if(host)host.style.visibility='';
-     document.documentElement.classList.add('ldh-prep-list-ready-v195');
-   },ms);
+ function revealIfVerified(host){
+   const verified=prepReady() && cloudLoaded && !cacheHold && verifiedEpoch===snapshotEpoch;
+   if(!baseListRendered || (!verified && !localFallbackAccepted))return;
+   if(verified)localFallbackAccepted=false;
+   host.style.visibility='';
+   document.documentElement.classList.add('ldh-prep-list-ready-v195');
  }
  function hideUntilVerified(){
-   // R197: cualquier snapshot de cache (tambien posteriores) invalida la
-   // visibilidad. No borrar el DOM ni tocar las recepciones almacenadas.
-   cancelReveal();cloudLoaded=false;cacheHold=true;snapshotEpoch++;verifiedEpoch=-1;stableFrom=0;
+   cloudLoaded=false;cacheHold=true;snapshotEpoch++;verifiedEpoch=-1;
+   if(localFallbackAccepted)return;
    document.documentElement.classList.remove('ldh-prep-list-ready-v195');
    const host=document.getElementById('lista');if(host)host.style.visibility='hidden';
  }
  window.LDH_PREP_V195_SHOW_LOCAL=()=>{
-   localFallbackAccepted=true;cacheHold=false;verifiedEpoch=snapshotEpoch;stableFrom=Date.now();
+   localFallbackAccepted=true;
    if(!baseListRendered&&typeof window.cargarLista==='function'){
      try{window.cargarLista();}catch(e){console.warn('[Preparacion R195] Lista local',e);}
    }
@@ -34151,8 +34162,7 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
  };
  // Si Firestore tarda o no contesta, no mostramos OTs antiguas en un flash.
  // Se ofrece acceso local explicito, sin mostrar pedidos provisionalmente sin avisar.
- setTimeout(()=>{if(!cloudLoaded&&!localFallbackAccepted)
-   showLocalOption('La comprobacion sigue pendiente; se mostraran sin confirmar solo si lo eliges.');},9000);
+ setTimeout(()=>showLocalOption('La comprobación sigue pendiente. Puedes consultar los pedidos locales.'),9000);
 
  function interpretCloud(pkg){
    const out=new Map();const map=pkg?.phaseFlowV19;
@@ -34171,13 +34181,23 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
    }
    return out;
  }
- function phase(ref){
+ let localPhaseRaw, localPhases=new Map();
+ function readLocalPhases(){
+   const raw=read('ldh_db');
+   if(raw!==localPhaseRaw){
+     localPhaseRaw=raw;localPhases=new Map();
+     const saved=parse(raw,{})?.phaseFlowV19||{};
+     for(const [key,row] of Object.entries(saved)){
+       const ref=refKey(row?.workRef||row?.displayRef||key);
+       if(ref&&!localPhases.has(ref))localPhases.set(ref,row);
+     }
+   }
+   return localPhases;
+ }
+ function phase(ref, local){
    const k=refKey(ref);
    if(cloudLoaded&&phaseMap.has(k))return classified(phaseMap.get(k));
-   // Evita depender del ldh_db obsoleto si la nube confirma otra fase.
-   const local=parse(read('ldh_db'),{}),map=local?.phaseFlowV19;
-   if(map)for(const [key,row]of Object.entries(map))if(refKey(row?.workRef||row?.displayRef||key)===k)return classified(row);
-   return 'unknown';
+   return classified((local||readLocalPhases()).get(k));
  }
  function scan(){
    const refs=new Set();for(const st of [localStorage,sessionStorage])try{for(let i=0;i<st.length;i++){const key=st.key(i)||'';if(key.startsWith(prefix))refs.add(key.slice(prefix.length));}}catch(_){}
@@ -34191,20 +34211,21 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
    busy=true;
    try{
      host.querySelectorAll('.ldh-v191-pending,.ldh-v192-pending,.ldh-v193-pending').forEach(el=>el.remove());
-     const visible=new Set();
+     const visible=new Set(), local=readLocalPhases();
      for(const card of host.querySelectorAll('.item[data-ref]')){
        const ref=card.dataset.ref,key=refKey(ref);
-       const status=phase(ref);
+       const status=phase(ref,local);
        if(status==='closed')card.style.setProperty('display','none','important');
        else card.style.removeProperty('display');
        visible.add(key);
      }
      for(const entry of scan()){
-       const key=refKey(entry.ref);if(visible.has(key)||phase(entry.ref)==='closed')continue;
+       const key=refKey(entry.ref);if(visible.has(key))continue;
+       const status=phase(entry.ref,local);if(status==='closed')continue;
        // Recuperamos solo si se conoce una fase activa, o si Prep no se envio a produccion.
        const metaStage=txt(entry.meta?.fase||entry.meta?.estado).toLowerCase();
        const advanced=!!(entry.meta?.en_fabricacion||entry.meta?.en_pintura||entry.meta?.en_almacen||entry.meta?.entregado||/fabric|pint|almac|entreg/.test(metaStage));
-       if(advanced && phase(entry.ref)!=='active')continue;
+       if(advanced && status!=='active')continue;
        const count=entry.lines.filter(l=>l&&num(l.qty_pedida??l.pedida??l.qty??l.cantidad)>num(l.qty_recibida??l.recibida)+TOL).length;
        const ident=txt(entry.meta.identification||entry.meta.workIdentification||entry.meta.workLabel||entry.meta.referenceLabel);
        const card=document.createElement('div');card.className='item ldh-v193-pending';card.dataset.ref=entry.ref;
@@ -34215,9 +34236,10 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
        card.onclick=()=>{if(typeof window.abrirPedido==='function')window.abrirPedido(entry.ref);};
        host.appendChild(card);visible.add(key);
      }
-   }finally{busy=false;revealIfVerified();}
+     revealIfVerified(host);
+   }finally{busy=false;}
  }
- function schedule(){if(scheduled)return;scheduled=true;setTimeout(reconcile,30);}
+ function schedule(){if(scheduled)return;scheduled=true;queueMicrotask(reconcile);}
  function install(){
    const old=window.cargarLista;
    if(typeof old!=='function'){setTimeout(install,100);return;}
@@ -34229,7 +34251,7 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
        host.style.visibility='hidden';
      let result;
      try{result=old.apply(this,arguments);}catch(e){if(host)host.style.visibility='';throw e;}
-     baseListRendered=true;cancelReveal();stableFrom=Date.now();schedule();return result;
+     baseListRendered=true;schedule();return result;
    };
    wrapped.__ldhPrepV193=true;window.cargarLista=wrapped;try{cargarLista=wrapped;}catch(_){}
    schedule();
@@ -34263,11 +34285,15 @@ console.info('[Preparacion V187] Recibir compra solo intercepta materiales con S
        // R197: se cierra la lista DURANTE toda la reconciliacion del snapshot.
        document.documentElement.classList.remove('ldh-prep-list-ready-v195');
        const host=document.getElementById('lista');if(host)host.style.visibility='hidden';
-       cancelReveal();phaseMap=interpretCloud(snap.data()||{});cloudLoaded=true;cacheHold=false;verifiedEpoch=++snapshotEpoch;stableFrom=Date.now();lastError='';schedule();try{window.LDH_PREP_R194_REFRESH?.();}catch(_){}
+       phaseMap=interpretCloud(snap.data()||{});cloudLoaded=true;cacheHold=false;verifiedEpoch=++snapshotEpoch;lastError='';schedule();try{window.LDH_PREP_R194_REFRESH?.();}catch(_){}
      },err=>{hideUntilVerified();lastError=String(err?.message||err);showLocalOption(lastError);console.warn('[Preparacion V193] Sin consulta de fases en nube; se conserva lista sin borrar datos:',lastError);});
    }catch(e){lastError=String(e?.message||e);showLocalOption(lastError);console.warn('[Preparacion V193] Estado fase',e);}
  }
- if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{install();cloud();},{once:true});else{install();cloud();}
+ window.addEventListener('ldh:prep-initial-list-ready',()=>{
+   if(!baseListRendered&&typeof window.cargarLista==='function')window.cargarLista();
+   schedule();
+ });
+ install();cloud();
  window.addEventListener('storage',e=>{if(e.key==='ldh_db'||e.key?.startsWith(prefix)||e.key?.startsWith('prep_meta_'))schedule();});
  window.LDH_PREP_V193_LOOKUP=(ref)=>({ready:cloudLoaded,found:phaseMap.has(refKey(ref)),row:phaseMap.get(refKey(ref))||null,status:phase(ref),error:lastError});
  window.LDH_PREP_V193_STATUS=()=>({cloudLoaded,cacheHold,snapshotEpoch,verifiedEpoch,refs:phaseMap.size,lastError,diagnostico:['OT-260902-002','OT-261013-002'].map(ref=>({ref,phase:phase(ref),nube:phaseMap.get(ref)?.flow||null}))});
