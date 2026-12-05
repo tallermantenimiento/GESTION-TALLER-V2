@@ -3,7 +3,6 @@
   const DB = 'ldh_compra_conjunta_v1';
   const STORE = 'pendientes';
   const REGISTERED = 'registrada:';
-  const SESSION_OVERRIDE = '__ldh_session_override_v58__:';
   const plans = new Map();
 
   function open() {
@@ -28,58 +27,6 @@
     } finally { db.close(); }
   }
 
-  function snapshot(writes) {
-    return writes.map(([key]) => [key, localStorage.getItem(key), sessionStorage.getItem(key)]);
-  }
-
-  const isPartRecord=key=>key.startsWith('prep_meta_')||key.startsWith('prep_recepcion_');
-
-  function verify(writes, before) {
-    const actual=snapshot(writes);
-    if (JSON.stringify(actual.filter(([key])=>isPartRecord(key))) !==
-        JSON.stringify(before.filter(([key])=>isPartRecord(key)))) {
-      throw new Error('Las fichas han cambiado desde Cálculo. Vuelve a enviar el conjunto desde Agenda para revisar los datos actuales.');
-    }
-    return actual;
-  }
-
-  function register(writes, before) {
-    const actual=verify(writes, before);
-    const written = [];
-    try {
-      for (let i = 0; i < writes.length; i++) {
-        localStorage.setItem(...writes[i]);
-        written.push(actual[i]);
-      }
-    } catch (error) {
-      for (const [k] of written) localStorage.removeItem(k);
-      for (const [k,v] of written) if (v !== null) localStorage.setItem(k,v);
-      throw error;
-    }
-  }
-
-  function registerInSession(draft) {
-    verify(draft.writes, draft.before);
-    const records = draft.writes.filter(([key]) => isPartRecord(key));
-    const writes = records.flatMap(([key,value]) => [[key,value],[SESSION_OVERRIDE+key,'1']]);
-    writes.push(['prep_import_group_guard_v170', JSON.stringify({
-      ts:Date.now(),groupId:draft.plan.groupId,refs:draft.plan.parts.map(part=>part.reference)
-    })]);
-    const before = writes.map(([key])=>[key,sessionStorage.getItem(key)]);
-    let written=0;
-    try {
-      for (const [key,value] of writes) {
-        sessionStorage.setItem(key,value);
-        written++;
-      }
-    } catch (error) {
-      const touched=before.slice(0,written);
-      for (const [key] of touched) sessionStorage.removeItem(key);
-      for (const [key,value] of touched) if(value!==null)sessionStorage.setItem(key,value);
-      throw error;
-    }
-  }
-
   async function rememberPlan(plan) {
     await access('readwrite', store => store.put({registeredPlan:plan}, REGISTERED+plan.groupId));
     plans.set(plan.groupId,plan);
@@ -89,6 +36,74 @@
     const range=IDBKeyRange.bound(REGISTERED,REGISTERED+'\uffff');
     const entries=await access('readonly', store => store.getAll(range));
     for (const {registeredPlan:plan} of entries) if(plan?.groupId)plans.set(plan.groupId,plan);
+  }
+
+  function buildRecords(plan) {
+    if(!plan?.masterOrderId||!plan.groupId||!plan.masterReference||!Array.isArray(plan.parts)||plan.parts.length<2||
+       !Array.isArray(plan.materials)||!plan.materials.length) throw Error('El plan guardado está incompleto.');
+    const records=plan.parts.map((part,index)=>{
+      if(!part.reference.startsWith(plan.masterReference+'-')||!part.partId||
+        !part.concept||!Number.isInteger(part.quantity)||part.quantity<1)throw Error('Hay una partida sin referencia, concepto o cantidad válida.');
+      const ref=part.reference, label=part.partDescription||part.concept;
+      const lines=plan.materials.flatMap(material=>{
+        const total=Number(material.perPart?.[part.partId]||0);
+        if(!Number.isFinite(total)||total<0)throw Error('El plan tiene una cantidad de material inválida.');
+        if(!total)return [];
+        const bar=material.kind!=='unit'&&!material.pletina;
+        const unit=bar?'barra':material.pletina?'mm':'ud',qty=bar?total/6000:total;
+        return [{mat:material.name,name:material.name,material:material.name,unit,unidad:unit,
+          qty_pedida:qty,pedida:qty,qty_recibida:0,recibida:0,aplicado_qty:0,ok:false,toBuy:false,
+          ...(material.linked?{linked_matId:material.linked,stockMatId:material.linked}:{}),
+          ...(unit!=='ud'?{total_mm:total,mm:total}:{}),
+          shared_v10:true,shared_v10_group:plan.groupId,
+          ...(bar?{shared_v10_mm:total,shared_v11_pending:true,compra_conjunta_recepcion_exclusiva_v11:true}:{})}];
+      });
+      return {ref,lines,meta:{
+        ref,referencia:ref,technical_ref:ref,display_ref:ref,identification:label,workIdentification:label,
+        concepto:part.concept,empresa:plan.company,company:plan.company,
+        agenda_order_id:plan.masterOrderId,composite_version:8,composite_shared_v8:true,
+        composite_group_id:plan.groupId,composite_master_order_id:plan.masterOrderId,
+        composite_master_reference:plan.masterReference,composite_master_identification:plan.masterIdentification||'',
+        composite_master_concept:plan.masterConcept||'',composite_part_id:part.partId,composite_part_reference:ref,
+        composite_part_index:index+1,composite_part_count:plan.parts.length,composite_part_quantity:part.quantity,
+        unidades:part.quantity,cantidad:part.quantity,tipo_hierro:part.ironType||'',ral:part.ral||'',
+        fecha:Date.now(),estado:'pendiente',fase:'preparacion'
+      }};
+    });
+    if(new Set(records.map(record=>record.ref)).size!==records.length||
+       new Set(plan.parts.map(part=>part.partId)).size!==records.length)throw Error('El conjunto contiene partidas duplicadas.');
+    return records;
+  }
+
+  function hasActivity(meta, lines) {
+    return meta.deleted_from_preparation||meta.closed_from_preparation||meta.en_fabricacion||
+      meta.en_almacen||meta.entregado||/fabric|pintur|almac|entreg/i.test(meta.fase||meta.estado||'')||
+      lines.some(line=>[line.qty_recibida,line.recibida,line.aplicado_qty,line.stock_consumed_qty].some(value=>Number(value)>0));
+  }
+
+  function mergeRecords(current, records, local={}) {
+    const changes={};
+    for (const {ref,meta,lines} of records) {
+      const mk='prep_meta_'+ref, lk='prep_recepcion_'+ref;
+      const before=JSON.parse(current[mk]??'{}')||{}, previous=JSON.parse(current[lk]??'[]');
+      if(!Array.isArray(previous))throw Error('La ficha '+ref+' requiere revisión.');
+      const group=before.composite_group_id||before.compositeGroupId;
+      if((group&&group!==meta.composite_group_id)||(!group&&(before.concepto||before.empresa||before.agenda_order_id||previous.length))) {
+        throw Error('La ficha '+ref+' ya pertenece a otro trabajo. Se ha conservado.');
+      }
+      if(hasActivity(JSON.parse(local[mk]??'{}')||{},JSON.parse(local[lk]??'[]')||[])&&
+        (local[mk]!==current[mk]||local[lk]!==current[lk]))throw Error('La ficha '+ref+' tiene avances locales pendientes de confirmar. Se ha conservado.');
+      const advanced=hasActivity(before,previous);
+      if(advanced) {
+        if(group&&before.concepto&&current[lk]!=null)continue;
+        throw Error('La ficha '+ref+' tiene actividad anterior y requiere revisión.');
+      }
+      if(!before.concepto||!group||!previous.length){
+        changes[mk]=JSON.stringify({...before,...meta,fecha:before.fecha||meta.fecha});
+      }
+      if(!previous.length)changes[lk]=JSON.stringify(lines);
+    }
+    return changes;
   }
 
   function get(group) {
@@ -153,22 +168,12 @@
       retry.disabled = true;
       try {
         const current = await get(plan.groupId);
-        if (current?.token !== draft.token) throw new Error('El conjunto se ha actualizado en otra pestaña. Recarga para ver la versión actual.');
-        let sessionOnly=false;
-        try {
-          register(current.writes, current.before);
-        } catch (error) {
-          if (error.name !== 'QuotaExceededError') throw error;
-          await rememberPlan(current.plan);
-          registerInSession(current);
-          sessionOnly=true;
-        }
-        let synced=false;
-        if (typeof window.__ldhPrepSyncNow === 'function') {
-          try { synced=await Promise.race([window.__ldhPrepSyncNow('registro_compra_conjunta'),new Promise(resolve=>setTimeout(resolve,3000))])===true; } catch (_) {}
-        }
-        if(!sessionOnly||synced)try { await remove(plan.groupId, draft.token); } catch (_) {}
-        location.replace('preparacion_pedidos.html?ldhCompositeV8=1&v=20261205-4&groupId=' + encodeURIComponent(plan.groupId));
+        if (current&&current.token!==draft.token)throw Error('El conjunto se ha actualizado en otra pestaña. Recarga para ver la versión actual.');
+        if(typeof window.__ldhPrepRecoverComposite!=='function')throw Error('Preparación está iniciándose. Espera a que se conecte y vuelve a pulsar.');
+        await rememberPlan(plan);
+        await window.__ldhPrepRecoverComposite(buildRecords(plan));
+        if(current)try { await remove(plan.groupId, draft.token); } catch (_) {}
+        location.replace('preparacion_pedidos.html?ldhCompositeV8=1&v=20261205-5&groupId=' + encodeURIComponent(plan.groupId));
       } catch (error) {
         retry.disabled = false;
         status.textContent = error.name === 'QuotaExceededError'
@@ -186,9 +191,20 @@
     host.style.cssText = 'background:#172438;color:#eef8ff;border:1px solid #58b4c7;border-radius:12px;padding:18px;margin:12px;font:inherit;';
     document.body.prepend(host);
     try {
-      const draft = group ? await get(group) : (await access('readonly', store=>store.getAll()))
-        .filter(row=>row.writes&&row.plan?.masterReference===reference)
+      let draft = group ? await get(group) : (await access('readonly', store=>store.getAll()))
+        .filter(row=>row.token&&row.plan?.masterReference===reference)
         .sort((a,b)=>String(b.plan.createdAt).localeCompare(String(a.plan.createdAt)))[0];
+      if(!draft){
+        await ready;
+        const available=[...plans.values()];
+        for(const storage of [localStorage,sessionStorage])for(let i=0;i<storage.length;i++){
+          const key=storage.key(i);if(!key?.startsWith('LDH_COMP_BATCH_V1_'))continue;
+          try{const item=JSON.parse(storage.getItem(key));if(item?.masterReference)available.push(item);}catch(_){}
+        }
+        const plan=available.filter(item=>group?item.groupId===group:item.masterReference===reference)
+          .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+        if(plan)draft={plan};
+      }
       if (!draft) throw new Error('No se ha encontrado esa compra pendiente en este navegador.');
       renderPending(draft, host);
     } catch (error) {
@@ -196,7 +212,7 @@
     }
   }
   const ready=/\/preparacion_pedidos\.html$/i.test(location.pathname)?loadPlans().catch(()=>{}):Promise.resolve();
-  window.LDHCompraPendiente = {get, save, snapshot, register, remove, ready, registeredPlan:group=>plans.get(group)};
+  window.LDHCompraPendiente = {get, save, remove, ready, mergeRecords, registeredPlan:group=>plans.get(group)};
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showPending, {once:true});
   else void showPending();
 })();

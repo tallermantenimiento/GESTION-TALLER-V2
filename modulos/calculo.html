@@ -2158,7 +2158,7 @@ console.info('[Calculo V26] Recalculo tras borrado robusto incluso con recepcion
 <script id="LDH_COMPUESTAS_LOCAL_CANDIDATA_V2">
 (function(){
 'use strict';
-const HANDOFF='ldh_agenda_to_calculo_v1', PREFIX='LDH_COMP_BATCH_V1_', LAST='LDH_COMP_BATCH_LAST_V1';
+const HANDOFF='ldh_agenda_to_calculo_v1';
 const n=v=>{const x=Number(String(v??0).replace(',','.'));return Number.isFinite(x)?x:0};
 const t=v=>String(v??'').trim();
 const esc=s=>t(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[c]));
@@ -2401,38 +2401,6 @@ function render(){
  send.disabled=plan.errors.length>0;
  send.title=send.disabled?'Corrige los errores de cálculo antes de crear el conjunto.':'Los despieces no definidos son estimaciones: comprobar antes de cortar.';
 }
-function saveCompositeWrites(writes){
- const previous=writes.map(([key])=>[key,localStorage.getItem(key)]);
- const written=[];
- try{
-   for(let i=0;i<writes.length;i++){
-     const [key,value]=writes[i];
-     localStorage.setItem(key,value);
-     written.push(previous[i]);
-   }
- }catch(error){
-   // Remove new entries before restoring old values, so rollback can reuse their space.
-   for(const [key] of written)localStorage.removeItem(key);
-   for(const [key,value] of written)if(value!==null)localStorage.setItem(key,value);
-   throw error;
- }
-}
-function releaseCurrentHandoff(){
- const raw=localStorage.getItem(HANDOFF);
- if(!raw)return null;
- try{
-   const handoff=JSON.parse(raw);
-   if(!handoff.bulkCompositeV1||handoff.orderId!==payload.orderId||
-      handoff.compositeGroupId!==payload.compositeGroupId||handoff.createdAtMs!==payload.createdAtMs)return null;
-   // This is the consumed transfer from Agenda, not an order or a stock record.
-   const saved=sessionStorage.getItem(HANDOFF);
-   if(saved!==null&&saved!==raw)return null;
-   if(saved===null)sessionStorage.setItem(HANDOFF,raw);
-   if(sessionStorage.getItem(HANDOFF)!==raw||localStorage.getItem(HANDOFF)!==raw)return null;
-   localStorage.removeItem(HANDOFF);
-   return raw;
- }catch(_){return null;}
-}
 let sendingComposite=false;
 async function send(){
  if(sendingComposite)return;
@@ -2443,86 +2411,19 @@ async function send(){
    if(!confirm('Este grupo contiene perfiles sin despiece. Se crearán barras mínimas TEÓRICAS y el reparto será por milímetros, sin validar el aprovechamiento de corte. ¿Continuar con una estimacion que debe comprobarse antes del corte?'))return;
    obj.theoreticalMmAllocation=true;obj.cutsUnverified=true;
  }
- // V8: crear fichas reales de Preparación sin adjudicar/recibir material por segunda vez.
- // Las recepciones y los cortes quedan gobernados por el libro físico común.
- // Se admite convertir una OT compuesta antigua SOLO si no tiene ninguna recepción ni adjudicación previa.
- const mappings=[];
- for(const part of obj.parts){
-   const ref=t(part.reference),key='prep_recepcion_'+ref,metaKey='prep_meta_'+ref;
-   if(!ref||!part.partId)return alert('Hay una partida sin referencia o identidad.');
-   const oldLines=localStorage.getItem(key)||sessionStorage.getItem(key);
-   let oldMeta=null;try{oldMeta=JSON.parse(localStorage.getItem(metaKey)||sessionStorage.getItem(metaKey)||'null');}catch(_){}
-   if(oldLines!==null||oldMeta!==null){
-     // Solo se permiten fichas creadas exactamente por la misma generación sin movimientos.
-     if(!oldMeta||oldMeta.composite_group_id!==obj.groupId||oldMeta.deleted_from_preparation){
-       return alert('La partida '+ref+' existe, pero no coincide con este conjunto o está eliminada. Se protege su ficha.');
-     }
-     const lines=JSON.parse(oldLines||'[]');
-     if(lines.some(x=>Number(x.qty_recibida||0)>0||Number(x.aplicado_qty||0)>0||Number(x.stock_consumed_qty||0)>0)||oldMeta.unassignedBorrow?.items?.length){
-       return alert('La partida '+ref+' tiene recepciones, reservas o deuda. No es seguro convertirla automáticamente. Se conserva intacta.');
-     }
-     const state=String(oldMeta.fase||oldMeta.estado||'').toLowerCase();
-     if(/fabric|pintur|almacen|entreg/.test(state)||oldMeta.en_fabricacion||oldMeta.en_almacen||oldMeta.entregado){
-       return alert('La partida '+ref+' ya ha avanzado. No se modifica.');
-     }
-   }
-   mappings.push({part,ref,key,metaKey,oldMeta,oldLines});
- }
- const at=Date.now();
- const staged=mappings.map(({part,ref,key,metaKey,oldMeta,oldLines})=>({key,metaKey,
-   lines:oldLines?JSON.parse(oldLines):[],
-   meta:{...(oldMeta||{}),ref,referencia:ref,technical_ref:ref,identification:oldMeta?.identification||part.partDescription||part.concept||'',workIdentification:oldMeta?.workIdentification||part.partDescription||part.concept||'',
-     display_ref:ref,concepto:part.concept,empresa:obj.company,company:obj.company,
-     composite_version:8,composite_shared_v8:true,composite_group_id:obj.groupId,
-     composite_master_order_id:obj.masterOrderId,composite_master_reference:obj.masterReference,
-     composite_master_identification:obj.masterIdentification||'',composite_master_concept:obj.masterConcept||'',
-     composite_part_id:part.partId,composite_part_reference:ref,composite_part_count:obj.parts.length,
-     composite_part_index:obj.parts.findIndex(x=>x.partId===part.partId)+1,
-     composite_part_quantity:part.quantity,unidades:part.quantity,cantidad:part.quantity,
-     tipo_hierro:part.ironType||oldMeta?.tipo_hierro||'',ral:part.ral||oldMeta?.ral||'',fecha:oldMeta?.fecha||at,estado:'pendiente',fase:'preparacion',
-     en_fabricacion:false,en_almacen:false,entregado:false,
-     createdAt:new Date(at).toISOString()}}));
- // The plan and all part records belong to the same persistent transaction.
- const writes=[
-   ...staged.flatMap(x=>[[x.key,JSON.stringify(x.lines)],[x.metaKey,JSON.stringify(x.meta)]]),
-   [PREFIX+obj.groupId,JSON.stringify(obj)],[LAST,obj.groupId]
- ];
- const pending=window.LDHCompraPendiente;
- let released=null;
  sendingComposite=true;
- try{
-   try{saveCompositeWrites(writes);}
-   catch(error){
-     if(error.name!=='QuotaExceededError')throw error;
-     released=releaseCurrentHandoff();
-     if(released===null)throw error;
-     saveCompositeWrites(writes);
-   }
+ try {
+   const pending=window.LDHCompraPendiente;
+   const draft={plan:obj,token:crypto.randomUUID()};
+   await pending.save(draft);
+   const saved=await pending.get(obj.groupId);
+   if(saved?.token!==draft.token)throw Error('No se pudo comprobar el guardado.');
+   rememberVerifiedCuts();
+   location.href='preparacion_pedidos.html?ldhCompraPendiente='+encodeURIComponent(obj.groupId)+'&v=20261205-5';
  }catch(error){
-   if(released!==null&&localStorage.getItem(HANDOFF)===null)try{localStorage.setItem(HANDOFF,released);}catch(_){}
-   if(error.name==='QuotaExceededError'&&pending){
-     try{
-       const draft={plan:obj,writes,before:pending.snapshot(writes),token:crypto.randomUUID()};
-       await pending.save(draft);
-       const saved=await pending.get(obj.groupId);
-       if(saved?.token!==draft.token)throw Error('No se pudo comprobar el guardado.');
-       location.href='preparacion_pedidos.html?ldhCompraPendiente='+encodeURIComponent(obj.groupId)+'&v=20261205-4';
-       return;
-     }catch(fallbackError){
-       alert('No se ha podido guardar la compra conjunta. El cálculo sigue abierto. '+fallbackError.message);
-     }
-   }else alert('No se pudo guardar el conjunto: '+error.message);
    sendingComposite=false;
-   return;
+   alert('No se ha podido guardar la compra conjunta. El cálculo sigue abierto. '+error.message);
  }
- // Only the persistent copy is needed in Preparación. A failed secondary cache is not a failed send.
- try{sessionStorage.removeItem(PREFIX+obj.groupId);sessionStorage.setItem(LAST,obj.groupId);}catch(_){}
- rememberVerifiedCuts();
- if(pending)try{
-   const draft=await pending.get(obj.groupId);
-   if(draft)await pending.remove(obj.groupId,draft.token);
- }catch(_){}
- location.href='preparacion_pedidos.html?ldhCompositeV8=1&groupId='+encodeURIComponent(obj.groupId);
 }
 function init(){
  const params=new URLSearchParams(location.search);
@@ -2537,7 +2438,7 @@ function init(){
  const oldCard=document.querySelector('.card.no-print');if(oldCard)oldCard.style.display='none';
  const base=document.querySelector('.hero')||document.querySelector('.wrap');if(!base)return;
  const sect=document.createElement('section');sect.className='card';sect.id='ldhBulkCalc';
- sect.innerHTML=`<h2>🧩 Cálculo conjunto · ${esc(payload.masterReference)} <span class="pill">R4</span></h2>
+ sect.innerHTML=`<h2>🧩 Cálculo conjunto · ${esc(payload.masterReference)} <span class="pill">R5</span></h2>
  <p class="muted">${payload.parts.length} partidas · Conservamos las recetas estándar y variables sin modificarlas. El despiece es opcional y las barras sin despiece son estimaciones para pruebas.</p>
  <label>Merma por corte (mm)</label><input type="number" id="ldhBulkKerf" min="0" max="20" step="0.1" value="3" style="max-width:140px">
  <div id="ldhBulkParts"></div>

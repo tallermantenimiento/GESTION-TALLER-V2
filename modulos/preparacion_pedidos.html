@@ -581,7 +581,7 @@ body{padding:20px!important}
 .control-panel{border-color:var(--ldh-line)!important;background:rgba(13,33,57,.75)!important;border-radius:15px!important}
 @media(max-width:780px){body{padding:10px!important}.ldh-prep-topbar{padding:10px!important}.ldh-prep-brand{max-width:100%!important;flex-basis:auto!important}#vistaLista.card,#vistaDetalle.card{padding:13px!important}}
 </style>
-<script src="../ldh_compra_conjunta_pendiente.js?v=20261205-4"></script>
+<script src="../ldh_compra_conjunta_pendiente.js?v=20261205-5"></script>
 </head>
 <body>
 
@@ -17290,6 +17290,34 @@ function LDH_prepVolverMenu(){
   }
 
   window.__ldhPrepSyncNow = function(reason){ return pushNow(reason || "manual_v6"); };
+  window.__ldhPrepRecoverComposite = async function(records){
+    if(!booted||!ensureFirebase())throw Error('Preparación todavía no está conectada a la nube.');
+    const merge=window.LDHCompraPendiente.mergeRecords, local={};
+    for (const {ref} of records)for(const prefix of ['prep_meta_','prep_recepcion_']){
+      const key=prefix+ref,value=getValue(key);if(value!==null)local[key]=value;
+    }
+    merge(local,records);
+    const target=docRef();
+    const confirmed=await db().runTransaction(async transaction=>{
+      const snapshot=await transaction.get(target);
+      if(!snapshot.exists)throw Error('No se pudo comprobar el estado de Preparación en la nube.');
+      const previous=snapshot.data()||{},data=previous.data;
+      if(!data||typeof data!=='object'||Array.isArray(data))throw Error('El registro de Preparación no tiene el formato esperado.');
+      const changes=merge(data,records,local),next={...data,...changes};
+      if(Object.keys(changes).length){
+        transaction.set(target,{...previous,data:next,keys:Object.keys(next).sort(),
+          updatedAt:Math.max(Date.now(),Number(previous.updatedAt||0)+1),updatedBy:cid(),reason:'recuperar_compra_conjunta'});
+      }
+      return Object.fromEntries(records.flatMap(({ref})=>['prep_meta_'+ref,'prep_recepcion_'+ref]).filter(key=>next[key]!=null).map(key=>[key,next[key]]));
+    });
+    const wasApplying=applyingRemote;
+    applyingRemote=true;
+    try{
+      for(const [key,value] of Object.entries(confirmed))setBoth(key,value);
+      if(Object.entries(confirmed).some(([key,value])=>getValue(key)!==value))throw Error('Las fichas están guardadas en la nube. Este navegador no tiene espacio para abrirlas.');
+    }finally{applyingRemote=wasApplying;}
+  };
+
   window.__ldhPrepSyncV6Debug = function(){ return {cid:cid(), lastLocalHash:lastLocalHash, lastRemoteAt:lastRemoteAt, data:collectData()}; };
 
   const iv = setInterval(function(){ if(ensureFirebase()){ clearInterval(iv); boot(); } }, 300);
