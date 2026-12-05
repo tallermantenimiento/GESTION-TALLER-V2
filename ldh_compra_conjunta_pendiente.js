@@ -2,6 +2,9 @@
   'use strict';
   const DB = 'ldh_compra_conjunta_v1';
   const STORE = 'pendientes';
+  const REGISTERED = 'registrada:';
+  const SESSION_OVERRIDE = '__ldh_session_override_v58__:';
+  const plans = new Map();
 
   function open() {
     return new Promise((resolve, reject) => {
@@ -29,21 +32,63 @@
     return writes.map(([key]) => [key, localStorage.getItem(key), sessionStorage.getItem(key)]);
   }
 
-  function register(writes, before) {
-    if (JSON.stringify(snapshot(writes)) !== JSON.stringify(before)) {
+  const isPartRecord=key=>key.startsWith('prep_meta_')||key.startsWith('prep_recepcion_');
+
+  function verify(writes, before) {
+    const actual=snapshot(writes);
+    if (JSON.stringify(actual.filter(([key])=>isPartRecord(key))) !==
+        JSON.stringify(before.filter(([key])=>isPartRecord(key)))) {
       throw new Error('Las fichas han cambiado desde Cálculo. Vuelve a enviar el conjunto desde Agenda para revisar los datos actuales.');
     }
+    return actual;
+  }
+
+  function register(writes, before) {
+    const actual=verify(writes, before);
     const written = [];
     try {
       for (let i = 0; i < writes.length; i++) {
         localStorage.setItem(...writes[i]);
-        written.push(before[i]);
+        written.push(actual[i]);
       }
     } catch (error) {
       for (const [k] of written) localStorage.removeItem(k);
       for (const [k,v] of written) if (v !== null) localStorage.setItem(k,v);
       throw error;
     }
+  }
+
+  function registerInSession(draft) {
+    verify(draft.writes, draft.before);
+    const records = draft.writes.filter(([key]) => isPartRecord(key));
+    const writes = records.flatMap(([key,value]) => [[key,value],[SESSION_OVERRIDE+key,'1']]);
+    writes.push(['prep_import_group_guard_v170', JSON.stringify({
+      ts:Date.now(),groupId:draft.plan.groupId,refs:draft.plan.parts.map(part=>part.reference)
+    })]);
+    const before = writes.map(([key])=>[key,sessionStorage.getItem(key)]);
+    let written=0;
+    try {
+      for (const [key,value] of writes) {
+        sessionStorage.setItem(key,value);
+        written++;
+      }
+    } catch (error) {
+      const touched=before.slice(0,written);
+      for (const [key] of touched) sessionStorage.removeItem(key);
+      for (const [key,value] of touched) if(value!==null)sessionStorage.setItem(key,value);
+      throw error;
+    }
+  }
+
+  async function rememberPlan(plan) {
+    await access('readwrite', store => store.put({registeredPlan:plan}, REGISTERED+plan.groupId));
+    plans.set(plan.groupId,plan);
+  }
+
+  async function loadPlans() {
+    const range=IDBKeyRange.bound(REGISTERED,REGISTERED+'\uffff');
+    const entries=await access('readonly', store => store.getAll(range));
+    for (const {registeredPlan:plan} of entries) if(plan?.groupId)plans.set(plan.groupId,plan);
   }
 
   function get(group) {
@@ -109,33 +154,49 @@
       try {
         const current = await get(plan.groupId);
         if (current?.token !== draft.token) throw new Error('El conjunto se ha actualizado en otra pestaña. Recarga para ver la versión actual.');
-        register(current.writes, current.before);
-        try { await remove(plan.groupId, draft.token); } catch (_) {}
-        location.replace('preparacion_pedidos.html?ldhCompositeV8=1&groupId=' + encodeURIComponent(plan.groupId));
+        let sessionOnly=false;
+        try {
+          register(current.writes, current.before);
+        } catch (error) {
+          if (error.name !== 'QuotaExceededError') throw error;
+          await rememberPlan(current.plan);
+          registerInSession(current);
+          sessionOnly=true;
+        }
+        let synced=false;
+        if (typeof window.__ldhPrepSyncNow === 'function') {
+          try { synced=await Promise.race([window.__ldhPrepSyncNow('registro_compra_conjunta'),new Promise(resolve=>setTimeout(resolve,3000))])===true; } catch (_) {}
+        }
+        if(!sessionOnly||synced)try { await remove(plan.groupId, draft.token); } catch (_) {}
+        location.replace('preparacion_pedidos.html?ldhCompositeV8=1&v=20261205-4&groupId=' + encodeURIComponent(plan.groupId));
       } catch (error) {
         retry.disabled = false;
         status.textContent = error.name === 'QuotaExceededError'
-          ? 'El navegador sigue sin espacio para registrar las fichas. La compra conjunta permanece guardada y puedes copiar sus materiales.'
+          ? 'El navegador ha agotado también el espacio de la sesión. La compra conjunta sigue guardada.'
           : error.message;
       }
     };
   }
 
   async function showPending() {
-    const group = new URLSearchParams(location.search).get('ldhCompraPendiente');
-    if (!group || !/\/preparacion_pedidos\.html$/i.test(location.pathname)) return;
+    const params=new URLSearchParams(location.search);
+    const group=params.get('ldhCompraPendiente'), reference=params.get('ldhCompraReferencia');
+    if ((!group&&!reference) || !/\/preparacion_pedidos\.html$/i.test(location.pathname)) return;
     const host = document.createElement('section');
     host.style.cssText = 'background:#172438;color:#eef8ff;border:1px solid #58b4c7;border-radius:12px;padding:18px;margin:12px;font:inherit;';
     document.body.prepend(host);
     try {
-      const draft = await get(group);
+      const draft = group ? await get(group) : (await access('readonly', store=>store.getAll()))
+        .filter(row=>row.writes&&row.plan?.masterReference===reference)
+        .sort((a,b)=>String(b.plan.createdAt).localeCompare(String(a.plan.createdAt)))[0];
       if (!draft) throw new Error('No se ha encontrado esa compra pendiente en este navegador.');
       renderPending(draft, host);
     } catch (error) {
       host.textContent = error.message || 'No se pudo abrir la compra pendiente.';
     }
   }
-  window.LDHCompraPendiente = {get, save, snapshot, register, remove};
+  const ready=/\/preparacion_pedidos\.html$/i.test(location.pathname)?loadPlans().catch(()=>{}):Promise.resolve();
+  window.LDHCompraPendiente = {get, save, snapshot, register, remove, ready, registeredPlan:group=>plans.get(group)};
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showPending, {once:true});
   else void showPending();
 })();
