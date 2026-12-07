@@ -1535,7 +1535,12 @@ tbody td,td{border-color:rgba(148,163,184,.12)!important}
                   ⬆️ Importar JSON
                   <input type="file" accept="application/json" style="display:none" onchange="App.importConceptsJson(event)">
                 </label>
-</div>
+                <label class="btn btn-ghost">
+                    Importar borrador de Fusion
+                    <input id="cfgFusionDraftFile" type="file" accept=".json,application/json" hidden>
+                </label>
+            </div>
+            <p id="cfgFusionDraftStatus" role="status" style="margin:8px 0 0"></p>
 
             <div id="conceptPlanManager" class="ldh-plan-manager">
                 <div class="ldh-plan-head">
@@ -4008,15 +4013,19 @@ _uaPill(item){
         tr.innerHTML = `
             <td>
               <div style="display:flex; gap:8px; align-items:center;">
-                <input value="${name}" placeholder="Nombre (ej: Tubo 40)" style="flex:1; min-width:160px;">
+                <input placeholder="Nombre (ej: Tubo 40)" style="flex:1; min-width:160px;">
                 <button class="btn btn-chip" type="button" title="Elegir de Stock" onclick="App.openCfgStockModal(this.closest('tr'))">📦</button>
               </div>
               <div class="cfg-stock-pill" style="margin-top:6px; font-size:11px; opacity:.8;">${stockMatId ? 'Vinculado a Stock' : 'Sin vínculo a Stock'}</div>
             </td>
-            <td><input value="${mm}" placeholder="1000" style="width:80px"></td>
-            <td><input value="${v}" placeholder="cantidad" style="width:80px"></td>
+            <td><input placeholder="1000" style="width:80px"></td>
+            <td><input placeholder="cantidad" style="width:80px"></td>
             <td><button class="btn btn-ghost" style="color:red; padding:4px" onclick="this.closest('tr').remove()">x</button></td>
         `;
+        const [nameInput, mmInput, variableInput] = tr.querySelectorAll('input');
+        nameInput.value = name;
+        mmInput.value = mm;
+        variableInput.value = v;
         tbody.appendChild(tr);
 
         // Si hay stockMatId, intenta enriquecer la pill con datos del material
@@ -4476,10 +4485,16 @@ _uaPill(item){
 
       const { ok, materials } = this._loadStockForConfig();
       const mat = ok ? materials.find(m => m && (m.id === matId || (Array.isArray(m.aliasIds) && m.aliasIds.includes(matId)))) : null;
-      if(mat){
-        pill.innerHTML = `Vinculado: <b>${mat.name}</b> <span style="opacity:.8">(${mat.cat || ''}${mat.grp ? ' · '+mat.grp : ''})</span>`;
-      }else{
-        pill.innerHTML = `Vinculado a Stock (ID: <span style="opacity:.8">${matId}</span>)`;
+      const detail = document.createElement('span');
+      detail.style.opacity = '.8';
+      if (mat) {
+        const name = document.createElement('b');
+        name.textContent = mat.name;
+        detail.textContent = '(' + (mat.cat || '') + (mat.grp ? ' · ' + mat.grp : '') + ')';
+        pill.replaceChildren('Vinculado: ', name, ' ', detail);
+      } else {
+        detail.textContent = matId;
+        pill.replaceChildren('Vinculado a Stock (ID: ', detail, ')');
       }
       pill.style.opacity = '.95';
     },
@@ -4685,6 +4700,14 @@ _uaPill(item){
         let existingIdx = selectedOldName
             ? this.state.concepts.findIndex(c => c && c.name === selectedOldName)
             : this.state.concepts.findIndex(c => c && c.name === name);
+        if (document.getElementById('cfgListSel').dataset.fusionDraft) {
+            const nameKey = value => String(value || '').normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+            const used = [...this.state.concepts, ...(this.state.variableConceptsV1 || [])];
+            if (used.some(concept => nameKey(concept?.name) === nameKey(name))) {
+                return alert('Ya existe un concepto con ese nombre. Elige otro para guardar el despiece de Fusion.');
+            }
+        }
         const existingConcept = existingIdx >= 0 ? this.state.concepts[existingIdx] : null;
 
         const duplicateIdx = this.state.concepts.findIndex((c, i) => c && c.name === name && i !== existingIdx);
@@ -10109,6 +10132,93 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
       status.style.color='#b91c1c';
     }finally{button.disabled=false;button.textContent='Comprobar conexión'}
   });
+})();
+</script>
+<script>
+(() => {
+    const prefix = '#ldh-fusion=';
+    const nameKey = value => String(value || '').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+
+    function loadDraft(payload) {
+        const concept = payload?.concepts?.[0];
+        const name = typeof concept?.name === 'string' ? concept.name.trim() : '';
+        if (payload?.format !== 'ldh_concepts_v2' || !Array.isArray(payload.concepts) || payload.concepts.length !== 1 ||
+            !Array.isArray(payload.variableConceptsV1) || payload.variableConceptsV1.length || !name ||
+            !Array.isArray(concept.units) || concept.units.length ||
+            !Array.isArray(concept.lines) || !concept.lines.length) {
+            throw new Error('Selecciona el JSON de un despiece exportado desde Fusion.');
+        }
+
+        const links = concept.stockLinks?.lines || {};
+        const rows = concept.lines.map(line => {
+            const match = typeof line === 'string' && /^([^=\r\n]+)=(\d+(?:\.\d+)?)\*cantidad$/.exec(line);
+            if (!match || !match[1].trim() || !Number.isFinite(Number(match[2])) || Number(match[2]) <= 0) {
+                throw new Error('El despiece contiene un material o una longitud que no se puede importar.');
+            }
+            const material = match[1].trim();
+            const id = Object.hasOwn(links, material) ? links[material] : '';
+            return {material, mm: match[2], id: typeof id === 'string' ? id : ''};
+        });
+
+        const select = document.getElementById('cfgListSel');
+        const nameInput = document.getElementById('cfgName');
+        const draftStatus = document.getElementById('cfgFusionDraftStatus');
+        if ((nameInput.value.trim() || document.querySelector('#cfgTblLines tbody input') ||
+            document.querySelector('#cfgTblUnits tbody input')) &&
+            !window.confirm('¿Sustituir el contenido del editor por el despiece de Fusion?')) return;
+
+        window.LDH_VariableConceptConfigV2?.showMode('standard');
+        select.value = '';
+        select.dispatchEvent(new Event('change'));
+        select.dataset.fusionDraft = 'true';
+        document.getElementById('cfgTableEditor').style.display = 'block';
+        document.getElementById('cfgTextEditor').style.display = 'none';
+        const usedNames = new Set([...(App.state.concepts || []), ...(App.state.variableConceptsV1 || [])]
+            .map(entry => nameKey(entry?.name)));
+        let availableName = name;
+        for (let suffix = 2; usedNames.has(nameKey(availableName)); suffix++) {
+            availableName = name + ' (' + suffix + ')';
+        }
+        nameInput.value = availableName;
+        document.getElementById('cfgVars').value = 'cantidad';
+        rows.forEach(row => App.addConfigRow('cfgTblLines', row.material, row.mm, 'cantidad', row.id));
+        App.tableToText();
+        const pending = Array.isArray(concept.ldhPendingStockMaterials)
+            ? concept.ldhPendingStockMaterials.filter(value => typeof value === 'string') : [];
+        draftStatus.textContent = 'Despiece de Fusion cargado. Revisa los materiales y pulsa Guardar Concepto.' +
+            (pending.length ? ' Pendientes de Stock en Fusion: ' + pending.join(', ') + '.' : '');
+        nameInput.focus();
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        const select = document.getElementById('cfgListSel');
+        const status = document.getElementById('cfgFusionDraftStatus');
+        const clearStatus = () => {
+            delete select.dataset.fusionDraft;
+            status.textContent = '';
+        };
+        select.addEventListener('change', clearStatus);
+        window.addEventListener('ldh:concept-saved', clearStatus);
+
+        const showError = error => { status.textContent = error.message; };
+        document.getElementById('cfgFusionDraftFile').addEventListener('change', async event => {
+            const input = event.target;
+            const file = input.files[0];
+            if (!file) return;
+            try { loadDraft(JSON.parse(await file.text())); }
+            catch (error) { showError(error); }
+            finally { input.value = ''; }
+        });
+
+        if (!location.hash.startsWith(prefix)) return;
+        const encoded = location.hash.slice(prefix.length);
+        history.replaceState(history.state, '', location.pathname + location.search);
+        setTimeout(() => {
+            try { loadDraft(JSON.parse(decodeURIComponent(encoded))); }
+            catch (error) { showError(error); }
+        }, 0);
+    });
 })();
 </script>
 </body></html>
