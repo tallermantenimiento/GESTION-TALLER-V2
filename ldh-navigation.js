@@ -194,6 +194,7 @@
 
   if (!location.pathname.startsWith(modulePath)) return;
   const fromMenu = isMenu(document.referrer);
+  const standaloneConfig = window.top === window && location.pathname === modulePath + 'configuracion.html';
   if (fromMenu) document.documentElement.classList.add('ldh-from-menu');
 
   const style = document.createElement('style');
@@ -218,7 +219,10 @@
     function update(link) {
       const href = link.getAttribute('href');
       if (href ? isMenu(href) : menuHandler.test(link.getAttribute('onclick') || '')) {
-        if (fromMenu) {
+        // Fusion opens Configuración in its own tab without an LDH referrer.
+        // Keep the module's own top-bar return link available in that tab.
+        if (fromMenu || (standaloneConfig && link.closest('.ldh-module-topbar'))) {
+          link.removeAttribute('data-ldh-menu-hidden');
           if (link.textContent.trim() !== returnLabel) link.textContent = returnLabel;
         } else {
           link.setAttribute('data-ldh-menu-hidden', '');
