@@ -402,9 +402,9 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 
     <section class="card">
       <h2 style="margin-top:0">Optimización de Barras (estándar 6.000 mm)</h2>
-      <div class="muted" style="margin:-6px 0 12px">Las PLETINAS se mantienen en mm reales; la barra a comprar se decidirá en Preparación según el stock disponible.</div>
+      <div class="muted" style="margin:-6px 0 12px">Las PLETINAS se mantienen en mm reales; la barra a comprar se decidirá en Preparación según el stock disponible. Los perfiles con despiece se optimizan con 3 mm por corte.</div>
       <table>
-        <thead><tr><th>Perfil</th><th class="right">Total m</th><th class="right">Barras necesarias</th><th class="right">Merma mm</th></tr></thead>
+        <thead><tr><th>Perfil</th><th class="right">Total m</th><th class="right">Barras necesarias</th><th class="right">Sobrante (mm)</th></tr></thead>
         <tbody id="barRows"></tbody>
       </table>
     </section>
@@ -415,6 +415,34 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   const DB_KEYS = ["ldh_db","TallerFlowDB"];
   const AGENDA_HANDOFF_KEY = "ldh_agenda_to_calculo_v1";
   const BAR_MM = 6000;
+  const FUSION_KERF_MM = 3;
+
+  function packBarCuts(cuts,barMm,kerf) {
+    const buckets=[], rejected=[];
+    for(const cut of cuts.slice().sort((a,b)=>b.mm-a.mm)){
+      const used=cut.mm+kerf;
+      if(used>barMm+1e-8){rejected.push(cut.mm);continue;}
+      let bucket=buckets.find(b=>b.used+used<=barMm+1e-8);
+      if(!bucket){bucket={used:0,cuts:[]};buckets.push(bucket);}
+      bucket.cuts.push(cut);bucket.used+=used;
+    }
+    return {buckets,rejected,remainder:buckets.reduce((sum,b)=>sum+Math.max(0,barMm-b.used),0)};
+  }
+  window.LDHPackBarCuts=packBarCuts;
+
+  function fusionRecipeCuts(concept,line,multiplier) {
+    const map=concept.cutsV1;
+    if(concept.commercialBarMmV1!==BAR_MM || !map || !Object.hasOwn(map,line.name)) return null;
+    const entries=map[line.name];
+    if(!Array.isArray(entries)||!entries.length||!Number.isSafeInteger(multiplier)||multiplier<1) return null;
+    let length=0, count=0;
+    for(const entry of entries){
+      if(!entry||!Number.isFinite(entry.mm)||entry.mm<=0||!Number.isSafeInteger(entry.qty)||entry.qty<=0) return null;
+      length+=entry.mm*entry.qty;count+=entry.qty;
+    }
+    if(Math.abs(length-line.qty)>0.005||count*multiplier>20000) return null;
+    return entries.flatMap(entry=>Array.from({length:entry.qty*multiplier},()=>({mm:entry.mm})));
+  }
 
   function getStore(k){
     try{ const v = localStorage.getItem(k); if(v !== null && v !== undefined) return v; }catch(e){}
@@ -1403,6 +1431,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           pletina_mm: esPletina,
           measureMode: esPletina ? "mm_real" : "barra",
           commercial_bar_mm: BAR_MM,
+          recipeCuts: esPletina ? null : fusionRecipeCuts(concept,p,mult),
           unit:esPletina ? "mm" : "barra", unidad:esPletina ? "mm" : "barra",
           tipo:esPletina ? "pletina_mm" : "barra", type:esPletina ? "pletina_mm" : "barra",
           stockMatId:stockMatId || "", matId:stockMatId || "", linked_matId:stockMatId || "",
@@ -1415,12 +1444,21 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         barras.forEach(row=>{
           const id=String(row.stockMatId||row.matId||'').trim();
           const key=(id?'id:'+id:'nombre:'+String(row.mat||row.name||'').trim().toLowerCase())+'|'+String(row.measureMode||'barra');
-          if(!agrupadas.has(key))agrupadas.set(key,{...row,qty:0,qty_pedida:0,total_mm:0,mm:0});
+          if(!agrupadas.has(key))agrupadas.set(key,{...row,qty:0,qty_pedida:0,total_mm:0,mm:0,recipeCuts:[]});
           const dst=agrupadas.get(key);dst.total_mm+=Number(row.total_mm||row.mm||0);dst.mm=dst.total_mm;
+          if(row.total_mm>0 && dst.recipeCuts){
+            if(row.recipeCuts) dst.recipeCuts=dst.recipeCuts.concat(row.recipeCuts);
+            else dst.recipeCuts=null;
+          }
         });
         barras.splice(0,barras.length,...Array.from(agrupadas.values()).map(row=>{
-          const q=row.pletina_mm?row.total_mm:Math.ceil(Math.max(0,row.total_mm)/BAR_MM);
-          return {...row,barras_necesarias:Math.ceil(Math.max(0,row.total_mm)/BAR_MM),qty:q,qty_pedida:q};
+          const {recipeCuts,...base}=row;
+          const plan=!row.pletina_mm&&recipeCuts?.length?packBarCuts(recipeCuts,BAR_MM,FUSION_KERF_MM):null;
+          const invalid=!!plan?.rejected.length;
+          const bars=plan?(invalid?0:plan.buckets.length):Math.ceil(Math.max(0,row.total_mm)/BAR_MM);
+          const q=row.pletina_mm?row.total_mm:bars;
+          return {...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
+            cutPlanInvalid:invalid,offcut_mm:plan&&!invalid?plan.remainder:null};
         }));
       }
       (concept.units || concept.unidades || []).forEach(line=>{
@@ -1512,9 +1550,10 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         if(info && info.pletina_mm){
           return `<tr><td>${esc(k)} <span class="pill">PLETINA · MM</span></td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">Se decide en Preparación</span></td><td class="right">—</td></tr>`;
         }
-        const bars = Math.ceil(mm / BAR_MM);
-        const merma = Math.max(0, (bars * BAR_MM) - mm);
-        return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span></td><td class="right">${fmt(merma,0)}</td></tr>`;
+        if(info?.cutPlanInvalid) return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right">Revisar corte y merma: superan 6.000 mm</td><td class="right">—</td></tr>`;
+        const bars = info?.barras_necesarias ?? Math.ceil(mm / BAR_MM);
+        const merma = info?.offcut_mm ?? Math.max(0, (bars * BAR_MM) - mm);
+        return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span> ${info?.cutPlanVerified?'por despiece':'mín. teórico'}</td><td class="right">${fmt(merma,0)}</td></tr>`;
       }).join("") : `<tr><td colspan="4"><div class="empty">Sin barras para optimizar.</div></td></tr>`;
     },
 
@@ -1527,6 +1566,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
     sendToPrep(){
       this.calculate();
       const data = this.last;
+      if(data?.barras.some(row=>row.cutPlanInvalid)) return alert('Revisa los cortes que superan la barra comercial antes de enviar a Preparación.');
       if(!data) return alert("Selecciona un concepto y calcula primero.");
       if(!data.ref) return alert("Introduce una referencia.");
       if(!data.empresa) return alert("Selecciona la empresa receptora para este pedido.");
@@ -2234,7 +2274,7 @@ function fromExplicit(value){
  }
  return '';
 }
-function extractRecipeCuts(p,c,source,lineIndex){
+function extractRecipeCuts(p,c,source,lineIndex,line){
  // Campos explícitos en la propia línea (objetos estructurados) o mapas identificados.
  if(source&&typeof source==='object'){
   for(const key of ['cuts','cutLengths','despiece','pieces','piezas','cutList','cutPlanV1']){
@@ -2251,7 +2291,7 @@ function extractRecipeCuts(p,c,source,lineIndex){
  return '';
 }
 function recipeCuts(p,c,source,j,line,mm,count){
- const raw=extractRecipeCuts(p,c,source,j);
+ const raw=extractRecipeCuts(p,c,source,j,line);
  const exact=validCandidate(raw,mm,p.partReference,line.name);
  if(exact || !raw || mm==null || !Number.isInteger(count) || count<1 || Math.abs(line.qty*count-mm)>0.05)return exact;
  const one=validCandidate(raw,line.qty,p.partReference,line.name);
@@ -2390,16 +2430,10 @@ function calculate(){
      item.buckets=[];
      continue;
    }
-   const buckets=[];
-   item.cuts.sort((a,b)=>b.mm-a.mm);
-   for(const cut of item.cuts){
-     if(cut.mm+kerf>6000){errors.push(`${item.name}: corte ${cut.mm} mm + merma ${kerf} mm supera una barra de 6.000 mm.`);continue;}
-     let bucket=buckets.find(b=>b.used+cut.mm+kerf<=6000+1e-8);
-     if(!bucket){bucket={used:0,cuts:[]};buckets.push(bucket);}
-     bucket.cuts.push(cut);bucket.used+=cut.mm+kerf;
-   }
-   item.bars=buckets.length;item.buckets=buckets;
-   item.remainder=buckets.reduce((sum,b)=>sum+Math.max(0,6000-b.used),0);
+   const result=window.LDHPackBarCuts(item.cuts,6000,kerf);
+   for(const mm of result.rejected) errors.push(`${item.name}: corte ${mm} mm + merma ${kerf} mm supera una barra de 6.000 mm.`);
+   item.bars=result.buckets.length;item.buckets=result.buckets;
+   item.remainder=result.remainder;
  }
  plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
  render();return plan;
