@@ -109,7 +109,7 @@ function controls(){
  $('linkedBadge').textContent=linkedRoot?'Vinculada · '+linkedRoot.name:'Sin vincular';
  $('linkedBadge').className='tag'+(linkedRoot?' active':'');
 }
-async function linkTask(fn){if(linkBusy||busy)return;linkBusy=true;controls();try{await fn();}catch(e){linkStatus(e.name==='AbortError'?'Selección cancelada o carpeta bloqueada por Chrome. Prueba seleccionando la carpeta AddIns exacta.':e.message||'No se pudo acceder a la carpeta.');}finally{linkBusy=false;controls();}}
+async function linkTask(fn){if(linkBusy||busy||sharedBusy)return;linkBusy=true;controls();try{await fn();}catch(e){linkStatus(e.name==='AbortError'?'Selección cancelada o carpeta bloqueada por Chrome. Prueba seleccionando la carpeta AddIns exacta.':e.message||'No se pudo acceder a la carpeta.');}finally{linkBusy=false;controls();}}
 async function permission(handle,mode='read',ask=false){const opts={mode};if(await handle.queryPermission(opts)==='granted')return true;return ask&&(await handle.requestPermission(opts))==='granted';}
 async function initLink(){
  controls();if(typeof window.showDirectoryPicker!=='function'){linkStatus('Este navegador no permite vincular carpetas. Utiliza Chrome o Edge de escritorio; la biblioteca manual sigue disponible.');return;}
@@ -140,12 +140,13 @@ async function scan(ask){
  installedApps=found.sort((x,y)=>x.name.localeCompare(y.name,'es'));renderInstalled();
  linkStatus(found.length+' complemento(s) detectado(s).'+(ignored?' '+ignored+' carpeta(s) sin manifiesto de complemento válido.':'')+' Lectura realizada: '+new Date().toLocaleTimeString('es-ES')+'.');
 }
-async function snapshot(app){
+function isPythonCache(path){return path.split('/').includes('__pycache__')||/[.]py[co]$/i.test(path);}
+async function snapshot(app,skipCaches=false){
  const files=[];let total=0;
  async function walk(dir,prefix='',depth=0){
   if(depth>32)throw Error('Estructura demasiado profunda; no se ha guardado una copia incompleta.');
   for await(const [name,h] of dir.entries()){
-   const p=prefix+name;if(!safePath(p))throw Error('Ruta no compatible con la copia: '+p);
+   const p=prefix+name;if(skipCaches&&isPythonCache(p))continue;if(!safePath(p))throw Error('Ruta no compatible con la copia: '+p);
    if(h.kind==='directory'){await walk(h,p+'/',depth+1);continue;}
    const f=await h.getFile();total+=f.size;if(files.length>=MAX_FILES||total>MAX_VERSION)throw Error('El complemento supera el límite de copia (500 archivos / 64 MB). No se modificará nada.');
    // Copy actual bytes rather than keep a File backed by a mutable disk file.
@@ -177,15 +178,16 @@ async function fileAt(root,path,create){
  for(const part of parts)dir=await dir.getDirectoryHandle(part,{create});
  return dir.getFileHandle(name,{create});
 }
-async function applyVersion(app,record){
+async function applyVersion(app,record,expectedHash){
  // Request permission from the explicit apply click, before asynchronous copying.
- if(!confirm('¿Aplicar '+record.version+' a '+app.name+'? Detén el complemento o cierra Fusion primero. Se guardará una copia previa. No se eliminarán archivos adicionales.'))return;
+ if(!expectedHash&&!confirm('¿Aplicar '+record.version+' a '+app.name+'? Detén el complemento o cierra Fusion primero. Se guardará una copia previa. No se eliminarán archivos adicionales.'))return;
  const files=updateFiles(record,app);
- if(!await permission(app.handle,'readwrite',true))throw Error('Permiso de escritura no autorizado.');
+ if(!await permission(app.handle,'readwrite',!expectedHash))throw Error('Vuelve a autorizar la escritura en AddIns desde el botón Sincronizar ahora.');
  // Validate manifest before writing, if supplied.
  const mf=files.find(f=>f.path===app.name+'.manifest');
  if(mf){let m;try{m=JSON.parse(await mf.blob.text());}catch{throw Error('Manifiesto no válido.');}if(String(m.type).toLowerCase()!=='addin')throw Error('El manifiesto no identifica un complemento.');}
  const copy=await snapshot(app);
+ if(expectedHash&&await hashPackage(copy.name,copy.files.filter(f=>!isPythonCache(f.path)))!==expectedHash)throw Error('La carpeta cambió antes de aplicar la versión.');
  await write([copy]);await refresh();
  // Preflight paths before any writes; collisions with directories abort.
  const before=new Map(copy.files.map(f=>[norm(f.path),f]));
@@ -223,13 +225,16 @@ function renderInstalled(){
   check.checked=watchedAddIns.has(app.name);
   check.onchange=()=>linkTask(async()=>{
    const next=new Set(watchedAddIns);
-   if(check.checked)next.add(app.name);else next.delete(app.name);
+   if(check.checked){
+    if(!await permission(app.handle,'readwrite',true)){check.checked=false;throw Error('Autoriza la escritura para sincronizar en ambos sentidos.');}
+    next.add(app.name);
+   }else next.delete(app.name);
    try{
     await setting('put',[...next],SHARED_WATCH_KEY);
     watchedAddIns=next;stableSnapshots.delete(app.name);
    }finally{renderInstalled();}
   });
-  watch.append(check,' Guardar cambios automáticamente en la maleta');a.append(watch);
+  watch.append(check,' Sincronizar carpeta en ambos sentidos');a.append(watch);
   const options=rows.filter(r=>norm(r.name)===norm(app.name)).filter(r=>{try{updateFiles(r,app);return true;}catch{return false;}});
   if(options.length){const select=el('select');select.setAttribute('aria-label','Versión de '+app.name);for(const r of options.sort((x,y)=>y.date.localeCompare(x.date))){const o=el('option',r.version+(r.active?' (preferida)':''));o.value=r.id;select.append(o);}const apply=el('button','Aplicar / restaurar versión','primary');apply.onclick=()=>{const r=options.find(x=>x.id===select.value);if(r)linkTask(()=>applyVersion(app,r));};a.append(select,apply);}
   else a.append(el('span','Guarda o importa una versión con los nombres originales de sus archivos para poder aplicarla.','muted'));
@@ -242,11 +247,11 @@ $('unlinkRoot').onclick=()=>linkTask(async()=>{if(!confirm('¿Desvincular la car
 $('copyPath').onclick=async()=>{try{await navigator.clipboard.writeText($('fusionPath').textContent);linkStatus('Ruta copiada. Pégala en la barra de dirección del selector de carpetas.');}catch{linkStatus('Selecciona y copia manualmente la ruta mostrada.');}};
 
 const SHARED_ROOT_KEY='fusion-addins-shared-root';
-const SHARED_WATCH_KEY='fusion-addins-shared-watch';
+const SHARED_WATCH_KEY='fusion-addins-shared-bidirectional';
 const SHARED_FILE=/^ldh-addin-([a-f0-9]{64})[.]json$/;
 let sharedRoot=null,sharedBusy=false,watchedAddIns=new Set();
 const stableSnapshots=new Map();
-const knownPackages=new Set();
+const knownPackages=new Map();
 const sharedPanel=el('section',undefined,'panel');
 const sharedStatus=el('p','Sin carpeta compartida vinculada.','muted');
 sharedStatus.setAttribute('role','status');
@@ -255,7 +260,7 @@ const syncShared=el('button','Sincronizar ahora');
 const disconnectShared=el('button','Desvincular maleta');
 const sharedControls=el('div',undefined,'row');
 sharedControls.append(chooseShared,syncShared,disconnectShared);
-sharedPanel.append(el('h2','Maleta compartida'),el('p','Selecciona en cada PC la misma carpeta privada sincronizada por OneDrive, Dropbox o un servicio equivalente. Los complementos marcados se guardan automáticamente mientras esta página está abierta. Usa Aplicar / restaurar versión para instalarlos.'),sharedControls,sharedStatus);
+sharedPanel.append(el('h2','Maleta compartida'),el('p','Selecciona en cada PC la misma carpeta privada sincronizada por OneDrive, Dropbox o un servicio equivalente. Los complementos marcados se sincronizan en ambos sentidos mientras esta página está abierta. Reinicia el complemento en Fusion para cargar los archivos nuevos.'),sharedControls,sharedStatus);
 $('shortcutPanel').after(sharedPanel);
 
 function renderSharedControls(){
@@ -304,6 +309,9 @@ function hex(bytes){return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).j
 function sharedVersion(name,hash,files,date){
  return validate({name,version:'Maleta '+hash.slice(0,32),notes:'Copia de la carpeta de Fusion en la maleta compartida.',date,files,active:false});
 }
+async function revisionHash(content,parent){
+ return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify([content,parent])))));
+}
 async function receivePackages(directory){
  const incoming=[];
  for await(const [filename,handle] of directory.entries()){
@@ -315,8 +323,12 @@ async function receivePackages(directory){
    const pkg=JSON.parse(await file.text());
    if(pkg?.format!==FORMAT||!Array.isArray(pkg.files)||pkg.files.length>MAX_FILES)continue;
    const version=sharedVersion(pkg.name,match[1],pkg.files.map(f=>({path:f.path,blob:fromBase64(f.base64)})),pkg.date);
-   if(await hashPackage(version.name,version.files)!==match[1])continue;
-   incoming.push({filename,version});
+   const content=await hashPackage(version.name,version.files);
+   const parent=pkg.parent??null;
+   if(parent!==null&&(!/^[a-f0-9]{64}$/.test(parent)||parent===match[1]))continue;
+   const id=pkg.schema===2?await revisionHash(content,parent):content;
+   if(id!==match[1])continue;
+   incoming.push({filename,version,id,content,parent});
   }catch(e){if(e.name==='NotReadableError')continue; if(e instanceof SyntaxError||e instanceof Error)continue;throw e;}
  }
  if(!incoming.length)return 0;
@@ -327,27 +339,90 @@ async function receivePackages(directory){
   installed.add(version.id);versions.push(version);
  }
  if(versions.length)await write(versions);
- for(const item of incoming)knownPackages.add(item.filename);
+ for(const item of incoming)knownPackages.set(item.filename,item);
  return versions.length;
 }
-async function publishInstalled(directory){
- let sent=0;
+function descendsFrom(nodes,id,ancestor){
+ const seen=new Set();
+ while(id&&!seen.has(id)){
+  if(id===ancestor)return true;
+  seen.add(id);id=nodes.get(id)?.parent;
+ }
+ return false;
+}
+async function publishPackage(directory,copy,content,parent){
+ const id=await revisionHash(content,parent);
+ const filename='ldh-addin-'+id+'.json';
+ if(knownPackages.has(filename))return false;
+ const files=[];
+ for(const f of copy.files)files.push({path:f.path,base64:await toBase64(f.blob)});
+ const payload=new Blob([JSON.stringify({format:FORMAT,schema:2,name:copy.name,date:copy.date,parent,files})],{type:'application/json'});
+ await writeBlob(await directory.getFileHandle(filename,{create:true}),payload);
+ return true;
+}
+async function syncInstalled(directory,ask){
+ let sent=0,applied=0;
+ const alerts=[];
  for(const app of installedApps){
   if(!watchedAddIns.has(app.name))continue;
-  const copy=await snapshot(app);
-  const hash=await hashPackage(copy.name,copy.files);
+  const stateKey='fusion-addins-base:'+norm(app.name);
+  const copy=await snapshot(app,true);
+  const content=await hashPackage(copy.name,copy.files);
   const previous=stableSnapshots.get(app.name);
-  stableSnapshots.set(app.name,hash);
-  if(previous!==hash)continue;
-  const filename='ldh-addin-'+hash+'.json';
-  if(knownPackages.has(filename))continue;
-  const files=[];
-  for(const f of copy.files)files.push({path:f.path,base64:await toBase64(f.blob)});
-  const payload=new Blob([JSON.stringify({format:FORMAT,name:copy.name,date:copy.date,files})],{type:'application/json'});
-  await writeBlob(await directory.getFileHandle(filename,{create:true}),payload);
-  sent++;
+  stableSnapshots.set(app.name,content);
+  if(previous!==content)continue;
+  const nodes=new Map();
+  for(const item of knownPackages.values())if(norm(item.version.name)===norm(app.name))nodes.set(item.id,item);
+  const baseId=await setting('get',undefined,stateKey);
+  let base=nodes.get(baseId);
+  if(!base){
+   const matches=[...nodes.values()].filter(item=>item.content===content);
+   if(matches.length===1){
+    base=matches[0];
+    await setting('put',base.id,stateKey);
+   }else if(!nodes.size){
+    if(await publishPackage(directory,copy,content,null))sent++;
+    await setting('put',await revisionHash(content,null),stateKey);
+    continue;
+   }else{
+    alerts.push(app.name+': aplica una versión de la maleta para elegir el punto de partida.');
+    continue;
+   }
+  }
+  const parents=new Set([...nodes.values()].map(item=>item.parent));
+  const heads=[...nodes.values()].filter(item=>item.parent!==null&&!parents.has(item.id));
+  const related=heads.filter(item=>descendsFrom(nodes,item.id,base.id)||descendsFrom(nodes,base.id,item.parent));
+  if(content!==base.content){
+   const alreadyPublished=related.find(item=>item.parent===base.id&&item.content===content);
+   if(alreadyPublished)await setting('put',alreadyPublished.id,stateKey);
+   else{
+    if(await publishPackage(directory,copy,content,base.id))sent++;
+    await setting('put',await revisionHash(content,base.id),stateKey);
+   }
+   if(related.some(item=>item.content!==content))alerts.push(app.name+': cambios en ambos equipos. Las versiones quedan guardadas y se pausa la aplicación.');
+   continue;
+  }
+  if(related.length>1||related.some(item=>!descendsFrom(nodes,item.id,base.id))){
+   alerts.push(app.name+': hay versiones en conflicto. La instalación no se modifica.');
+   continue;
+  }
+  const remote=related[0];
+  if(!remote||remote.id===base.id)continue;
+  if(!await permission(app.handle,'readwrite',ask)){
+   alerts.push(app.name+': pulsa Sincronizar ahora para autorizar la escritura.');
+   continue;
+  }
+  const incoming=updateFiles(remote.version,app);
+  const paths=new Set(incoming.map(f=>norm(f.path)));
+  if(copy.files.some(f=>!paths.has(norm(f.path)))){
+   alerts.push(app.name+': la versión remota elimina archivos. Revisa esa versión antes de instalarla.');
+   continue;
+  }
+  await applyVersion(app,remote.version,content);
+  await setting('put',remote.id,stateKey);
+  applied++;
  }
- return sent;
+ return {sent,applied,alerts};
 }
 async function synchronizeShared(ask){
  if(!sharedRoot||sharedBusy||busy||linkBusy)return;
@@ -359,11 +434,12 @@ async function synchronizeShared(ask){
   }
   if(linkedRoot && (await linkedRoot.resolve(sharedRoot) || await sharedRoot.resolve(linkedRoot)))throw Error('La maleta y AddIns deben estar en carpetas separadas.');
   let received=await receivePackages(sharedRoot);
-  const sent=await publishInstalled(sharedRoot);
+  const {sent,applied,alerts}=await syncInstalled(sharedRoot,ask);
   if(sent)received+=await receivePackages(sharedRoot);
   if(received)await refresh();
   sharedStatus.textContent='Maleta: '+sharedRoot.name+' · Revisada a las '+new Date().toLocaleTimeString('es-ES')+
    (sent?' · Enviadas: '+sent:'')+(received?' · Versiones incorporadas: '+received:'')+
+   (applied?' · Aplicadas: '+applied:'')+(alerts.length?' · '+alerts.join(' · '):'')+
    (watchedAddIns.size&&!installedApps.length?' · Vincula AddIns para copiar los cambios de Fusion.':'');
  }catch(e){sharedStatus.textContent='No se pudo sincronizar la maleta: '+e.message;}
  finally{sharedBusy=false;renderSharedControls();}
