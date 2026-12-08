@@ -100,8 +100,8 @@ $('search').oninput=render;$('export').onclick=()=>task(exportBackup);$('import'
 let linkedRoot=null,installedApps=[],linkBusy=false;
 const LINK_KEY='fusion-addins-root';
 function linkStatus(message){$('linkStatus').textContent=message;}
-function setting(mode,value){
- return new Promise((ok,no)=>{const t=db.transaction('settings',mode==='get'?'readonly':'readwrite'),s=t.objectStore('settings'),req=mode==='get'?s.get(LINK_KEY):mode==='put'?s.put(value,LINK_KEY):s.delete(LINK_KEY);t.oncomplete=()=>ok(req.result);t.onerror=()=>no(t.error||req.error);t.onabort=()=>no(t.error||Error('No se pudo guardar la vinculación.'));});
+function setting(mode,value,settingKey=LINK_KEY){
+ return new Promise((ok,no)=>{const t=db.transaction('settings',mode==='get'?'readonly':'readwrite'),s=t.objectStore('settings'),req=mode==='get'?s.get(settingKey):mode==='put'?s.put(value,settingKey):s.delete(settingKey);t.oncomplete=()=>ok(req.result);t.onerror=()=>no(t.error||req.error);t.onabort=()=>no(t.error||Error('No se pudo guardar la vinculación.'));});
 }
 function controls(){
  const available=typeof window.showDirectoryPicker==='function'&&window.isSecureContext;
@@ -217,6 +217,19 @@ function renderInstalled(){
  for(const app of installedApps){
   const card=el('article',undefined,'family'),line=el('div',undefined,'row spread'),title=el('div');title.append(el('h3',app.name),el('p','Instalada: '+app.version+' · Manifiesto: '+(app.manifestVersion||'sin versión'),'muted'));line.append(title,el('span','Instalado','tag active'));card.append(line);
   const a=el('div',undefined,'row'),save=el('button','Guardar copia instalada','green');save.onclick=()=>linkTask(()=>archiveInstalled(app));a.append(save);
+  const watch=el('label');
+  const check=el('input');
+  check.type='checkbox';
+  check.checked=watchedAddIns.has(app.name);
+  check.onchange=()=>linkTask(async()=>{
+   const next=new Set(watchedAddIns);
+   if(check.checked)next.add(app.name);else next.delete(app.name);
+   try{
+    await setting('put',[...next],SHARED_WATCH_KEY);
+    watchedAddIns=next;stableSnapshots.delete(app.name);
+   }finally{renderInstalled();}
+  });
+  watch.append(check,' Guardar cambios automáticamente en la maleta');a.append(watch);
   const options=rows.filter(r=>norm(r.name)===norm(app.name)).filter(r=>{try{updateFiles(r,app);return true;}catch{return false;}});
   if(options.length){const select=el('select');select.setAttribute('aria-label','Versión de '+app.name);for(const r of options.sort((x,y)=>y.date.localeCompare(x.date))){const o=el('option',r.version+(r.active?' (preferida)':''));o.value=r.id;select.append(o);}const apply=el('button','Aplicar / restaurar versión','primary');apply.onclick=()=>{const r=options.find(x=>x.id===select.value);if(r)linkTask(()=>applyVersion(app,r));};a.append(select,apply);}
   else a.append(el('span','Guarda o importa una versión con los nombres originales de sus archivos para poder aplicarla.','muted'));
@@ -228,5 +241,134 @@ $('scanRoot').onclick=()=>linkTask(()=>scan(true));
 $('unlinkRoot').onclick=()=>linkTask(async()=>{if(!confirm('¿Desvincular la carpeta? Las copias guardadas no se borrarán.'))return;await setting('delete');linkedRoot=null;installedApps=[];renderInstalled();linkStatus('Carpeta desvinculada. Puedes revocar los permisos de archivos del sitio en Chrome.');});
 $('copyPath').onclick=async()=>{try{await navigator.clipboard.writeText($('fusionPath').textContent);linkStatus('Ruta copiada. Pégala en la barra de dirección del selector de carpetas.');}catch{linkStatus('Selecciona y copia manualmente la ruta mostrada.');}};
 
-lock(true);openDB().then(x=>{db=x;return refresh();}).then(()=>{lock(false);status('Biblioteca local disponible.');initLink().catch(e=>linkStatus(e.message));}).catch(e=>{status('No se pudo abrir la biblioteca: '+e.message);});
+const SHARED_ROOT_KEY='fusion-addins-shared-root';
+const SHARED_WATCH_KEY='fusion-addins-shared-watch';
+const SHARED_FILE=/^ldh-addin-([a-f0-9]{64})[.]json$/;
+let sharedRoot=null,sharedBusy=false,watchedAddIns=new Set();
+const stableSnapshots=new Map();
+const knownPackages=new Set();
+const sharedPanel=el('section',undefined,'panel');
+const sharedStatus=el('p','Sin carpeta compartida vinculada.','muted');
+sharedStatus.setAttribute('role','status');
+const chooseShared=el('button','Vincular maleta compartida','primary');
+const syncShared=el('button','Sincronizar ahora');
+const disconnectShared=el('button','Desvincular maleta');
+const sharedControls=el('div',undefined,'row');
+sharedControls.append(chooseShared,syncShared,disconnectShared);
+sharedPanel.append(el('h2','Maleta compartida'),el('p','Selecciona en cada PC la misma carpeta privada sincronizada por OneDrive, Dropbox o un servicio equivalente. Los complementos marcados se guardan automáticamente mientras esta página está abierta. Usa Aplicar / restaurar versión para instalarlos.'),sharedControls,sharedStatus);
+$('shortcutPanel').after(sharedPanel);
+
+function renderSharedControls(){
+ const available=typeof window.showDirectoryPicker==='function'&&window.isSecureContext;
+ chooseShared.disabled=!available||sharedBusy;
+ syncShared.disabled=!sharedRoot||sharedBusy;
+ disconnectShared.disabled=!sharedRoot||sharedBusy;
+}
+async function initializeShared(){
+ watchedAddIns=new Set(await setting('get',undefined,SHARED_WATCH_KEY)||[]);
+ sharedRoot=await setting('get',undefined,SHARED_ROOT_KEY)||null;
+ renderInstalled();
+ renderSharedControls();
+ if(sharedRoot)await synchronizeShared(false);
+ setInterval(()=>synchronizeShared(false),15000);
+}
+chooseShared.onclick=async()=>{
+ if(sharedBusy)return;
+ try{
+  const dir=await window.showDirectoryPicker({id:'ldh-fusion-maleta',mode:'readwrite'});
+  if(norm(dir.name)==='addins')throw Error('Selecciona una carpeta compartida independiente de AddIns.');
+  await setting('put',dir,SHARED_ROOT_KEY);
+  sharedRoot=dir;knownPackages.clear();stableSnapshots.clear();renderSharedControls();
+  await synchronizeShared(false);
+ }catch(e){if(e.name!=='AbortError')sharedStatus.textContent=e.message;}
+};
+syncShared.onclick=()=>synchronizeShared(true);
+disconnectShared.onclick=async()=>{
+ if(sharedBusy)return;
+ try{
+  await setting('delete',undefined,SHARED_ROOT_KEY);
+  sharedRoot=null;knownPackages.clear();stableSnapshots.clear();
+  sharedStatus.textContent='Maleta desvinculada de este navegador.';renderSharedControls();
+ }catch(e){sharedStatus.textContent=e.message;}
+};
+
+async function hashPackage(name,files){
+ const parts=[JSON.stringify(name)];
+ for(const f of [...files].sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0)){
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',await f.blob.arrayBuffer()));
+  parts.push(JSON.stringify(f.path),hex(digest));
+ }
+ return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify(parts)))));
+}
+function hex(bytes){return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');}
+function sharedVersion(name,hash,files,date){
+ return validate({name,version:'Maleta '+hash.slice(0,32),notes:'Copia de la carpeta de Fusion en la maleta compartida.',date,files,active:false});
+}
+async function receivePackages(directory){
+ const incoming=[];
+ for await(const [filename,handle] of directory.entries()){
+  const match=SHARED_FILE.exec(filename);
+  if(!match||handle.kind!=='file'||knownPackages.has(filename))continue;
+  try{
+   const file=await handle.getFile();
+   if(file.size>MAX_BACKUP)continue;
+   const pkg=JSON.parse(await file.text());
+   if(pkg?.format!==FORMAT||!Array.isArray(pkg.files)||pkg.files.length>MAX_FILES)continue;
+   const version=sharedVersion(pkg.name,match[1],pkg.files.map(f=>({path:f.path,blob:fromBase64(f.base64)})),pkg.date);
+   if(await hashPackage(version.name,version.files)!==match[1])continue;
+   incoming.push({filename,version});
+  }catch(e){if(e.name==='NotReadableError')continue; if(e instanceof SyntaxError||e instanceof Error)continue;throw e;}
+ }
+ if(!incoming.length)return 0;
+ const installed=new Set((await readAll()).map(v=>v.id));
+ const versions=[];
+ for(const {version} of incoming){
+  if(installed.has(version.id))continue;
+  installed.add(version.id);versions.push(version);
+ }
+ if(versions.length)await write(versions);
+ for(const item of incoming)knownPackages.add(item.filename);
+ return versions.length;
+}
+async function publishInstalled(directory){
+ let sent=0;
+ for(const app of installedApps){
+  if(!watchedAddIns.has(app.name))continue;
+  const copy=await snapshot(app);
+  const hash=await hashPackage(copy.name,copy.files);
+  const previous=stableSnapshots.get(app.name);
+  stableSnapshots.set(app.name,hash);
+  if(previous!==hash)continue;
+  const filename='ldh-addin-'+hash+'.json';
+  if(knownPackages.has(filename))continue;
+  const files=[];
+  for(const f of copy.files)files.push({path:f.path,base64:await toBase64(f.blob)});
+  const payload=new Blob([JSON.stringify({format:FORMAT,name:copy.name,date:copy.date,files})],{type:'application/json'});
+  await writeBlob(await directory.getFileHandle(filename,{create:true}),payload);
+  sent++;
+ }
+ return sent;
+}
+async function synchronizeShared(ask){
+ if(!sharedRoot||sharedBusy||busy||linkBusy)return;
+ sharedBusy=true;renderSharedControls();
+ try{
+  if(!await permission(sharedRoot,'readwrite',ask)){
+   sharedStatus.textContent='Maleta vinculada. Pulsa Sincronizar ahora para autorizar el acceso.';
+   return;
+  }
+  if(linkedRoot && (await linkedRoot.resolve(sharedRoot) || await sharedRoot.resolve(linkedRoot)))throw Error('La maleta y AddIns deben estar en carpetas separadas.');
+  let received=await receivePackages(sharedRoot);
+  const sent=await publishInstalled(sharedRoot);
+  if(sent)received+=await receivePackages(sharedRoot);
+  if(received)await refresh();
+  sharedStatus.textContent='Maleta: '+sharedRoot.name+' · Revisada a las '+new Date().toLocaleTimeString('es-ES')+
+   (sent?' · Enviadas: '+sent:'')+(received?' · Versiones incorporadas: '+received:'')+
+   (watchedAddIns.size&&!installedApps.length?' · Vincula AddIns para copiar los cambios de Fusion.':'');
+ }catch(e){sharedStatus.textContent='No se pudo sincronizar la maleta: '+e.message;}
+ finally{sharedBusy=false;renderSharedControls();}
+}
+renderSharedControls();
+
+lock(true);openDB().then(x=>{db=x;return refresh();}).then(()=>{lock(false);status('Biblioteca local disponible.');initLink().then(initializeShared).catch(e=>sharedStatus.textContent=e.message);}).catch(e=>{status('No se pudo abrir la biblioteca: '+e.message);});
 })();
