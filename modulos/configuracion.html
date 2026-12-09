@@ -67,12 +67,37 @@
         return mapped?{v:1,materials:names.slice(),parts}:null;
     }
     window.LDHValidateAssemblyPreviewV1=validateAssemblyPreview;
-    function decodeFusionPayload(encoded){
-        if(!encoded.startsWith('b64:'))return JSON.parse(decodeURIComponent(encoded));
+    async function decodeFusionPayload(encoded){
+        const compressed=encoded.startsWith('z64:');
+        if(!compressed&&!encoded.startsWith('b64:'))return JSON.parse(decodeURIComponent(encoded));
         const b64=encoded.slice(4).replace(/-/g,'+').replace(/_/g,'/');
         const raw=atob(b64+'='.repeat((4-b64.length%4)%4));
-        return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(raw,c=>c.charCodeAt(0))));
+        let bytes=Uint8Array.from(raw,c=>c.charCodeAt(0));
+        if(compressed){
+            if(typeof DecompressionStream!=='function')throw new Error('Este navegador no admite el envío comprimido. Importa el JSON de Fusion.');
+            const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+            const chunks=[];let total=0;
+            try{
+                while(true){
+                    const {value,done}=await reader.read();if(done)break;
+                    total+=value.byteLength;
+                    if(total>1000000)throw new Error('El despiece comprimido supera el tamaño permitido. Usa Importar borrador de Fusion.');
+                    chunks.push(value);
+                }
+            }finally{try{await reader.cancel();}catch(_){}}
+            bytes=new Uint8Array(total);let offset=0;
+            for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
+        }
+        return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
     }
+    function assemblyRecipeSignature(concept){
+        const normalized=rows=>(Array.isArray(rows)?rows:[]).map(line=>{
+            const text=String(line).trim(),m=/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad$/i.exec(text);
+            return m?m[1].trim()+'='+Number(m[2].replace(',','.'))+'*cantidad':text;
+        }).sort();
+        return JSON.stringify([normalized(concept?.lines),normalized(concept?.units)]);
+    }
+    window.LDHAssemblyRecipeSignatureV1=assemblyRecipeSignature;
 
     function loadDraft(payload) {
         const concept = payload?.concepts?.[0];
@@ -125,7 +150,7 @@
             select.dataset.fusionCutGeometry=JSON.stringify(verified);
             select.dataset.fusionCutGeometryStock=JSON.stringify(concept.stockLinks?.lines||{});
             const assembly=validateAssemblyPreview(concept.assemblyPreviewV1,verified);
-            if(assembly)select.dataset.fusionAssemblyPreview=JSON.stringify(assembly);
+            if(assembly){select.dataset.fusionAssemblyPreview=JSON.stringify(assembly);select.dataset.fusionAssemblyRecipe=assemblyRecipeSignature(concept);}
         }
         document.getElementById('cfgTableEditor').style.display = 'block';
         document.getElementById('cfgTextEditor').style.display = 'none';
@@ -163,6 +188,7 @@
             delete select.dataset.fusionCutGeometry;
             delete select.dataset.fusionCutGeometryStock;
             delete select.dataset.fusionAssemblyPreview;
+            delete select.dataset.fusionAssemblyRecipe;
             status.textContent = '';
         };
         select.addEventListener('change', () => {
@@ -185,10 +211,13 @@
         });
 
         if (!transfer) return;
-        setTimeout(() => {
+        setTimeout(async () => {
             if (!transfer) return;
+            const current=transfer;
             try {
-                if (!loadDraft(decodeFusionPayload(transfer.encoded))) discardTransfer();
+                const payload=await decodeFusionPayload(current.encoded);
+                if(transfer!==current)return;
+                if (!loadDraft(payload)) discardTransfer();
             } catch (error) {
                 discardTransfer();
                 showError(error);
@@ -4989,7 +5018,8 @@ _uaPill(item){
         }
         const assemblyDraft=cfgSelect.dataset.fusionAssemblyPreview;
         const sameRecipe=existingConcept&&JSON.stringify(existingConcept.lines)===JSON.stringify(lines)&&JSON.stringify(existingConcept.units)===JSON.stringify(units)&&JSON.stringify(existingConcept.stockLinks)===JSON.stringify(stockLinks)&&JSON.stringify(existingConcept.cutGeometryV1)===JSON.stringify(newConcept.cutGeometryV1);
-        const assemblySource=assemblyDraft?JSON.parse(assemblyDraft):sameRecipe?existingConcept.assemblyPreviewV1:null;
+        const sameDraft=assemblyDraft&&cfgSelect.dataset.fusionAssemblyRecipe===window.LDHAssemblyRecipeSignatureV1(newConcept);
+        const assemblySource=sameDraft?JSON.parse(assemblyDraft):sameRecipe?existingConcept.assemblyPreviewV1:null;
         const assembly=window.LDHValidateAssemblyPreviewV1(assemblySource,newConcept.cutGeometryV1);
         if(assembly)newConcept.assemblyPreviewV1=assembly;else delete newConcept.assemblyPreviewV1;
         if(existingIdx >= 0) this.state.concepts[existingIdx] = newConcept;
