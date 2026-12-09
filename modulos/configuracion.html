@@ -9953,6 +9953,78 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
   const ownWrites=new Map();
   const originalSave=App.saveData;
   const SKEY='ldh_db';
+  // LDH_STORAGE_GUARD_R1. Solo respaldos historicos, nunca datos activos.
+  const archiveDBName='LDH_HISTORICAL_BACKUPS_R1';
+  const archiveStore='backups';
+  function storageInventory(){
+    const keys=[];
+    for(let i=0;i<localStorage.length;i++){
+      const key=localStorage.key(i); if(key==null)continue;
+      const value=localStorage.getItem(key);
+      if(value!=null)keys.push({key,characters:key.length+value.length, historical:key.startsWith('TallerFlowDB_BACKUP_')});
+    }
+    keys.sort((a,b)=>b.characters-a.characters);
+    return {estimatedUTF16Bytes:keys.reduce((sum,k)=>sum+k.characters*2,0),keys};
+  }
+  function openArchive(){
+    return new Promise((resolve,reject)=>{
+      if(!window.indexedDB){reject(new Error('IndexedDB no disponible'));return;}
+      const request=indexedDB.open(archiveDBName,1);
+      request.onupgradeneeded=()=>{const db=request.result;if(!db.objectStoreNames.contains(archiveStore))db.createObjectStore(archiveStore,{keyPath:'id',autoIncrement:true});};
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error||new Error('No se pudo abrir archivo historico'));
+      request.onblocked=()=>reject(new Error('Archivo historico bloqueado por otra pestaña'));
+    });
+  }
+  let archivePending=null;
+  function archiveHistorical(){
+    if(archivePending)return archivePending;
+    archivePending=(async()=>{
+      const entries=storageInventory().keys.filter(k=>k.historical).map(k=>({key:k.key,value:localStorage.getItem(k.key)})).filter(k=>k.value!==null);
+      if(!entries.length)return {archived:0,characters:0};
+      const db=await openArchive();
+      try{
+        const ids=await new Promise((resolve,reject)=>{
+          const tx=db.transaction(archiveStore,'readwrite'), store=tx.objectStore(archiveStore), ids=[];
+          tx.oncomplete=()=>resolve(ids);
+          tx.onabort=tx.onerror=()=>reject(tx.error||new Error('No se pudo conservar respaldo historico'));
+          entries.forEach((entry,i)=>{const req=store.add({...entry,archivedAt:new Date().toISOString()});req.onsuccess=()=>{ids[i]=req.result;};});
+        });
+        // Relectura del archivo persistido. No eliminar si ha cambiado el original.
+        const confirmed=await new Promise((resolve,reject)=>{
+          const tx=db.transaction(archiveStore,'readonly'), store=tx.objectStore(archiveStore), rows=[];
+          tx.oncomplete=()=>resolve(rows);
+          tx.onerror=tx.onabort=()=>reject(tx.error||new Error('No se pudo verificar el archivo historico'));
+          ids.forEach((id,i)=>{const req=store.get(id);req.onsuccess=()=>{rows[i]=req.result;};});
+        });
+        if(confirmed.length!==entries.length || entries.some((entry,i)=>confirmed[i]?.key!==entry.key || confirmed[i]?.value!==entry.value))throw new Error('Verificacion de respaldos incompleta');
+        let archived=0,characters=0;
+        for(const entry of entries){
+          if(localStorage.getItem(entry.key)!==entry.value)continue;
+          localStorage.removeItem(entry.key);archived++;characters+=entry.value.length+entry.key.length;
+        }
+        return {archived,characters};
+      }finally{db.close();}
+    })().finally(()=>{archivePending=null;});
+    return archivePending;
+  }
+  async function exportArchivedBackups(){
+    const db=await openArchive();
+    try{
+      const backups=await new Promise((resolve,reject)=>{
+        const tx=db.transaction(archiveStore,'readonly'), req=tx.objectStore(archiveStore).getAll();
+        tx.oncomplete=()=>resolve(req.result||[]);tx.onerror=tx.onabort=()=>reject(tx.error||new Error('Error leyendo respaldos'));
+      });
+      const url=URL.createObjectURL(new Blob([JSON.stringify({schema:archiveDBName,backups},null,2)],{type:'application/json'}));
+      const link=document.createElement('a');link.href=url;link.download='LDH_RESPALDOS_HISTORICOS.json';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }finally{db.close();}
+  }
+  window.LDH_STORAGE_GUARD_R1={inventory:storageInventory,archiveHistorical,exportArchivedBackups};
+  const isQuotaError=e=>e?.name==='QuotaExceededError'||e?.code===22||e?.code===1014||/quota|exceeded/i.test(String(e?.message||e));
+  function localQuotaError(e){
+    const error=new Error('Firestore responde. No se pudo guardar ldh_db en este navegador: '+String(e?.message||e));
+    error.ldhLocalQuota=true;return error;
+  }
   const readJson=k=>{try{return JSON.parse(localStorage.getItem(k)||'null')}catch(_){return null}};
   const localDB=()=>readJson(SKEY)||{};
   const currentCatalog=()=>C.cat(window.App?.state||localDB());
@@ -9973,13 +10045,21 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     panel.innerHTML='<span id="ldhCatalogGuardStatus" role="status" aria-live="polite">Comprobando catálogo protegido…</span>'+
       '<button id="ldhCatalogActivate" type="button" class="btn btn-primary" style="display:none;font-size:12px;padding:6px 10px">Proteger catálogo y recuperar mesa reuniones</button>'+
       '<button id="ldhCatalogRecover" type="button" class="btn btn-primary" style="display:none;font-size:12px;padding:6px 10px">Recuperar mesa reuniones</button>'+
-      '<button id="ldhCatalogRetry" type="button" class="btn btn-ghost" style="display:none;font-size:12px;padding:6px 10px;color:#fff">Reintentar verificación</button>';
+      '<button id="ldhCatalogRetry" type="button" class="btn btn-ghost" style="display:none;font-size:12px;padding:6px 10px;color:#fff">Reintentar verificación</button>'+
+      '<button id="ldhStorageDiagnostic" type="button" class="btn btn-ghost" style="font-size:12px;padding:6px 10px;color:#fff">Diagnóstico almacenamiento</button>'+
+      '<button id="ldhStorageArchived" type="button" class="btn btn-ghost" style="font-size:12px;padding:6px 10px;color:#fff">Respaldos archivados</button>';
     const anchor=document.getElementById('btnSaveCfg')?.closest('.toolbar');
     if(anchor?.parentNode) anchor.parentNode.insertBefore(panel, anchor.nextSibling);
     else document.getElementById('view-config')?.prepend(panel);
     panel.querySelector('#ldhCatalogActivate')?.addEventListener('click',activate);
     panel.querySelector('#ldhCatalogRecover')?.addEventListener('click',recoverMissing);
     panel.querySelector('#ldhCatalogRetry')?.addEventListener('click',verify);
+    panel.querySelector('#ldhStorageDiagnostic')?.addEventListener('click',()=>{
+      const info=storageInventory();
+      const url=URL.createObjectURL(new Blob([JSON.stringify(info,null,2)],{type:'application/json'}));
+      const link=document.createElement('a');link.href=url;link.download='LDH_DIAGNOSTICO_ALMACENAMIENTO.json';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    });
+    panel.querySelector('#ldhStorageArchived')?.addEventListener('click',()=>exportArchivedBackups().catch(e=>alert('No se pudieron leer los respaldos: '+e.message)));
     return panel;
   }
   function status(message,kind='info'){
@@ -9997,50 +10077,68 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     const snap=await getDocFromServer(REF);
     return snap.exists()?C.cat(snap.data()):null;
   }
-  function updateLocal(catalog){
-    const before=localDB();
-    const appState=(App.state && typeof App.state==='object')?App.state:before;
-    const merged=C.merge(C.merge(catalog,before),appState);
-    const old=JSON.stringify(C.cat(before));
-    const next=JSON.stringify(merged);
-    if(old===next && JSON.stringify(C.cat(appState))===next)return merged;
+  async function updateLocal(catalog){
     applying=true;
     try{
       const selected=document.getElementById('cfgListSel')?.value||'';
-      App.state={...appState, concepts:merged.concepts,conceptTombstones:merged.conceptTombstones};
-      // SOLO ldh_db: sin tocar Ordenes, Stock, Fabricacion ni las otras claves del navegador.
-      const db={...before,concepts:merged.concepts,conceptTombstones:merged.conceptTombstones};
-      localStorage.setItem(SKEY,JSON.stringify(db));
-      App.refreshConceptSelects?.();
-      if(selected && C.pick(merged,selected)){const el=document.getElementById('cfgListSel');if(el)el.value=selected;}
-      window.dispatchEvent(new CustomEvent('ldh:catalog-verified',{detail:{count:merged.concepts.length}}));
+      const persist=()=>{
+        const before=localDB();
+        const appState=(App.state && typeof App.state==='object')?App.state:before;
+        const merged=C.merge(C.merge(catalog,before),appState);
+        const next=JSON.stringify(merged);
+        if(JSON.stringify(C.cat(before))!==next || JSON.stringify(C.cat(appState))!==next){
+          const db={...before,concepts:merged.concepts,conceptTombstones:merged.conceptTombstones};
+          // Persistencia primero: nunca sustituir App.state si no se ha guardado.
+          localStorage.setItem(SKEY,JSON.stringify(db));
+          App.state={...appState,concepts:merged.concepts,conceptTombstones:merged.conceptTombstones};
+          App.refreshConceptSelects?.();
+          if(selected && C.pick(merged,selected)){const el=document.getElementById('cfgListSel');if(el)el.value=selected;}
+          window.dispatchEvent(new CustomEvent('ldh:catalog-verified',{detail:{count:merged.concepts.length}}));
+        }
+        return merged;
+      };
+      try{return persist();}
+      catch(e){
+        if(!isQuotaError(e))throw e;
+        try{await archiveHistorical();return persist();}
+        catch(retryError){throw localQuotaError(retryError);}
+      }
     }finally{applying=false;}
-    return merged;
   }
+  let remoteApplyChain=Promise.resolve();
   function applyRemote(catalog){
-    latest=C.cat(catalog); active=true; window.__LDH_CFG_CATALOG_R1_VERIFIED=true; lastError='';lastCloudCount=latest.concepts.length;
-    const all=updateLocal(latest);
-    const isThere=!!C.pick(latest,'mesa reuniones (3100x800)');
-    const pending=all.concepts.length-lastCloudCount;
-    status('Nube verificada · '+lastCloudCount+' conceptos protegidos'+(isThere?' · mesa reuniones recuperada':'')+
-      (pending>0?' · '+pending+' solo locales (pendientes de conciliar)':''),'ok');
+    const run=async()=>{
+      const canonical=C.cat(catalog);
+      const all=await updateLocal(canonical);
+      latest=canonical;active=true;window.__LDH_CFG_CATALOG_R1_VERIFIED=true;lastError='';lastCloudCount=latest.concepts.length;
+      const isThere=!!C.pick(latest,'mesa reuniones (3100x800)');
+      const pending=all.concepts.length-lastCloudCount;
+      status('Nube verificada · '+lastCloudCount+' conceptos protegidos'+(isThere?' · mesa reuniones recuperada':'')+
+        (pending>0?' · '+pending+' solo locales (pendientes de conciliar)':''),'ok');
+    };
+    const task=remoteApplyChain.then(run);
+    remoteApplyChain=task.catch(()=>{});
+    return task;
   }
   async function verify(){
     if(busy||!user)return;
     busy=true;lastError='';status('Consultando Firestore…');
     try{
       const found=await readCanonical();
-      if(found){applyRemote(found);}
+      if(found){await applyRemote(found);}
       else{active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;latest=null;status('Todavía no existe el catálogo protegido. Publícalo una sola vez desde el PC principal.','warn');}
       if(unsubscribe){unsubscribe();unsubscribe=null;}
       if(active){
         unsubscribe=onSnapshot(REF,{includeMetadataChanges:true},snap=>{
           if(!snap.exists() || snap.metadata.fromCache || snap.metadata.hasPendingWrites)return;
           const incoming=C.cat(snap.data());
-          if(JSON.stringify(incoming)!==JSON.stringify(latest))applyRemote(incoming);
+          if(JSON.stringify(incoming)!==JSON.stringify(latest))applyRemote(incoming).catch(err=>{
+            active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;lastError=String(err?.message||err);
+            status(err?.ldhLocalQuota?'Nube disponible · guardado local bloqueado. '+lastError:'No se pudo aplicar catálogo remoto: '+lastError,'bad');statusRefreshButtons();
+          });
         },e=>{lastError=String(e?.message||e);status('Aviso: lectura en directo interrumpida. Reintenta.','bad');});
       }
-    }catch(err){active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;lastError=String(err?.message||err);console.error('[Catalogo protegido R1] Verificacion',err);status('No se ha podido verificar Firestore. Catálogo local conservado. '+lastError,'bad');}
+    }catch(err){active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;lastError=String(err?.message||err);console.error('[Catalogo protegido R1] Verificacion',err);status(err?.ldhLocalQuota?'Nube disponible · guardado local bloqueado. Datos activos conservados. '+lastError:'No se ha podido verificar Firestore. Catálogo local conservado. '+lastError,'bad');}
     finally{busy=false;statusRefreshButtons();}
   }
   function statusRefreshButtons(){
@@ -10085,7 +10183,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
       });
       const verified=await readCanonical();
       if(!verified || verified.concepts.length<Math.min(remote.concepts.length,candidate.concepts.length))throw new Error('El servidor no ha confirmado la integridad del catalogo');
-      applyRemote(verified);
+      await applyRemote(verified);
       console.info('[Catalogo protegido R1] Alta',t,'conceptos',verified.concepts.length);
     }catch(err){lastError=String(err?.message||err);console.error('[Catalogo protegido R1] Alta bloqueada',err);status('Publicacion NO verificada. Sin restauraciones. '+lastError,'bad');}
     finally{busy=false;statusRefreshButtons();}
@@ -10118,11 +10216,12 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
         if(op.type==='delete' && entry)throw new Error('El borrado no está confirmado: '+op.key);
       }
       for(const op of ops){if(op.type==='upsert')ownWrites.set(op.key,C.copy(op.value));else ownWrites.delete(op.key);}
-      applyRemote(confirmed);
+      await applyRemote(confirmed);
     }catch(err){
       lastError=String(err?.message||err);
       console.error('[Catalogo protegido R1] Cambio no confirmado',err);
-      status('Guardado local conservado, nube NO confirmada: '+lastError,'bad');
+      if(err?.ldhLocalQuota){active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;}
+      status(err?.ldhLocalQuota?'Cambio confirmado en nube · guardado local bloqueado: '+lastError:'Guardado local conservado, nube NO confirmada: '+lastError,'bad');
     }finally{statusRefreshButtons();}
   }
   function queue(ops){
