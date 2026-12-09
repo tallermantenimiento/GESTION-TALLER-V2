@@ -1211,6 +1211,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           units:Array.isArray(snapshotRaw.units)?snapshotRaw.units.slice():[],
           paintUnits:Array.isArray(snapshotRaw.paintUnits)?snapshotRaw.paintUnits.slice():[],
           paintCalculationV1:snapshotRaw.paintCalculationV1 && typeof snapshotRaw.paintCalculationV1 === "object" ? snapshotRaw.paintCalculationV1 : null,
+          cutsV1:snapshotRaw.cutsV1, commercialBarMmV1:snapshotRaw.commercialBarMmV1, fusionCutsRequiredV1:snapshotRaw.fusionCutsRequiredV1,
           stockLinks:snapshotRaw.stockLinks && typeof snapshotRaw.stockLinks === "object" ? snapshotRaw.stockLinks : {lines:{},units:{}}
         };
         if(conceptSelect){
@@ -1432,6 +1433,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           measureMode: esPletina ? "mm_real" : "barra",
           commercial_bar_mm: BAR_MM,
           recipeCuts: esPletina ? null : fusionRecipeCuts(concept,p,mult),
+          recipeRequired: !esPletina && !!(concept.fusionCutsRequiredV1 || concept.commercialBarMmV1 === BAR_MM || concept.cutsV1),
           unit:esPletina ? "mm" : "barra", unidad:esPletina ? "mm" : "barra",
           tipo:esPletina ? "pletina_mm" : "barra", type:esPletina ? "pletina_mm" : "barra",
           stockMatId:stockMatId || "", matId:stockMatId || "", linked_matId:stockMatId || "",
@@ -1445,7 +1447,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           const id=String(row.stockMatId||row.matId||'').trim();
           const key=(id?'id:'+id:'nombre:'+String(row.mat||row.name||'').trim().toLowerCase())+'|'+String(row.measureMode||'barra');
           if(!agrupadas.has(key))agrupadas.set(key,{...row,qty:0,qty_pedida:0,total_mm:0,mm:0,recipeCuts:[]});
-          const dst=agrupadas.get(key);dst.total_mm+=Number(row.total_mm||row.mm||0);dst.mm=dst.total_mm;
+          const dst=agrupadas.get(key);dst.recipeRequired=dst.recipeRequired||row.recipeRequired;dst.total_mm+=Number(row.total_mm||row.mm||0);dst.mm=dst.total_mm;
           if(row.total_mm>0 && dst.recipeCuts){
             if(row.recipeCuts) dst.recipeCuts=dst.recipeCuts.concat(row.recipeCuts);
             else dst.recipeCuts=null;
@@ -1454,11 +1456,12 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         barras.splice(0,barras.length,...Array.from(agrupadas.values()).map(row=>{
           const {recipeCuts,...base}=row;
           const plan=!row.pletina_mm&&recipeCuts?.length?packBarCuts(recipeCuts,BAR_MM,FUSION_KERF_MM):null;
-          const invalid=!!plan?.rejected.length;
-          const bars=plan?(invalid?0:plan.buckets.length):Math.ceil(Math.max(0,row.total_mm)/BAR_MM);
+          const missing=!!row.recipeRequired&&!plan;
+          const invalid=missing||!!plan?.rejected.length;
+          const bars=invalid?0:plan?plan.buckets.length:Math.ceil(Math.max(0,row.total_mm)/BAR_MM);
           const q=row.pletina_mm?row.total_mm:bars;
           return {...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
-            cutPlanInvalid:invalid,offcut_mm:plan&&!invalid?plan.remainder:null};
+            cutPlanInvalid:invalid,cutPlanMissing:missing,offcut_mm:plan&&!invalid?plan.remainder:null};
         }));
       }
       (concept.units || concept.unidades || []).forEach(line=>{
@@ -1550,7 +1553,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         if(info && info.pletina_mm){
           return `<tr><td>${esc(k)} <span class="pill">PLETINA · MM</span></td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">Se decide en Preparación</span></td><td class="right">—</td></tr>`;
         }
-        if(info?.cutPlanInvalid) return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right">Revisar corte y merma: superan 6.000 mm</td><td class="right">—</td></tr>`;
+        if(info?.cutPlanInvalid) return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right">${info.cutPlanMissing?'Despiece Fusion ausente o incompatible':'Revisar corte y merma: superan 6.000 mm'}</td><td class="right">—</td></tr>`;
         const bars = info?.barras_necesarias ?? Math.ceil(mm / BAR_MM);
         const merma = info?.offcut_mm ?? Math.max(0, (bars * BAR_MM) - mm);
         return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span> ${info?.cutPlanVerified?'por despiece':'mín. teórico'}</td><td class="right">${fmt(merma,0)}</td></tr>`;
@@ -1566,7 +1569,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
     sendToPrep(){
       this.calculate();
       const data = this.last;
-      if(data?.barras.some(row=>row.cutPlanInvalid)) return alert('Revisa los cortes que superan la barra comercial antes de enviar a Preparación.');
+      if(data?.barras.some(row=>row.cutPlanInvalid)) return alert('Revisa los despieces Fusion ausentes o incompatibles y los cortes que superan la barra comercial antes de enviar a Preparación.');
       if(!data) return alert("Selecciona un concepto y calcula primero.");
       if(!data.ref) return alert("Introduce una referencia.");
       if(!data.empresa) return alert("Selecciona la empresa receptora para este pedido.");
@@ -2392,11 +2395,13 @@ function calculate(){
    let cuts=[];
    if(!isPletina){
      const input=document.getElementById(`ldhBulkCuts_${index}_${lineIndex}`);
-     const configured=payload.quick?recipeCuts(p,c,source,lineIndex,line,mm,multiplier):null;
-     const result=parseCuts(configured||input?.value,mm,p.partReference,line.name);
+     const required=!!(c.fusionCutsRequiredV1||c.commercialBarMmV1===6000||c.cutsV1);
+     const configured=(payload.quick||required)?recipeCuts(p,c,source,lineIndex,line,mm,multiplier):null;
+     const result=parseCuts(required?(configured||''):(configured||input?.value),mm,p.partReference,line.name);
      if(result.reason){
        row.unresolved.push({reference:p.partReference,mm,reason:result.reason});
-       (result.missing?missingCuts:errors).push(result.reason);
+       if(required)row.requiredMissing=true;
+       (result.missing&&!required?missingCuts:errors).push(result.reason);
      }else{
        cuts=result.cuts;
        for(const length of cuts)row.cuts.push({partId:p.partId,ref:p.partReference,mm:length});
@@ -2425,7 +2430,7 @@ function calculate(){
    if(item.unresolved?.length){
      // Mínimo teórico: SIN despiece no se puede garantizar un plan de cortes real.
      item.estimated=true;
-     item.bars=Math.ceil(item.mm/6000);
+     item.bars=item.requiredMissing?0:Math.ceil(item.mm/6000);
      item.remainder=Math.max(0,item.bars*6000-item.mm);
      item.buckets=[];
      continue;
@@ -2435,12 +2440,12 @@ function calculate(){
    item.bars=result.buckets.length;item.buckets=result.buckets;
    item.remainder=result.remainder;
  }
- plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
+ plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
  render();return plan;
 }
 function render(){
  const body=document.getElementById('ldhBulkTotals');if(!body||!plan)return;
- body.innerHTML=plan.materials.map(m=>`<tr><td>${esc(m.name)}<div style="font-size:10px;color:#9fb0c8">${esc(m.ironType||'Sin tipo especificado')}</div></td><td style="text-align:right">${payload.quick&&m.kind==='unit'?'—':m.mm.toLocaleString('es-ES',{maximumFractionDigits:1})+' mm'}</td><td style="text-align:right"><b>${m.pletina?'mm':m.kind==='unit'?Number(m.qty.toFixed(3))+' ud':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+' barras'}</b></td><td style="text-align:right">${m.pletina||m.kind==='unit'?'—':m.estimated?'No calculable':Math.round(m.remainder)+' mm'}</td></tr>`).join('');
+ body.innerHTML=plan.materials.map(m=>`<tr><td>${esc(m.name)}<div style="font-size:10px;color:#9fb0c8">${esc(m.ironType||'Sin tipo especificado')}</div></td><td style="text-align:right">${payload.quick&&m.kind==='unit'?'—':m.mm.toLocaleString('es-ES',{maximumFractionDigits:1})+' mm'}</td><td style="text-align:right"><b>${m.pletina?'mm':m.kind==='unit'?Number(m.qty.toFixed(3))+' ud':m.requiredMissing?'Despiece Fusion pendiente':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+' barras'}</b></td><td style="text-align:right">${m.pletina||m.kind==='unit'?'—':m.estimated?'No calculable':Math.round(m.remainder)+' mm'}</td></tr>`).join('');
  const warnings=plan.errors.map(x=>`<div style="color:#fecaca">⚠ ${esc(x)}</div>`);
  if(plan.missingCuts.length&&payload.quick)warnings.push('<p class="muted">Las barras marcadas como teóricas se calculan con el total de milímetros y barras de 6.000 mm.</p>');
  else if(plan.missingCuts.length)warnings.push(`<details style="padding:8px 0;color:#fde68a"><summary style="cursor:pointer;font-weight:800">${plan.missingCuts.length} despieces no definidos · barras mínimas teóricas · ver detalle</summary>${plan.missingCuts.map(x=>`<div style="font-size:11px;margin:4px 0">ℹ ${esc(x)}</div>`).join('')}</details>`);
