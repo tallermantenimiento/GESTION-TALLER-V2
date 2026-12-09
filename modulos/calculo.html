@@ -407,8 +407,119 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         <thead><tr><th>Perfil</th><th class="right">Total m</th><th class="right">Barras necesarias</th><th class="right">Sobrante (mm)</th></tr></thead>
         <tbody id="barRows"></tbody>
       </table>
+      <div id="ldhSimpleCutView" class="no-print" hidden></div>
     </section>
   </main>
+
+
+<style id="ldhCutViewStyle">
+.ldh-cut-view{margin-top:16px}.ldh-cut-view summary{cursor:pointer;list-style-position:inside;font-weight:850;padding:12px;border:1px solid #385b77;border-radius:10px;color:#bff3ff;background:#152f46}.ldh-cut-view>summary{background:#214561;text-align:center}.ldh-cut-view details{margin:10px 0}.ldh-cut-view .cut-content{padding:10px 0}.ldh-cut-view .cut-bar{border:1px solid #38506a;border-radius:10px;margin:10px 0;padding:12px}.cut-bar-head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-weight:800}.cut-scale{width:100%;height:auto;display:block;margin:8px 0}.cut-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:7px}.cut-item{display:flex;gap:8px;align-items:flex-start;border:1px solid #38506a;border-radius:6px;padding:8px}.cut-item label{display:flex;gap:7px;align-items:flex-start;margin:0;color:inherit;font-weight:700;font-size:12px;flex:1}.cut-item input{width:auto;margin:3px 0;flex:none}.cut-item small{display:block;color:#aabed2;font-weight:500}.cut-shape{width:100%;height:40px;display:block}.cut-item .cut-desc{min-width:0;flex:1;overflow-wrap:anywhere}.ldh-cut-note{font-size:12px;color:#d9b985;margin:8px 0}.cut-bar-foot{font-size:12px;color:#aabed2;margin-top:8px}.ldh-cut-view button{margin:8px 0}.ldh-cut-view [hidden]{display:none!important}
+</style>
+<script id="LDH_CUT_VIEW_R1">
+(function(){
+ const E=v=>String(v??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+ const F=v=>Number(v).toLocaleString('es-ES',{maximumFractionDigits:2});
+ const finite=v=>typeof v==='number'&&Number.isFinite(v);
+ const endOK=e=>e&&finite(e.offsetMm)&&finite(e.slopeY)&&finite(e.slopeZ)&&finite(e.angleDeg)&&e.angleDeg>0&&e.angleDeg<=90&&Math.abs(e.angleDeg-(90-Math.atan(Math.hypot(e.slopeY,e.slopeZ))*180/Math.PI))<.002;
+ function annotate(concept,name,mult,lengths){
+   const basic=lengths.map(mm=>({mm}));
+   const gs=concept?.cutGeometryV1?.[name], recipe=concept?.cutsV1?.[name];
+   if(!Array.isArray(gs)||!Array.isArray(recipe)||!Number.isSafeInteger(mult)||mult<1)return basic;
+   const expected=new Map(), actual=new Map(), groups=new Map(), refs=new Set();
+   for(const c of recipe){if(!finite(c?.mm)||c.mm<=0||!Number.isSafeInteger(c.qty)||c.qty<1)return basic;expected.set(c.mm,(expected.get(c.mm)||0)+c.qty*mult);}
+   for(const mm of lengths)actual.set(mm,(actual.get(mm)||0)+1);
+   if(expected.size!==actual.size||[...expected].some(([mm,q])=>actual.get(mm)!==q))return basic;
+   for(const g of gs){
+     if(!g||typeof g.ref!=='string'||!/^P\d{3,5}$/.test(g.ref)||refs.has(g.ref)||!finite(g.mm)||g.mm<=0||!Number.isSafeInteger(g.qty)||g.qty<1||!['rect','round'].includes(g.section)||!finite(g.widthMm)||g.widthMm<=0||!finite(g.heightMm)||g.heightMm<=0||!endOK(g.endA)||!endOK(g.endB)||g.endA.offsetMm>=0||g.endB.offsetMm<=0)return basic;
+     const extent=e=>g.section==='round'?Math.hypot(e.slopeY,e.slopeZ)*g.widthMm/2:Math.abs(e.slopeY)*g.widthMm/2+Math.abs(e.slopeZ)*g.heightMm/2;
+     if(Math.abs(g.endB.offsetMm-g.endA.offsetMm+extent(g.endA)+extent(g.endB)-g.mm)>.035)return basic;
+     refs.add(g.ref);
+     if(!groups.has(g.mm))groups.set(g.mm,[]);
+     groups.get(g.mm).push(g);
+   }
+   const queues=new Map();
+   for(const [mm,list] of groups){
+     // No assign verified geometry to a length shared by unverified pieces.
+     if(list.reduce((s,g)=>s+g.qty*mult,0)!==actual.get(mm))continue;
+     queues.set(mm,list.map(g=>({g,left:g.qty*mult})));
+   }
+   return basic.map(c=>{
+     const list=queues.get(c.mm),entry=list?.[0];
+     if(!entry)return c;
+     if(--entry.left===0)list.shift();
+     return {...c,geometry:entry.g,source:String(concept.name||'')};
+   });
+ }
+ function shape(g,mono){
+   if(!g)return '';
+   const projections=[['Y',g.widthMm,'slopeY'],['Z',g.heightMm,'slopeZ']];
+   const active=projections.filter(p=>Math.abs(g.endA[p[2]])>1e-6||Math.abs(g.endB[p[2]])>1e-6);
+   const views=active.length?active:[projections[0]];
+   return views.map(([axis,w,k])=>{
+     const a=g.endA,b=g.endB,ys=[-w/2,w/2];
+     const xs=[a.offsetMm+a[k]*ys[0],b.offsetMm+b[k]*ys[0],b.offsetMm+b[k]*ys[1],a.offsetMm+a[k]*ys[1]];
+     const min=Math.min(...xs),max=Math.max(...xs),scale=Math.min(164/Math.max(max-min,1),30/w);
+     const points=xs.map((x,i)=>(10+(x-min)*scale).toFixed(3)+','+(i<2?5:5+w*scale).toFixed(3)).join(' ');
+     return '<svg class="cut-shape" viewBox="0 0 190 44" role="img" aria-label="Proyeccion '+axis+'"><polygon points="'+points+'" fill="'+(mono?'#fff':'#274861')+'" stroke="'+(mono?'#222':'#a7d6f1')+'" stroke-width="1"/><text x="188" y="40" text-anchor="end" font-size="8" fill="currentColor">'+axis+'</text></svg>';
+   }).join('');
+ }
+ const palette=['#467ea4','#a67d43','#5c8e83','#776eae','#8c695e','#56839a'];
+ function key(c){return JSON.stringify([c.mm,c.geometry?.ref||'',c.source||'',c.ref||'',c.partId||'',c.geometry||null]);}
+ function prepare(materials){
+   return materials.map(m=>{
+     const ids=new Map();let seq=0;
+     for(const b of m.buckets||[])for(const c of b.cuts||[]){const k=key(c);if(!ids.has(k))ids.set(k,{id:'T'+String(++seq).padStart(2,'0'),index:seq-1});}
+     return {...m,ids};
+   });
+ }
+ function barHtml(m,b,index,mono){
+   const grouped=new Map(),used=Number(b.used),rest=Math.max(0,6000-used);
+   let pos=0,svg='';
+   for(const c of b.cuts){
+     const k=key(c),tag=m.ids.get(k),id=tag.id;
+     const group=grouped.get(k)||{c,qty:0,id};group.qty++;grouped.set(k,group);
+     const x=pos/6000*900,w=c.mm/6000*900;
+     const fill=mono?'#fff':palette[tag.index%palette.length];
+     svg+='<rect x="'+x+'" y="2" width="'+w+'" height="27" fill="'+fill+'" stroke="'+(mono?'#333':'#102035')+'" stroke-width=".7"/>';
+     if(w>=26)svg+='<text x="'+(x+w/2)+'" y="19" text-anchor="middle" fill="'+(mono?'#111':'white')+'" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+'</text>';
+     pos+=c.mm+2;
+   }
+   if(rest>0)svg+='<rect x="'+(used/6000*900)+'" y="2" width="'+(rest/6000*900)+'" height="27" fill="'+(mono?'#eee':'#354152')+'" stroke="#777" stroke-width=".5"/>';
+   const missing=[...grouped.values()].some(g=>!g.c.geometry);
+   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — BARRA '+String(index+1).padStart(2,'0')+'</span><span>6.000 mm</span></div><svg class="cut-scale" viewBox="0 0 900 32" role="img" aria-label="Distribucion de barra">'+svg+'</svg><div class="cut-items">'+[...grouped.values()].map(({c,qty,id})=>{
+     const g=c.geometry,ends=g?'A: '+(Math.abs(g.endA.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endA.angleDeg)+'°')+' · B: '+(Math.abs(g.endB.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endB.angleDeg)+'°'):'Geometría no verificada — solo longitud';
+     return '<div class="cut-item"><label><input type="checkbox" aria-label="Marcar '+id+'"><span class="cut-desc"><b>'+id+' · '+qty+' × '+E(F(c.mm))+' mm</b><small>'+E([c.ref,c.source,g?.ref].filter(Boolean).join(' · '))+'</small>'+shape(g,mono)+'<small>'+E(ends)+'</small></span></label></div>';
+   }).join('')+'</div><div class="cut-bar-foot">Sobrante: '+E(F(rest))+' mm · '+b.cuts.length+' piezas · Margen: 2 mm/corte'+(missing?' · Revisar extremos no verificados':'')+'</div></article>';
+ }
+ function print(materials,title,warning){
+   const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir el informe.');return;}
+   const css='@page{size:A4 portrait;margin:12mm}*{box-sizing:border-box}body{font:11px Arial,sans-serif;color:#111;background:white;margin:0}h1{font-size:20px;margin:0 0 6px}h2{font-size:14px;margin:14px 0 4px;break-after:avoid}.cut-bar{border:1px solid #777;border-radius:4px;padding:8px;margin:8px 0;break-inside:avoid}.cut-bar-head{display:flex;justify-content:space-between;font-weight:bold}.cut-scale{width:100%;height:auto;display:block;margin:6px 0}.cut-items{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}.cut-item{border:1px solid #ccc;padding:5px;break-inside:avoid}.cut-item label{display:flex;align-items:flex-start;gap:5px}.cut-item input{appearance:none;width:10px;height:10px;border:1px solid #222;margin:2px 0;flex:none}.cut-desc{flex:1;min-width:0;overflow-wrap:anywhere}.cut-item small{display:block;font-size:9px}.cut-shape{width:100%;height:30px;display:block}.cut-bar-foot{font-size:10px;margin-top:6px}.warning{font-weight:bold;border:1px solid #777;padding:6px}.actions{padding:8px 0}@media print{.actions{display:none}}';
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Informe de cortes</title><style>'+css+'</style><body><div class="actions"><button id="printNow">Imprimir / Guardar PDF</button></div><h1>LDH · INFORME DE CORTES</h1><p>'+E(title)+'</p><p>Barras comerciales de 6.000 mm · Margen fijo de 2 mm por corte · Identificación de piezas por barra.</p>'+(warning?'<p class="warning">'+E(warning)+'</p>':'')+materials.map(m=>'<h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+m.buckets.length+' barras</h2>'+m.buckets.map((b,i)=>barHtml(m,b,i,true)).join('')).join('')+'<p>Esquemas de identificación; comprobar longitud, orientación y extremos antes de fabricar.</p></body></html>');w.document.close();w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
+ }
+ function mount(node,rows,title,blocked){
+   if(!node)return;
+   node.replaceChildren();
+   const candidates=(rows||[]).filter(m=>Array.isArray(m.buckets)&&m.buckets.length);
+   const materials=prepare(candidates);
+   if(!materials.length){node.hidden=true;return;}
+   node.hidden=false;
+   const incomplete=!!blocked||(rows||[]).some(m=>m.unavailable);
+   const unknown=materials.some(m=>m.buckets.some(b=>b.cuts.some(c=>!c.geometry)));
+   const warning=[incomplete?'Informe parcial: hay perfiles sin despiece válido o errores pendientes.':'',unknown?'Algunas piezas no tienen extremos verificados: no usar sus esquemas como instrucciones de inglete.':''].filter(Boolean).join(' ');
+   const outer=document.createElement('details');outer.className='ldh-cut-view';outer.innerHTML='<summary>✂ VER DISTRIBUCIÓN DE CORTES</summary><div class="cut-content"></div>';node.append(outer);
+   outer.addEventListener('toggle',()=>{
+     const holder=outer.querySelector('.cut-content');if(!outer.open||holder.dataset.loaded)return;holder.dataset.loaded='1';
+     if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}
+     for(const m of materials){
+       const d=document.createElement('details');d.innerHTML='<summary>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+m.buckets.length+' barras</summary><div></div>';holder.append(d);
+       d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.loaded){d.dataset.loaded='1';d.lastElementChild.innerHTML=m.buckets.map((b,i)=>barHtml(m,b,i,false)).join('');}});
+     }
+     const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR INFORME DE CORTES A4';btn.onclick=()=>print(materials,title,warning);holder.append(btn);
+   });
+ }
+ window.LDHCutViewR1={annotate,mount};
+})();
+</script>
 
 <script>
 (function(){
@@ -459,7 +570,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
       length+=entry.mm*entry.qty;count+=entry.qty;
     }
     if(Math.abs(length-line.qty)>0.005||count*multiplier>20000) return null;
-    return entries.flatMap(entry=>Array.from({length:entry.qty*multiplier},()=>({mm:entry.mm})));
+    return window.LDHCutViewR1.annotate(concept,line.name,multiplier,entries.flatMap(entry=>Array.from({length:entry.qty*multiplier},()=>entry.mm)));
   }
 
   function getStore(k){
@@ -1408,6 +1519,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 
     calculate(){
       const concept = this.concept;
+      const visualCuts=[];
       const ref = document.getElementById("refInput").value.trim();
       const company = document.getElementById("companySelect").value.trim();
       const currentIdent = refIdentification(this.agendaHandoff,ref,this.agendaHandoff && (this.agendaHandoff.displayReference||this.agendaHandoff.display_ref));
@@ -1417,6 +1529,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 
       if(!concept){
         this.renderResults({}, {}, [], []);
+        window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),[],"",false);
         this.last = null;
         return;
       }
@@ -1479,6 +1592,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           const invalid=missing||!!plan?.rejected.length;
           const bars=invalid?0:plan?plan.buckets.length:Math.ceil(Math.max(0,row.total_mm)/BAR_MM);
           const q=row.pletina_mm?row.total_mm:bars;
+          if(!row.pletina_mm)visualCuts.push({name:row.name,buckets:plan&&!invalid?plan.buckets:[],unavailable:!plan||invalid});
           return {...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
             cutPlanInvalid:invalid,cutPlanMissing:missing,offcut_mm:plan&&!invalid?plan.remainder:null};
         }));
@@ -1550,6 +1664,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         paintMaterialName:selectedPaint ? stockMaterialName(selectedPaint) : ""
       };
       this.renderResults(lineales, unidades, barras, accesorios);
+      window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),visualCuts,[concept.name,inputs.cantidad+" unidades",ref,company].filter(Boolean).join(" · "),false);
     },
 
     renderResults(lineales, unidades, barras, accesorios){
@@ -2393,7 +2508,7 @@ function parseCuts(raw, expected, partRef, materialName){
  return {cuts,missing:false,reason:''};
 }
 function calculate(){
- const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs();
+ const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs(),visualMeta=new WeakMap();
  if(!payload.quick&&!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
  for(const {p,c,keys,index} of parts){
   if(!c){errors.push(`Partida ${p.partReference}: concepto no encontrado (${p.partConcept}).`);continue;}
@@ -2423,7 +2538,8 @@ function calculate(){
        (result.missing&&!required?missingCuts:errors).push(result.reason);
      }else{
        cuts=result.cuts;
-       for(const length of cuts)row.cuts.push({partId:p.partId,ref:p.partReference,mm:length});
+       const annotated=window.LDHCutViewR1.annotate(c,line.name,multiplier,cuts);
+       for(const entry of annotated){const cut={partId:p.partId,ref:p.partReference,mm:entry.mm};row.cuts.push(cut);visualMeta.set(cut,entry);}
      }
    }
    partLine.lines.push({name:line.name,linked,mm,cuts:cuts.length,cutLength:cuts.length===1?cuts[0]:0,cutLengths:cuts.slice()});
@@ -2460,7 +2576,9 @@ function calculate(){
    item.remainder=result.remainder;
  }
  plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
- render();return plan;
+ render();
+ window.LDHCutViewR1.mount(document.getElementById("ldhBulkCutView"),material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({name:m.name,ironType:m.ironType,unavailable:!!m.estimated||!m.buckets?.length,buckets:errors.length?[]:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})),[payload.quick?"Cálculo conjunto rápido":payload.masterReference,payload.masterConcept,payload.companyName].filter(Boolean).join(" · "),!!errors.length);
+ return plan;
 }
 function render(){
  const body=document.getElementById('ldhBulkTotals');if(!body||!plan)return;
@@ -2542,7 +2660,7 @@ function initQuick(){
    <div id="ldhQuickResult" hidden>
     <h3>Resumen conjunto del material</h3>
     <div class="ldh-quick-totals"><table><thead><tr><th>Material</th><th class="right">Total lineal</th><th class="right">Barras / unidades</th><th class="right">Resto</th></tr></thead><tbody id="ldhBulkTotals"></tbody></table></div>
-    <div id="ldhBulkErrors"></div>
+    <div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div>
    </div>`;
   main.append(section);main.classList.add('ldh-quick-mode');
   const get=id=>document.getElementById(id);
@@ -2648,7 +2766,7 @@ function init(){
  <p class="warn"><strong>Dos métodos:</strong> si conoces las piezas, puedes indicar su despiece (2500x2,1800x3), y se optimizan cortes reales. Si el concepto solo conserva totales, deja los cortes en blanco: el banco calculará el mínimo teórico de barras y permitirá probar adjudicaciones por mm. <strong>Sin piezas no se puede garantizar el número definitivo de barras ni las mermas.</strong></p>
  <label style="display:flex;align-items:center;gap:9px;margin:14px 0;color:#ffdfa0;font-weight:750"><input type="checkbox" id="ldhBulkTheoryOK" style="width:17px;flex:0 0 17px"> Entiendo que las barras sin despiece son una estimación y verificaré el corte real antes de fabricar.</label>
  <h3>Resumen conjunto del material</h3><table><thead><tr><th>Perfil</th><th style="text-align:right">Necesidad</th><th style="text-align:right">Barras</th><th style="text-align:right">Resto teórico</th></tr></thead><tbody id="ldhBulkTotals"></tbody></table>
- <div id="ldhBulkErrors"></div><div class="toolbar"><button class="btn" id="ldhBulkRecalc">🧮 Recalcular conjunto</button><button class="btn green" id="ldhBulkSend">➡ Crear / actualizar grupo en Preparación</button></div>
+ <div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div><div class="toolbar"><button class="btn" id="ldhBulkRecalc">🧮 Recalcular conjunto</button><button class="btn green" id="ldhBulkSend">➡ Crear / actualizar grupo en Preparación</button></div>
  <p class="warn">AVISO: Los perfiles sin despiece se distribuyen mediante una estimación en mm. La cantidad es una estimación. Antes de cortar se deben verificar los despieces reales. Configuración permanece intacta.</p>`;
  base.insertAdjacentElement('afterend',sect);
  const holder=document.getElementById('ldhBulkParts');
