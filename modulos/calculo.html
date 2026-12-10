@@ -555,7 +555,43 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      return {...m,ids,patterns:groupPatterns(m.buckets),previews:previewContexts(contexts)};
    });
  }
- function barSegment(c,x,w,y,axis,fill,mono,id){
+ // Orientation study uses only verified local end planes. A proper 180°
+ // rotation around a transverse axis swaps the caps without mirroring the
+ // part. No length saving, common cut or saw clearance is assumed.
+ function orientBar(cuts){
+   const states=cuts.map(c=>{
+     const g=c.geometry,base={g,rotation:'',cost:0};
+     if(!g||!endOK(g.endA)||!endOK(g.endB))return [base];
+     if(Math.abs(g.endA.slopeY)+Math.abs(g.endA.slopeZ)+Math.abs(g.endB.slopeY)+Math.abs(g.endB.slopeZ)<1e-6)return [base];
+     const flip=(e,y,z)=>({...e,offsetMm:-e.offsetMm,slopeY:y*e.slopeY,slopeZ:z*e.slopeZ});
+     return [base,{g:{...g,endA:flip(g.endB,-1,1),endB:flip(g.endA,-1,1)},rotation:'Y',cost:1},{g:{...g,endA:flip(g.endB,1,-1),endB:flip(g.endA,1,-1)},rotation:'Z',cost:1}];
+   });
+   const compatible=(a,b)=>{
+     if(!a.g||!b.g)return false;
+     const g=a.g,h=b.g;
+     if(g.section!==h.section||Math.abs(g.widthMm-h.widthMm)>1e-6||Math.abs(g.heightMm-h.heightMm)>1e-6)return false;
+     const e=g.endB,f=h.endA;
+     if(!endOK(e)||!endOK(f)||Math.hypot(e.slopeY,e.slopeZ)<1e-6)return false;
+     // Identical end-plane gradients, not merely identical angle magnitudes.
+     return Math.abs(e.slopeY-f.slopeY)<1e-6&&Math.abs(e.slopeZ-f.slopeZ)<1e-6;
+   };
+   if(!states.length)return [];
+   let paths=states[0].map((s,i)=>({s,score:-s.cost,seq:[i]}));
+   for(let i=1;i<states.length;i++){
+     paths=states[i].map((s,j)=>{
+       let best=null;
+       for(const prev of paths){
+         const score=prev.score+(compatible(prev.s,s)?10:0)-s.cost;
+         if(!best||score>best.score)best={s,score,seq:prev.seq.concat(j)};
+       }
+       return best;
+     });
+   }
+   paths.sort((a,b)=>b.score-a.score);
+   const out=paths[0].seq.map((j,i)=>states[i][j]);
+   return out.map((s,i)=>({...s,match:i>0&&compatible(out[i-1],s)}));
+ }
+ function barSegment(c,x,w,y,axis,fill,mono,id,rotation='',match=false){
    const g=c.geometry,stroke=mono?'#333':'#102035',h=27;
    let body;
    if(g&&endOK(g.endA)&&endOK(g.endB)){
@@ -575,21 +611,23 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      if(w>=12)body+='<text x="'+(x+3)+'" y="'+(y+10)+'" font-size="9" fill="white">?</text>';
    }
    const ends=g?'A '+F(g.endA.angleDeg)+'° / B '+F(g.endB.angleDeg)+'°':'Extremos no verificados';
-   return '<g><title>'+E(id+' · '+F(c.mm)+' mm · '+ends+' · Vista '+axis)+'</title>'+body+
-     (w>=26?'<text x="'+(x+w/2)+'" y="'+(y+17)+'" text-anchor="middle" fill="white" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+'</text>':'')+'</g>';
+   return '<g><title>'+E(id+' · '+F(c.mm)+' mm · '+ends+' · Vista '+axis+(rotation?' · Giro 180° alrededor de '+rotation:'')+(match?' · Inglete compatible con el anterior; comprobar en máquina':''))+'</title>'+body+
+     (w>=26?'<text x="'+(x+w/2)+'" y="'+(y+17)+'" text-anchor="middle" fill="white" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+(rotation?' ↶'+rotation:'')+'</text>':'')+(match?'<path d="M'+x+' '+y+'v27" stroke="'+(mono?'#26664f':'#9af2be')+'" stroke-width="2" stroke-dasharray="2 2"/>':'')+'</g>';
  }
  function barHtml(m,b,index,mono,indices=[index+1]){
    const repeat=indices.length;
    const grouped=new Map(),used=Number(b.used),rest=Math.max(0,6000-used);
+   const orientations=orientBar(b.cuts);
    const dual=b.cuts.some(c=>c.geometry&&[c.geometry.endA,c.geometry.endB].some(e=>Math.abs(e.slopeZ)>1e-6));
    const axes=dual?['Y','Z']:['Y'];
    let pos=0,svg='';const rows=axes.map(()=>[]);
-   for(const c of b.cuts){
+   for(const [ci,c] of b.cuts.entries()){
+     const orientation=orientations[ci];
      const k=displayKey(c),tag=m.ids.get(k),id=tag.id;
      const group=grouped.get(k)||{c,qty:0,id,refs:new Set()};group.qty++;if(c.geometry?.ref)group.refs.add(c.geometry.ref);grouped.set(k,group);
      const x=pos/6000*900,w=c.mm/6000*900;
      const fill=colorFor(tag);
-     axes.forEach((axis,i)=>rows[i].push(barSegment(c,x,w,2+i*34,axis,fill,mono,id)));
+     axes.forEach((axis,i)=>rows[i].push(barSegment({...c,geometry:orientation?.g},x,w,2+i*34,axis,fill,mono,id,orientation?.rotation,orientation?.match)));
      pos+=c.mm+2;
    }
    axes.forEach((axis,i)=>{
@@ -597,7 +635,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      svg+='<g>'+rows[i].join('')+(dual?'<text x="909" y="'+(20+i*34)+'" fill="currentColor" font-size="11">'+axis+'</text>':'')+'</g>';
    });
    const missing=[...grouped.values()].some(g=>!g.c.geometry);
-   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 '+(dual?926:900)+' '+(dual?66:32)+'" role="img" aria-label="Distribucion de barra con extremos esquematicos">'+svg+'</svg><div class="cut-bar-foot">Ingletes esquemáticos (escala transversal ampliada)'+(dual?' · Vistas Y / Z locales de cada pieza':' · Vista Y local')+' · ? = extremo sin verificar · Sin cortes compartidos</div>'+assemblyHtml(m,b,mono)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
+   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 '+(dual?926:900)+' '+(dual?66:32)+'" role="img" aria-label="Distribucion de barra con extremos esquematicos">'+svg+'</svg><div class="cut-bar-foot">Ingletes esquemáticos (escala transversal ampliada)'+(dual?' · Vistas Y / Z locales de cada pieza':' · Vista Y local')+' · ? = extremo sin verificar · Sin cortes compartidos'+(orientations.some(o=>o.match)?' · ↶Y/Z: giro 180° sobre eje local indicado. Línea verde: planos compatibles, comprobar sujeción y disco. No se descuenta material.':'')+'</div>'+assemblyHtml(m,b,mono)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
      const g=c.geometry,ends=g?'A: '+(Math.abs(g.endA.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endA.angleDeg)+'°')+' · B: '+(Math.abs(g.endB.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endB.angleDeg)+'°'):'Geometría no verificada — solo longitud';
      return '<div class="cut-item" style="border-left:4px solid '+colorFor(m.ids.get(displayKey(c)))+'"><label><span class="cut-desc"><b>'+swatch(colorFor(m.ids.get(displayKey(c))))+id+' · '+qty+' × '+E(F(c.mm))+' mm</b><small>'+qty+' por barra · '+(qty*repeat)+' en total</small><small>'+E([c.ref,c.source,[...refs].join(' / ')].filter(Boolean).join(' · '))+'</small>'+shape(g,mono,colorFor(m.ids.get(displayKey(c))))+'<small>'+E(ends)+'</small></span></label></div>';
    }).join('')+'</div><div class="cut-bar-foot">Sobrante: '+E(F(rest))+' mm · '+b.cuts.length+' piezas/barra · '+(b.cuts.length*repeat)+' piezas en total · Margen: 2 mm/corte'+(missing?' · Agrupación por longitud en piezas sin geometría; comprobar cada extremo por separado':'')+'</div>'+checklist(indices,mono)+'</article>';
@@ -873,6 +911,95 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
           }
           if(!winner)break;
           best=winner.trial;currentStops=winner.stops;currentAngles=winner.angle;
+        }
+      }
+      // Whole-order pattern search: enumerate feasible count vectors, then
+      // try repeated blocks before packing the exact residual demand.
+      // Unlike the local swap pass this can change many bars simultaneously.
+      if(types.length<=24&&best.length<=180&&cuts.length<=1800){
+        const index=new Map(types.map((t,i)=>[t.key,i]));
+        const demand=types.map(t=>t.items.length),n=types.length;
+        const patterns=new Map(),counts=Array(n).fill(0);
+        const register=(q,used)=>{
+          if(used<barMm*.68||used>barMm+1e-8||patterns.size>=6500)return;
+          const k=q.join(',');
+          if(!patterns.has(k))patterns.set(k,{q:q.slice(),used,k,stops:new Set(q.flatMap((v,i)=>v?[types[i].size]:[])).size});
+        };
+        for(const b of best){const q=Array(n).fill(0);for(const x of b.cuts)q[index.get(identify(x))]++;register(q,b.used);}
+        let nodes=0;
+        function enumerate(i,used){
+          if(++nodes>85000||patterns.size>=6500)return;
+          if(i===n){register(counts,used);return;}
+          const max=Math.min(demand[i],Math.floor((barMm-used+1e-8)/types[i].size));
+          for(let q=max;q>=0&&nodes<=85000&&patterns.size<6500;q--){counts[i]=q;enumerate(i+1,used+q*types[i].size);}
+          counts[i]=0;
+        }
+        enumerate(0,0);
+        const pool=[...patterns.values()];
+        // Deterministic pseudo-random tie breaks, reproducible on all devices.
+        let seed=2179;
+        const rnd=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
+        let baseline=score(best),work=0;
+        const maxWork=1300000;
+        const makeBars=(plan,remain)=>{
+          const left=demand.slice(),bs=[];
+          for(const [p,reps] of plan)for(let j=0;j<reps;j++){
+            const b={cuts:[]};
+            for(let i=0;i<n;i++)for(let k=0;k<p.q[i];k++)b.cuts.push(types[i].items[--left[i]]);
+            bs.push(canonical(b));
+          }
+          if(left.some((v,i)=>v!==remain[i]))return null;
+          const tail=[];
+          for(let i=0;i<n;i++)while(left[i]>0){
+            const x=types[i].items[--left[i]],size=x.mm+kerf;
+            let b=tail.find(b=>b.used+size<=barMm+1e-8);
+            if(!b){b={used:0,cuts:[]};tail.push(b);}
+            b.cuts.push(x);b.used+=size;
+          }
+          return bs.concat(tail.map(canonical));
+        };
+        // Bias toward few setups, dense bars and large repeat counts. Include
+        // partial repeat counts so a locally attractive pattern need not use
+        // up every occurrence of a scarce component.
+        for(let attempt=0;attempt<28&&work<maxWork;attempt++){
+          const rem=demand.slice(),plan=[];let bars=0,rounds=0;
+          const mode=attempt%7;
+          while(rounds++<50&&bars<baseline[0]&&work<maxWork){
+            const total=rem.reduce((s,v,i)=>s+v*types[i].size,0);
+            if(!total)break;
+            let choices=[];
+            for(const p of pool){
+              if(++work>maxWork)break;
+              let r=Infinity;
+              for(let i=0;i<n;i++)if(p.q[i])r=Math.min(r,Math.floor(rem[i]/p.q[i]));
+              if(r<2)continue;
+              const fill=p.used/barMm;
+              if(fill<(mode===4?.68:.84))continue;
+              const value=mode===0?fill*fill*Math.log2(r+1):mode===1?fill*15+Math.log2(r+1):mode===2?r*fill*fill/(p.stops||1):mode===3?fill*12-1.6*p.stops+Math.log2(r+1):mode===4?r*fill*fill*fill:mode===5?fill*25-2*p.stops:fill*10+Math.sqrt(r);
+              const rank=value*(attempt<7?1:.87+.26*rnd());
+              choices.push({p,r,rank});
+              if(choices.length>9){choices.sort((a,b)=>b.rank-a.rank);choices.pop();}
+            }
+            choices.sort((a,b)=>b.rank-a.rank);
+            let chosen=null;
+            for(const {p,r} of choices){
+              const reps=[r,Math.max(2,r-1),Math.max(2,Math.floor(r*.75)),Math.max(2,Math.floor(r/2))];
+              if(attempt>=7)reps.unshift(reps[Math.floor(rnd()*reps.length)]);
+              for(const k of reps){
+                if(bars+k+Math.ceil((Math.max(0,total-k*p.used)-1e-8)/barMm)>baseline[0])continue;
+                chosen={p,k};break;
+              }
+              if(chosen)break;
+            }
+            if(!chosen)break;
+            const {p,k}=chosen;plan.push([p,k]);bars+=k;
+            for(let i=0;i<n;i++)rem[i]-=p.q[i]*k;
+          }
+          const trial=makeBars(plan,rem);
+          if(!trial||trial.some(b=>!b.cuts.length||b.used>barMm+1e-8))continue;
+          const s=score(trial);
+          if(s[0]>baseline[0]||s[2]>baseline[2]||s[1]>baseline[1])continue;
+          if(s[0]<baseline[0]||s[1]<baseline[1]||s[2]<baseline[2]){best=trial;baseline=s;}
         }
       }
       buckets.splice(0,buckets.length,...best);
