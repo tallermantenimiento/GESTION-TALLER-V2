@@ -482,7 +482,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    for(const [index,b] of (buckets||[]).entries()){
      // Group identical known geometry and identical unresolved length slots.
      // Unknown ends remain unknown; this is a purchasing/length pattern only.
-     const signature=JSON.stringify([b.used,b.cuts.map(key)]);
+     const signature=JSON.stringify(b.cuts.map(key).sort());
      let p=known.get(signature);
      if(!p){p={bar:b,indices:[]};patterns.push(p);known.set(signature,p);}
      p.indices.push(index+1);
@@ -631,7 +631,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR INFORME DE CORTES A4';btn.onclick=()=>print(materials,title,warning);holder.append(btn);
    });
  }
- window.LDHCutViewR1={annotate,mount};
+ window.LDHCutViewR1={annotate,mount,patternKey:key};
 })();
 </script>
 
@@ -642,7 +642,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   const BAR_MM = 6000;
   const FUSION_KERF_MM = 2;
 
-  function packBarCuts(cuts,barMm,kerf) {
+  function packBarCuts(cuts,barMm,kerf,identity) {
     const buckets=[], rejected=[];
     for(const cut of cuts.slice().sort((a,b)=>b.mm-a.mm)){
       const used=cut.mm+kerf;
@@ -668,6 +668,81 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
         }
         if(valid)buckets.splice(0,buckets.length,...trial);
       }
+    }
+    if(!rejected.length&&buckets.length>1){
+      // Secondary objective: fewer distinct manufacturing patterns, without
+      // increasing the number of commercial bars or changing any cut object.
+      const identify=identity||window.LDHCutViewR1?.patternKey||(c=>JSON.stringify([c.mm,c.ref||'',c.partId||'']));
+      const inventory=new Map();
+      for(const cut of cuts){const k=identify(cut);if(!inventory.has(k))inventory.set(k,{key:k,size:cut.mm+kerf,items:[]});inventory.get(k).items.push(cut);}
+      const types=[...inventory.values()].sort((a,b)=>b.size-a.size||a.key.localeCompare(b.key));
+      const canonical=b=>{b.cuts.sort((a,b)=>b.mm-a.mm||identify(a).localeCompare(identify(b)));b.used=b.cuts.reduce((s,c)=>s+c.mm+kerf,0);return b;};
+      const signature=b=>JSON.stringify(b.cuts.map(identify).sort());
+      const score=bs=>[bs.length,new Set(bs.map(signature)).size];
+      const better=(a,b)=>a[0]<b[0]||(a[0]===b[0]&&a[1]<b[1]);
+      let best=buckets.map(b=>canonical({cuts:b.cuts.slice(),used:b.used})),bestScore=score(best);
+      // Bound the extra work for very large or unusually diverse orders.
+      if(types.length<=60&&cuts.length<=5000&&types.length*buckets.length<=20000){
+        const index=new Map(types.map((t,i)=>[t.key,i]));
+        const pool=new Map();
+        const addPattern=counts=>{
+          const k=counts.join(',');if(pool.has(k)||pool.size>=3500)return;
+          const used=counts.reduce((s,q,i)=>s+q*types[i].size,0);
+          if(used>barMm+1e-8||used<=0)return;
+          pool.set(k,{counts:counts.slice(),used});
+        };
+        for(const b of best){const counts=types.map(()=>0);for(const x of b.cuts)counts[index.get(identify(x))]++;addPattern(counts);}
+        // Generate dense patterns with alternative starting pieces and
+        // alternative fill orders. Each is a genuine feasible cutting plan.
+        const orders=[types.map((_,i)=>i),types.map((_,i)=>i).reverse(),types.map((_,i)=>i).sort((a,b)=>types[b].items.length-types[a].items.length||a-b)];
+        for(const order of orders)for(let seed=0;seed<types.length;seed++){
+          const max=Math.min(types[seed].items.length,Math.floor((barMm+1e-8)/types[seed].size),12);
+          for(let q=1;q<=max;q++){
+            const counts=types.map(()=>0);counts[seed]=q;let free=barMm-q*types[seed].size;
+            for(const i of order){const take=Math.min(types[i].items.length-counts[i],Math.max(0,Math.floor((free+1e-8)/types[i].size)));counts[i]+=take;free-=take*types[i].size;}
+            addPattern(counts);
+          }
+        }
+        // Repeat promising patterns, then pack the residual demand with FFD.
+        const patterns=[...pool.values()];
+        for(const mode of [0,1,2,3]){
+          const remaining=types.map(t=>t.items.length),trial=[];
+          const takePattern=(p,repeat)=>{
+            for(let j=0;j<repeat;j++){
+              const b={used:0,cuts:[]};
+              p.counts.forEach((q,i)=>{for(let k=0;k<q;k++)b.cuts.push(types[i].items[--remaining[i]]);});
+              trial.push(canonical(b));
+            }
+          };
+          let rounds=0;
+          while(rounds++<100&&trial.length<best.length){
+            let winner=null,rank=-Infinity,repeat=0;
+            for(const p of patterns){
+              let r=Infinity;
+              for(let i=0;i<types.length;i++)if(p.counts[i])r=Math.min(r,Math.floor(remaining[i]/p.counts[i]));
+              if(r<2)continue;
+              const fill=p.used/barMm;if(fill<.80)continue;
+              const value=mode===0?fill*fill*Math.log2(r+1):mode===1?fill*10+Math.log2(r+1):mode===2?r*fill*fill*fill:fill*20+Math.min(r,10);
+              if(value>rank){rank=value;winner=p;repeat=r;}
+            }
+            if(!winner)break;
+            takePattern(winner,repeat);
+          }
+          // Fill leftover pieces into fresh bars only; keep repeated blocks intact.
+          const tail=[];
+          for(let i=0;i<types.length;i++)while(remaining[i]>0){
+            const cut=types[i].items[--remaining[i]],used=cut.mm+kerf;
+            let b=tail.find(b=>b.used+used<=barMm+1e-8);
+            if(!b){b={used:0,cuts:[]};tail.push(b);}b.used+=used;b.cuts.push(cut);
+          }
+          trial.push(...tail.map(canonical));
+          const trialScore=score(trial);
+          if(better(trialScore,bestScore)&&trial.every(b=>b.used<=barMm+1e-8)){
+            best=trial;bestScore=trialScore;
+          }
+        }
+      }
+      buckets.splice(0,buckets.length,...best);
     }
     return {buckets,rejected,remainder:buckets.reduce((sum,b)=>sum+Math.max(0,barMm-b.used),0)};
   }
@@ -2685,7 +2760,7 @@ function calculate(){
      item.buckets=[];
      continue;
    }
-   const result=window.LDHPackBarCuts(item.cuts,6000,kerf);
+   const result=window.LDHPackBarCuts(item.cuts,6000,kerf,cut=>window.LDHCutViewR1.patternKey({...cut,...visualMeta.get(cut)}));
    for(const mm of result.rejected) errors.push(`${item.name}: corte ${mm} mm + merma ${kerf} mm supera una barra de 6.000 mm.`);
    item.bars=result.buckets.length;item.buckets=result.buckets;
    item.remainder=result.remainder;
