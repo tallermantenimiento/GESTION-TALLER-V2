@@ -47,24 +47,25 @@
         }
         return result;
     };
-    function validateAssemblyPreview(preview,geometry){
-        if(!preview||preview.v!==1||!Array.isArray(preview.materials)||preview.materials.length>150||!Array.isArray(preview.parts)||!preview.parts.length||preview.parts.length>250)return null;
+    function validateAssemblyPreview(preview,geometry,cuts){
+        if(!preview||![1,2].includes(preview.v)||!Array.isArray(preview.materials)||preview.materials.length>150||!Array.isArray(preview.parts)||!preview.parts.length||preview.parts.length>250)return null;
         const names=preview.materials;
         if(names.some(n=>typeof n!=='string'||!n||n.length>160)||new Set(names).size!==names.length)return null;
         const counts=new Map(),valid=new Map();
         for(const [mi,name] of names.entries()){
             const groups=geometry&&Object.hasOwn(geometry,name)?geometry[name]:null;
             for(const g of Array.isArray(groups)?groups:[])if(g&&typeof g.ref==='string'&&Number.isSafeInteger(g.qty)&&g.qty>0)valid.set(mi+'|'+g.ref,g.qty);
+            if(preview.v===2&&cuts&&Object.hasOwn(cuts,name))for(const cut of cuts[name])if(cut&&Number.isFinite(cut.mm)&&cut.mm>0&&Number.isSafeInteger(cut.qty)&&cut.qty>0&&!(groups||[]).some(g=>g.mm===cut.mm))valid.set(mi+'|L'+String(cut.mm),cut.qty);
         }
         const parts=[];
         for(const p of preview.parts){
             if(!Array.isArray(p)||p.length<8||p.length>18||p.length%2||!Number.isSafeInteger(p[0])||p[0]<-1||p[0]>=names.length||typeof p[1]!=='string'||p.slice(2).some(x=>!Number.isSafeInteger(x)||x<0||x>1000))return null;
-            if(p[0]===-1?p[1]!=='':!/^P\d{3,5}$/.test(p[1]))return null;
+            if(p[0]===-1?p[1]!=='':!( /^P\d{3,5}$/.test(p[1]) || (preview.v===2&&/^L\d+(?:\.\d+)?$/.test(p[1])) ))return null;
             const key=p[0]+'|'+p[1];counts.set(key,(counts.get(key)||0)+1);parts.push(p.slice());
         }
         let mapped=0;
         for(const p of parts){const key=p[0]+'|'+p[1];if(p[0]>=0&&valid.get(key)===counts.get(key))mapped++;else{p[0]=-1;p[1]='';}}
-        return mapped?{v:1,materials:names.slice(),parts}:null;
+        return mapped?{v:preview.v,materials:names.slice(),parts}:null;
     }
     window.LDHValidateAssemblyPreviewV1=validateAssemblyPreview;
     async function decodeFusionPayload(encoded){
@@ -145,11 +146,11 @@
         if (payload.concepts[0].commercialBarMmV1 === 6000 && concept.cutsV1 && typeof concept.cutsV1 === 'object') {
             select.dataset.fusionCuts = JSON.stringify(concept.cutsV1);
         }
-        if(concept.cutGeometryV1){
-            const verified=window.LDHValidateCutGeometryV1(concept,concept.cutGeometryV1);
+        if(concept.cutGeometryV1||concept.assemblyPreviewV1){
+            const verified=window.LDHValidateCutGeometryV1(concept,concept.cutGeometryV1||{});
             select.dataset.fusionCutGeometry=JSON.stringify(verified);
             select.dataset.fusionCutGeometryStock=JSON.stringify(concept.stockLinks?.lines||{});
-            const assembly=validateAssemblyPreview(concept.assemblyPreviewV1,verified);
+            const assembly=validateAssemblyPreview(concept.assemblyPreviewV1,verified,concept.cutsV1);
             if(assembly){select.dataset.fusionAssemblyPreview=JSON.stringify(assembly);select.dataset.fusionAssemblyRecipe=assemblyRecipeSignature(concept);}
         }
         document.getElementById('cfgTableEditor').style.display = 'block';
@@ -5021,7 +5022,7 @@ _uaPill(item){
         const sameRecipe=existingConcept&&JSON.stringify(existingConcept.lines)===JSON.stringify(lines)&&JSON.stringify(existingConcept.units)===JSON.stringify(units)&&JSON.stringify(existingConcept.stockLinks)===JSON.stringify(stockLinks)&&JSON.stringify(existingConcept.cutGeometryV1)===JSON.stringify(newConcept.cutGeometryV1);
         const sameDraft=assemblyDraft&&cfgSelect.dataset.fusionAssemblyRecipe===window.LDHAssemblyRecipeSignatureV1(newConcept);
         const assemblySource=sameDraft?JSON.parse(assemblyDraft):sameRecipe?existingConcept.assemblyPreviewV1:null;
-        const assembly=window.LDHValidateAssemblyPreviewV1(assemblySource,newConcept.cutGeometryV1);
+        const assembly=window.LDHValidateAssemblyPreviewV1(assemblySource,newConcept.cutGeometryV1,newConcept.cutsV1);
         if(assembly)newConcept.assemblyPreviewV1=assembly;else delete newConcept.assemblyPreviewV1;
         if(existingIdx >= 0) this.state.concepts[existingIdx] = newConcept;
         else {
