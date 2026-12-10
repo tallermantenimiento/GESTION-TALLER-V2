@@ -7657,9 +7657,21 @@ async function publishFullStock(force=false){
       return;
     }
 
+    // J60: capture an authoritative baseline before the existing safety check.
+    // The transaction below rejects any change occurring after this read.
+    const fusionBaseline = await readRemoteStockPackage();
+    if(!fusionBaseline?.raw) throw new Error('Stock remoto no verificable antes de publicar');
     if(!(await cloudPublishSafetyCheck(force))) return;
 
     const {data, raw} = completePayloadFromLocalStorage();
+    const localIds = new Set((data.materials||[]).map(m=>String(m.id)));
+    const localRows = new Set((data.stock||[]).map(m=>String(m.id)));
+    const fusionIds = new Set((fusionBaseline.data.materials||[]).filter(m=>m.fusionCreatedV1===true).map(m=>String(m.id)));
+    if([...fusionIds].some(id=>!localIds.has(id)) ||
+       (fusionBaseline.data.stock||[]).some(row=>fusionIds.has(String(row.materialId))&&!localRows.has(String(row.id)))){
+      setCloudStatus('Stock protegido · alta de Fusion pendiente de conciliar','bad','Hay una ficha creada desde Fusion que falta en la copia local. No se ha publicado ni borrado nada.');
+      return;
+    }
     if(!force && raw && raw === lastRawPublished) return;
     if(!raw || !data.stock || !data.stock.length){
       setCloudStatus('Stock nube sin datos','warn','No hay datos de stock para publicar.');
@@ -7675,29 +7687,36 @@ async function publishFullStock(force=false){
     const packageJson = JSON.stringify(packageObj);
     const chunks = chunkString(packageJson, 350000);
 
-    // Primero chunks, luego meta. Así la app informativa no lee un totalChunks nuevo antes de existir los chunks.
-    for(let i=0;i<chunks.length;i++){
-      await setDoc(doc(fbDb, ...META_PATH, 'chunks', String(i)), {
-        part: chunks[i],
-        index: i,
-        updatedAt: serverTimestamp()
-      }, {merge:false});
-    }
-
-    await setDoc(doc(fbDb, ...META_PATH), {
-      totalChunks: chunks.length,
-      chunkSize: 350000,
-      updatedAt: serverTimestamp(),
-      updatedAtISO: nowISO(),
-      key: STOCK_KEY,
-      rawCompanies: data.companies.length,
-      rawMaterials: data.materials.length,
-      rawStock: data.stock.length,
-      rawMovements: data.movements.length,
-      rawReservations: data.reservations.length,
-      rawAssignments: data.assignments.length,
-      source: 'stock.html'
-    }, {merge:true});
+    // LDH_FUSION_ALTA_STOCK_J60_READY
+    // Canonical Stock publication is now atomic and uses optimistic concurrency.
+    // No browser can replace a snapshot that changed after preflight.
+    await runTransaction(fbDb,async tx=>{
+      const metaRef=doc(fbDb,...META_PATH), snap=await tx.get(metaRef);
+      if(!snap.exists())throw new Error('Stock remoto inexistente');
+      const current=snap.data()||{}, count=Number(current.totalChunks)||0;
+      if(!Number.isInteger(count)||count<1||count>100)throw new Error('Formato de bloques no verificable');
+      const parts=[];
+      for(let i=0;i<count;i++){
+        const c=await tx.get(doc(fbDb,...META_PATH,'chunks',String(i)));
+        if(!c.exists())throw new Error('Falta bloque de Stock '+i);
+        parts.push(String(c.data()?.part||''));
+      }
+      const remoteRaw=JSON.parse(parts.join(''))[STOCK_KEY];
+      if(remoteRaw!==fusionBaseline.raw)throw new Error('Stock cambió simultáneamente. Publicación detenida; conserva los cambios locales y revisa la nube.');
+      for(let i=0;i<chunks.length;i++){
+        tx.set(doc(fbDb,...META_PATH,'chunks',String(i)),{
+          part:chunks[i],index:i,updatedAt:serverTimestamp()
+        },{merge:false});
+      }
+      tx.set(metaRef,{
+        totalChunks:chunks.length,chunkSize:350000,updatedAt:serverTimestamp(),
+        updatedAtISO:nowISO(),key:STOCK_KEY,
+        rawCompanies:data.companies.length,rawMaterials:data.materials.length,
+        rawStock:data.stock.length,rawMovements:data.movements.length,
+        rawReservations:data.reservations.length,rawAssignments:data.assignments.length,
+        source:'stock.html'
+      },{merge:true});
+    },{maxAttempts:3});
 
     const mirrorCount = await publishStockMaterialsMirror(data);
     lastRawPublished = raw;
