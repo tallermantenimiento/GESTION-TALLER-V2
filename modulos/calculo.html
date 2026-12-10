@@ -472,20 +472,34 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    const square=e=>Math.abs(e.slopeY)<=1e-6&&Math.abs(e.slopeZ)<=1e-6;
    // Square-cut stock is independent of rotation of the transverse frame.
    // Preserve exact length, material, source and section; never merge unknown ends.
-   const dims=[g.widthMm,g.heightMm].sort((a,b)=>a-b);
+   let dims=[g.widthMm,g.heightMm].sort((a,b)=>a-b);
+   // Normalize only against the named nominal stock, not an arbitrary
+   // rounding of the measured cross section. Keep lengths exact.
+   const nominal=String(c.material||'').trim().match(/^(\d+(?:[.,]\d+)?)\s*[x×]\s*(\d+(?:[.,]\d+)?)(?:\s*[x×]|\s|$)/i);
+   if(nominal&&g.section==='rect'){
+     const d=nominal.slice(1).map(x=>Number(x.replace(',','.'))).sort((a,b)=>a-b);
+     if(d.every((x,i)=>Math.abs(x-dims[i])<=.05))dims=d;
+   }
    const geometry=square(g.endA)&&square(g.endB)?['square',g.section,dims]:
      ['oriented',g.section,g.widthMm,g.heightMm,g.endA,g.endB];
    return JSON.stringify([c.mm,c.material||'',c.source||'',c.ref||'',c.partId||'',geometry]);
+ }
+ function patternKey(c){
+   const g=c.geometry;
+   // Only collapse verified straight/straight stock; preserve all other
+   // references and exact geometry to avoid false mitre equivalence.
+   if(g&&endOK(g.endA)&&endOK(g.endB)&&[g.endA,g.endB].every(e=>Math.abs(e.slopeY)<=1e-6&&Math.abs(e.slopeZ)<=1e-6))return displayKey(c);
+   return key(c);
  }
  function groupPatterns(buckets){
    const patterns=[],known=new Map();
    for(const [index,b] of (buckets||[]).entries()){
      // Group identical known geometry and identical unresolved length slots.
      // Unknown ends remain unknown; this is a purchasing/length pattern only.
-     const signature=JSON.stringify(b.cuts.map(key).sort());
+     const signature=JSON.stringify(b.cuts.map(patternKey).sort());
      let p=known.get(signature);
-     if(!p){p={bar:b,indices:[]};patterns.push(p);known.set(signature,p);}
-     p.indices.push(index+1);
+     if(!p){p={bar:b,indices:[],members:[]};patterns.push(p);known.set(signature,p);}
+     p.indices.push(index+1);p.members.push(b);
    }
    return patterns;
  }
@@ -515,9 +529,9 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    }
    return out;
  }
- function assemblyHtml(m,b,printing){
+ function assemblyHtml(m,b,printing,linkedCuts=b.cuts){
    const active=new Map();
-   for(const cut of b.cuts){
+   for(const cut of linkedCuts){
      const ctx=JSON.stringify([String(cut.partId||''),String(cut.source||'')]);
      if(!active.has(ctx))active.set(ctx,new Map());
      const tag=m.ids.get(displayKey(cut));
@@ -626,7 +640,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    return '<g><title>'+E(id+' · '+F(c.mm)+' mm · '+ends+' · Esquema local por extremo'+(rotation?' · Giro 180° alrededor de '+rotation:'')+(match?' · Inglete compatible con el anterior; comprobar en máquina':''))+'</title>'+body+
      (w>=26?'<text x="'+(x+w/2)+'" y="'+(y+17)+'" text-anchor="middle" fill="white" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+'</text>':'')+markers+turn+(match?'<path d="M'+x+' '+y+'v27" stroke="'+(mono?'#26664f':'#9af2be')+'" stroke-width="2" stroke-dasharray="2 2"/>':'')+'</g>';
  }
- function barHtml(m,b,index,mono,indices=[index+1]){
+ function barHtml(m,b,index,mono,indices=[index+1],members=[b]){
    const repeat=indices.length;
    const grouped=new Map(),used=Number(b.used),rest=Math.max(0,6000-used);
    const orientations=orientBar(b.cuts);
@@ -643,8 +657,10 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      pos+=c.mm+2;
    }
    if(rest>0)svg+='<rect x="'+(used/6000*900)+'" y="14" width="'+(rest/6000*900)+'" height="27" fill="'+(mono?'#eee':'#354152')+'" stroke="#777" stroke-width=".5"/>';
+   const linkedCuts=members.flatMap(member=>member.cuts);
+   for(const cut of linkedCuts){const group=grouped.get(displayKey(cut));if(group&&cut.geometry?.ref)group.refs.add(cut.geometry.ref);}
    const missing=[...grouped.values()].some(g=>!g.c.geometry);
-   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 900 '+(turned?54:44)+'" role="img" aria-label="Una barra: esquema de extremos">'+svg+'</svg><div class="cut-bar-foot">UNA BARRA · Y/Z/YZ = plano local del extremo; consultar la ficha de pieza. Esquema no a escala transversal. ? = sin verificar.'+(matches?' · '+matches+' pareja(s) de planos compatibles (línea verde); no implica corte común.':'')+(turned?' · ↶Y/Z = orientación alternativa 180°; verificar en máquina.':'')+' · Sin descuento de material por ingletes.</div>'+assemblyHtml(m,b,mono)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
+   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 900 '+(turned?54:44)+'" role="img" aria-label="Una barra: esquema de extremos">'+svg+'</svg><div class="cut-bar-foot">UNA BARRA · Y/Z/YZ = plano local del extremo; consultar la ficha de pieza. Esquema no a escala transversal. ? = sin verificar.'+(matches?' · '+matches+' pareja(s) de planos compatibles (línea verde); no implica corte común.':'')+(turned?' · ↶Y/Z = orientación alternativa 180°; verificar en máquina.':'')+' · Sin descuento de material por ingletes.</div>'+assemblyHtml(m,b,mono,linkedCuts)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
      const g=c.geometry,ends=g?'A: '+(Math.abs(g.endA.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endA.angleDeg)+'° ('+endPlane(g.endA)+')')+' · B: '+(Math.abs(g.endB.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endB.angleDeg)+'° ('+endPlane(g.endB)+')'):'Geometría no verificada — solo longitud';
      return '<div class="cut-item" style="border-left:4px solid '+colorFor(m.ids.get(displayKey(c)))+'"><label><span class="cut-desc"><b>'+swatch(colorFor(m.ids.get(displayKey(c))))+id+' · '+qty+' × '+E(F(c.mm))+' mm</b><small>'+qty+' por barra · '+(qty*repeat)+' en total</small><small>'+E([c.ref,c.source,[...refs].join(' / ')].filter(Boolean).join(' · '))+'</small>'+shape(g,mono,colorFor(m.ids.get(displayKey(c))))+'<small>'+E(ends)+'</small></span></label></div>';
    }).join('')+'</div><div class="cut-bar-foot">Sobrante: '+E(F(rest))+' mm · '+b.cuts.length+' piezas/barra · '+(b.cuts.length*repeat)+' piezas en total · Margen: 2 mm/corte'+(missing?' · Agrupación por longitud en piezas sin geometría; comprobar cada extremo por separado':'')+'</div>'+checklist(indices,mono)+'</article>';
@@ -665,7 +681,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    // split a bar diagram from its item cards and checklist.
    const blocks=[];
    for(const m of materials)for(const [i,p] of m.patterns.entries()){
-     for(let j=0;j<p.indices.length;j+=50)blocks.push(barHtml(m,p.bar,i,true,p.indices.slice(j,j+50)));
+     for(let j=0;j<p.indices.length;j+=50)blocks.push(barHtml(m,p.bar,i,true,p.indices.slice(j,j+50),p.members.slice(j,j+50)));
    }
    w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Informe de cortes</title><style>'+css+'</style><body><div class="actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="print-intro"><h1>LDH · INFORME DE CORTES</h1><p>'+E(title)+'</p><p>Barras comerciales de 6.000 mm · Margen fijo de 2 mm por corte · Identificación de piezas por patrón.</p>'+(warning?'<p class="warning">'+E(warning)+'</p>':'')+'</div>'+blocks.join('')+'<p class="print-note">Esquemas de identificación; comprobar longitud, orientación y extremos antes de fabricar.</p></body></html>');w.document.close();
    function fitOversize(){
@@ -695,7 +711,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}
      for(const m of materials){
        const d=document.createElement('details');d.innerHTML='<summary>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+m.buckets.length+' barras · '+m.patterns.length+' patrones</summary><div></div>';holder.append(d);
-       d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.loaded){d.dataset.loaded='1';d.lastElementChild.innerHTML=m.patterns.map((p,i)=>barHtml(m,p.bar,i,false,p.indices)).join('');}});
+       d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.loaded){d.dataset.loaded='1';d.lastElementChild.innerHTML=m.patterns.map((p,i)=>barHtml(m,p.bar,i,false,p.indices,p.members)).join('');}});
      }
      holder.addEventListener('change',ev=>{
        if(!ev.target.matches('.cut-check-grid input'))return;
@@ -705,7 +721,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR INFORME DE CORTES A4';btn.onclick=()=>print(materials,title,warning);holder.append(btn);
    });
  }
- window.LDHCutViewR1={annotate,mount,patternKey:key};
+ window.LDHCutViewR1={annotate,mount,patternKey,rawPatternKey:key};
 })();
 </script>
 
@@ -716,7 +732,28 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   const BAR_MM = 6000;
   const FUSION_KERF_MM = 2;
 
-  function packBarCuts(cuts,barMm,kerf,identity,geometryOf) {
+  function packBarCuts(cuts,barMm,kerf,identity,geometryOf,rawIdentity) {
+    const canonicalIdentity=identity||window.LDHCutViewR1?.patternKey;
+    const originalIdentity=rawIdentity||(!identity?window.LDHCutViewR1?.rawPatternKey:null);
+    if(canonicalIdentity&&originalIdentity&&cuts.length<=1800){
+      const aliases=new Map();let merged=false;
+      for(const cut of cuts){const a=canonicalIdentity(cut),b=originalIdentity(cut);if(aliases.has(a)&&aliases.get(a)!==b){merged=true;break;}aliases.set(a,b);}
+      if(merged){
+        const plans=[packBarCuts(cuts,barMm,kerf,originalIdentity,geometryOf),packBarCuts(cuts,barMm,kerf,canonicalIdentity,geometryOf)];
+        const assess=plan=>{
+          const groups=new Map();
+          for(const b of plan.buckets){const k=JSON.stringify(b.cuts.map(canonicalIdentity).sort());if(!groups.has(k))groups.set(k,[]);groups.get(k).push(b);}
+          let last=null,stops=0;
+          for(const group of groups.values())for(const b of group)for(const cut of b.cuts){if(last!==null&&last!==cut.mm)stops++;last=cut.mm;}
+          return [plan.rejected.length,plan.buckets.length,groups.size,stops];
+        };
+        const a=assess(plans[0]),b=assess(plans[1]);
+        // Keep the original solution if the new one trades a regression
+        // in either pattern count or stop changes at equal bar count.
+        if(b[0]>a[0]||b[1]>a[1]||(b[1]===a[1]&&(b[2]>a[2]||b[3]>a[3])))return plans[0];
+        return plans[1];
+      }
+    }
     const buckets=[], rejected=[];
     for(const cut of cuts.slice().sort((a,b)=>b.mm-a.mm)){
       const used=cut.mm+kerf;
@@ -3029,7 +3066,7 @@ function calculate(){
      item.buckets=[];
      continue;
    }
-   const result=window.LDHPackBarCuts(item.cuts,6000,kerf,cut=>window.LDHCutViewR1.patternKey({...cut,...visualMeta.get(cut)}),cut=>visualMeta.get(cut)?.geometry);
+   const result=window.LDHPackBarCuts(item.cuts,6000,kerf,cut=>window.LDHCutViewR1.patternKey({...cut,...visualMeta.get(cut)}),cut=>visualMeta.get(cut)?.geometry,cut=>window.LDHCutViewR1.rawPatternKey({...cut,...visualMeta.get(cut)}));
    for(const mm of result.rejected) errors.push(`${item.name}: corte ${mm} mm + merma ${kerf} mm supera una barra de 6.000 mm.`);
    item.bars=result.buckets.length;item.buckets=result.buckets;
    item.remainder=result.remainder;
