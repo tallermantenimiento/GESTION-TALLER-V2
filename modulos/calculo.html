@@ -297,7 +297,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 </script>
 <style>
   .wrap.ldh-quick-mode > :not(.hero):not(#ldhQuickComposite) {display:none}
-  #ldhQuickComposite[hidden], #ldhQuickStart[hidden] {display:none}
+  #ldhQuickComposite[hidden], #ldhQuickStart[hidden], #ldhQuickVariableStart[hidden], .ldh-quick-part [hidden] {display:none!important}
   .ldh-quick-part {border:1px solid #38506a;border-radius:12px;padding:12px;margin:8px 0}
   .ldh-quick-fields {display:grid;grid-template-columns:minmax(0,1fr) minmax(80px,130px) auto;gap:12px;align-items:end}
   .ldh-quick-fields > button {min-height:40px}
@@ -356,7 +356,8 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
 
       <div class="toolbar">
         <button class="btn green" onclick="App.calculate()">🧮 Calcular ahora</button>
-        <button class="btn" type="button" id="ldhQuickStart" hidden>Cálculo conjunto rápido</button>
+        <button class="btn" type="button" id="ldhQuickStart" hidden>Cálculo rápido compuesto</button>
+        <button class="btn" type="button" id="ldhQuickVariableStart" hidden style="border-color:#d5a040;color:#ffdf9a">◆ Cálculo rápido variable</button>
         <button class="btn" onclick="App.printReport()">🧾 Generar hoja de pedido</button>
         <button class="btn orange" onclick="App.sendToPrep()">➡ Preparación de pedido</button>
       </div>
@@ -3023,7 +3024,7 @@ let payload=null,fields=[],plan=null;
 function getConcept(part){return part.conceptSnapshotV1&&typeof part.conceptSnapshotV1==='object'?part.conceptSnapshotV1:conceptByName(part.partConcept);}
 function normalizeMaterial(name,linked,iron){return linked?`id:${linked}|t:${norm(iron)}`:`nombre:${norm(name)}|t:${norm(iron)}`;}
 function partDefs(){return payload.parts.map((p,index)=>{
- const c=getConcept(p),keys=Array.isArray(c?.vars)?c.vars.slice():['cantidad'];
+ const c=getConcept(p),keys=payload.quick?quickRecipeKeys(c):Array.isArray(c?.vars)?c.vars.slice():['cantidad'];
  if(!keys.includes('cantidad'))keys.unshift('cantidad');
  return {p,c,keys:keys.filter(x=>norm(x)!=='color'),index:p.quickIndex??index};
 });}
@@ -3171,7 +3172,7 @@ function calculate(){
  for(const {p,c,keys,index} of parts){
   if(!c){errors.push(`Partida ${p.partReference}: concepto no encontrado (${p.partConcept}).`);continue;}
   const variables={};
-  keys.forEach(key=>{const input=document.getElementById(`ldhBulkVar_${index}_${key.replace(/[^\w]/g,'_')}`);variables[key]=key==='cantidad'?Math.max(1,Math.round(n(input?.value||p.partQuantity))):n(input?.value);});
+  keys.forEach(key=>{const input=document.getElementById(payload.quick?quickVarId(index,key):`ldhBulkVar_${index}_${key.replace(/[^\w]/g,'_')}`);variables[key]=key==='cantidad'?Math.max(1,Math.round(n(input?.value||p.partQuantity))):n(input?.value);});
   const partLine={reference:p.partReference,partId:p.partId,partDescription:p.partDescription,concept:p.partConcept,quantity:variables.cantidad,ironType:p.ironType,ral:p.ral,lines:[],units:[]};
   (c.lines||c.lineales||[]).forEach((source,lineIndex)=>{
    const line=parseRow(source);if(!line||!line.name||line.qty<=0)return;
@@ -3235,7 +3236,7 @@ function calculate(){
  }
  plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
  render();
- window.LDHCutViewR1.mount(document.getElementById("ldhBulkCutView"),material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({name:m.name,ironType:m.ironType,unavailable:!!m.estimated||!m.buckets?.length,buckets:errors.length?[]:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})),[payload.quick?"Cálculo conjunto rápido":payload.masterReference,payload.masterConcept,payload.companyName].filter(Boolean).join(" · "),!!errors.length,parts.map(({p,c})=>({partId:p.partId,concept:c})));
+ window.LDHCutViewR1.mount(document.getElementById("ldhBulkCutView"),material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({name:m.name,ironType:m.ironType,unavailable:!!m.estimated||!m.buckets?.length,buckets:errors.length?[]:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})),[payload.quick?(payload.quickMode==="variable"?"Cálculo rápido variable":"Cálculo rápido compuesto"):payload.masterReference,payload.masterConcept,payload.companyName].filter(Boolean).join(" · "),!!errors.length,parts.map(({p,c})=>({partId:p.partId,concept:c})));
  return plan;
 }
 function render(){
@@ -3275,9 +3276,20 @@ async function send(){
  }
 }
 
+// R6: quick calculations use transient snapshots only. No OT, preparation
+// handoff or catalog writes are performed.
+function quickRecipeKeys(recipe){
+ const keys=['cantidad'];
+ const add=k=>{k=t(k);if(k&&!['cantidad','color'].includes(norm(k))&&!keys.includes(k))keys.push(k);};
+ for(const k of Array.isArray(recipe?.vars)?recipe.vars:[])add(k);
+ for(const line of [...(recipe?.lines||recipe?.lineales||[]),...(recipe?.units||recipe?.unidades||[])])add(parseRow(line)?.multVar);
+ return keys;
+}
+function quickVarId(index,key){return 'ldhBulkVar_'+index+'_'+encodeURIComponent(key);}
+function quickHasRecipe(r){return !!r&&[r.lines,r.lineales,r.units,r.unidades].some(a=>Array.isArray(a)&&a.some(x=>x!=null&&String(x).trim()));}
 function quickCatalog(){
  const standard=(window.App?.dbInfo?.db?.concepts||[]).filter(c=>t(c?.name))
-   .map(c=>({name:c.name,recipe:c}));
+   .map(c=>({id:'std:'+c.name,name:c.name,kind:'standard',recipe:c}));
  const latest=new Map();
  const stamp=v=>Number(v._ldhUpdatedAtMs??v.updatedAtMs??v.updatedAt??0)||Date.parse(v.updatedAt)||0;
  for(const key of ['ldh_db','TallerFlowDB','LDH_VARIABLE_CONCEPTS_PROTECTED_V9','LDH_VARIABLE_CONCEPTS_PROTECTED_V1']){
@@ -3291,113 +3303,127 @@ function quickCatalog(){
    }
   }
  }
- const variables=[...latest.values()].filter(v=>v.type!=='compound'&&!v.archived&&v.designStatus!=='pending'&&
-   (v.recipe?.lines?.length||v.recipe?.units?.length||v.recipe?.lineales?.length||v.recipe?.unidades?.length))
-   .map(v=>({name:v.name,label:v.name+' · Variable',recipe:v.recipe}));
- return [...standard,...variables].sort((a,b)=>a.name.localeCompare(b.name,'es'));
+ const variables=[];
+ for(const v of latest.values()){
+   if(v.archived||v.designStatus==='pending')continue;
+   if(v.type==='compound'){
+     if(!Array.isArray(v.parts)||v.parts.length<2||!v.parts.every(p=>quickHasRecipe(p?.recipe)))continue;
+     variables.push({id:'var:'+v.id,name:v.name,label:v.name+' · Variable compuesto',kind:'variable',parts:v.parts.map((p,i)=>({name:t(p.name)||'Partida '+(i+1),recipe:p.recipe}))});
+   }else if(quickHasRecipe(v.recipe)){
+     variables.push({id:'var:'+v.id,name:v.name,label:v.name+' · Variable simple',kind:'variable',recipe:v.recipe});
+   }
+ }
+ return [...standard,...variables].sort((a,b)=>a.name.localeCompare(b.name,'es')||a.id.localeCompare(b.id));
+}
+function quickSnapshot(recipe,name){
+ const copy=JSON.parse(JSON.stringify(recipe));
+ copy.name=t(copy.name)||name;
+ return copy;
 }
 function initQuick(){
- const start=document.getElementById('ldhQuickStart'),main=document.querySelector('main.wrap');
- if(!start||!main)return;
- let section;
- start.hidden=false;
- start.onclick=()=>{
-  if(section){section.hidden=false;main.classList.add('ldh-quick-mode');section.querySelector('select')?.focus();return;}
-  const concepts=quickCatalog();
+ const start=document.getElementById('ldhQuickStart'),variable=document.getElementById('ldhQuickVariableStart'),main=document.querySelector('main.wrap');
+ if(!start||!variable||!main)return;
+ let section,activeMode;
+ start.hidden=variable.hidden=false;
+ const simple=main.querySelector('button[onclick="App.calculate()"]');
+ if(simple)simple.textContent='🧮 Cálculo rápido simple';
+ start.onclick=()=>open('compound');
+ variable.onclick=()=>open('variable');
+ function open(mode){
+  if(section&&activeMode===mode){section.hidden=false;main.classList.add('ldh-quick-mode');section.querySelector('select')?.focus();return;}
+  if(section)section.remove();
+  activeMode=mode;
+  const concepts=quickCatalog().filter(c=>mode!=='variable'||c.kind==='variable');
+  const title=mode==='variable'?'Cálculo rápido variable':'Cálculo rápido compuesto';
   section=document.createElement('section');
   section.id='ldhQuickComposite';section.className='card no-print';
-  section.innerHTML=`
-   <div class="toolbar"><button class="btn" type="button" id="ldhQuickBack">← Cálculo individual</button></div>
-   <h2>Cálculo conjunto rápido</h2>
-   <div id="ldhQuickParts"></div>
-   <p class="muted" id="ldhQuickState" role="status"></p>
-   <div class="toolbar">
-    <button class="btn" type="button" id="ldhQuickAdd">+ Añadir concepto</button>
-    <button class="btn green" type="button" id="ldhQuickRun">Calcular conjunto</button>
-   </div>
-   <div id="ldhQuickResult" hidden>
-    <h3>Resumen conjunto del material</h3>
-    <div class="ldh-quick-totals"><table><thead><tr><th>Material</th><th class="right">Total lineal</th><th class="right">Barras / unidades</th><th class="right">Resto</th></tr></thead><tbody id="ldhBulkTotals"></tbody></table></div>
-    <div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div>
-   </div>`;
+  section.innerHTML='<div class="toolbar"><button class="btn" type="button" id="ldhQuickBack">← Cálculo individual</button></div>'+
+   '<h2>'+title+' <span class="pill">R6</span></h2><p class="muted">Sin OT ni envío a Preparación. Las recetas originales no se modifican.</p>'+
+   '<div style="max-width:330px;margin:12px 0"><label for="ldhQuickOpt">Optimización de cortes</label><select id="ldhQuickOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie (hasta +2% de barras)</option></select></div>'+
+   '<div id="ldhQuickParts"></div><p class="muted" id="ldhQuickState" role="status"></p>'+
+   '<div class="toolbar"><button class="btn" type="button" id="ldhQuickAdd">'+(mode==='variable'?'+ Añadir variante':'+ Añadir concepto')+'</button><button class="btn green" type="button" id="ldhQuickRun">Calcular</button></div>'+
+   '<div id="ldhQuickResult" hidden><h3>Resumen conjunto del material</h3><div class="ldh-quick-totals"><table><thead><tr><th>Material</th><th class="right">Total lineal</th><th class="right">Barras / unidades</th><th class="right">Resto</th></tr></thead><tbody id="ldhBulkTotals"></tbody></table></div><div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div></div>';
   main.append(section);main.classList.add('ldh-quick-mode');
   const get=id=>document.getElementById(id);
   const holder=get('ldhQuickParts'),result=get('ldhQuickResult'),state=get('ldhQuickState');
-  const add=get('ldhQuickAdd'),run=get('ldhQuickRun');
-  const selected=new Map();
-  let nextIndex=0;
+  const add=get('ldhQuickAdd'),run=get('ldhQuickRun'),opt=get('ldhQuickOpt');
+  opt.value=window.LDHSeriesMode==='series'?'series':'material';
+  const selected=new Map();let nextIndex=0;
   function changed(){
    result.hidden=true;
-   state.textContent=concepts.length?'':'No hay conceptos cargados. Revisa el catálogo en Configuración.';
+   state.textContent=concepts.length?'':mode==='variable'?'No hay conceptos variables activos con receta. Revisa Configuración.':'No hay conceptos cargados. Revisa Configuración.';
   }
-  function addPart(initial='',quantity=1,focus=true){
-   const index=nextIndex++;
-   const row=document.createElement('div');row.className='ldh-quick-part';
-   const qtyId='ldhBulkVar_'+index+'_cantidad',selectId='ldhQuickConcept_'+index;
-   row.innerHTML=`<div class="ldh-quick-fields">
-    <div><label for="${selectId}">Concepto</label><select id="${selectId}"><option value="">— Elige un concepto —</option></select></div>
-    <div><label for="${qtyId}">Cantidad</label><input id="${qtyId}" type="number" min="1" step="1" required></div>
-    <button class="btn" type="button">Quitar</button>
-   </div><div class="grid-vars" hidden></div>`;
-   holder.append(row);
-   const select=get(selectId),qty=get(qtyId),extra=row.querySelector('.grid-vars');
-   concepts.forEach((c,i)=>select.add(new Option(c.label||c.name,String(i))));
-   qty.value=quantity;
-   function selectConcept(){
-    const item=select.value===''?null:concepts[Number(select.value)];
-    selected.set(index,{item,qty});
-     const keys=Array.isArray(item?.recipe.vars)?item.recipe.vars:[];
-    const variables=[...new Set(keys)].filter(key=>t(key)&&!['cantidad','color'].includes(norm(key)));
-    extra.hidden=!variables.length;
-    extra.replaceChildren();
-    for(const key of variables){
-     const id=`ldhBulkVar_${index}_${key.replace(/[^\w]/g,'_')}`;
-     const group=document.createElement('div');
-     group.innerHTML=`<label for="${id}">${esc(key)}</label><input id="${id}" type="number" min="0" step="any" value="0">`;
-     extra.append(group);
-    }
-    changed();
+  function fields(host,index,recipe,name,quantity,seedVars={}){
+   const inputs=[];
+   if(name){const head=document.createElement('div');head.style.cssText='font-weight:800;color:#b8eafa;margin:8px 0 0';head.textContent=name;host.append(head);}
+   const grid=document.createElement('div');grid.className='grid-vars';host.append(grid);
+   for(const key of quickRecipeKeys(recipe)){
+     const div=document.createElement('div'),lab=document.createElement('label'),input=document.createElement('input');
+     input.id=quickVarId(index,key);input.type='number';input.required=true;
+     input.min=key==='cantidad'?'1':'0';input.step=key==='cantidad'?'1':'any';
+     input.value=key==='cantidad'?String(quantity??1):String(seedVars[key]??'');
+     lab.htmlFor=input.id;lab.textContent=key==='cantidad'?'Cantidad':key;
+     div.append(lab,input);grid.append(div);inputs.push({key,input});
    }
-   select.onchange=selectConcept;
+   return {index,recipe,name,inputs};
+  }
+  function addPart(initialId='',quantity=1,focus=true,seedVars={}){
+   const rowKey=nextIndex++,row=document.createElement('div');row.className='ldh-quick-part';
+   const selectId='ldhQuickConcept_'+rowKey;
+   row.innerHTML='<div class="ldh-quick-fields" style="grid-template-columns:minmax(0,1fr) auto"><div><label for="'+selectId+'">'+(mode==='variable'?'Concepto variable':'Concepto')+'</label><select id="'+selectId+'"><option value="">— Elige un concepto —</option></select></div><button class="btn" type="button">Quitar</button></div><div class="ldh-quick-part-fields"></div>';
+   holder.append(row);
+   const select=get(selectId),extra=row.querySelector('.ldh-quick-part-fields');
+   concepts.forEach(c=>select.add(new Option(c.label||c.name,c.id)));
+   function selectConcept(seed=false){
+     const item=concepts.find(c=>c.id===select.value)||null;
+     extra.replaceChildren();
+     const parts=[];
+     if(item){
+       if(item.parts){
+         for(const p of item.parts)parts.push(fields(extra,nextIndex++,p.recipe,item.name+' · '+p.name,1));
+       }else{
+         parts.push(fields(extra,nextIndex++,item.recipe,item.name,seed?quantity:1,seed?seedVars:{}));
+       }
+     }
+     selected.set(rowKey,{item,parts});
+     changed();
+   }
+   select.onchange=()=>selectConcept(false);
    row.querySelector('button').onclick=()=>{
-    selected.delete(index);row.remove();
+    selected.delete(rowKey);row.remove();
     if(!selected.size)addPart();
     changed();
    };
-   const initialIndex=initial?concepts.findIndex(c=>c.name===initial):-1;
-   if(initialIndex>=0)select.value=String(initialIndex);
-   selectConcept();
-   if(focus)select.focus();
+   if(initialId&&concepts.some(c=>c.id===initialId))select.value=initialId;
+   selectConcept(true);if(focus)select.focus();
   }
   add.onclick=()=>addPart();
   run.onclick=()=>{
-   const entries=[...selected.entries()];
-   if(entries.some(([,part])=>!part.item)){
-    state.textContent='Elige un concepto en cada fila o quita las filas vacías.';
-    return;
-   }
-   const invalid=entries.find(([,part])=>!part.qty.checkValidity()||!Number.isSafeInteger(Number(part.qty.value)));
-   if(invalid){
-    state.textContent='Introduce una cantidad entera mayor que cero en cada fila.';
-    invalid[1].qty.focus();
-    return;
-   }
-   payload={quick:true,parts:entries.map(([index,{item,qty}])=>({
-    quickIndex:index,partId:'quick-'+index,partReference:item.name,partConcept:item.name,
-    partDescription:item.name,partQuantity:Number(qty.value),conceptSnapshotV1:item.recipe
+   const entries=[...selected.values()];
+   if(entries.some(p=>!p.item)){state.textContent='Elige un concepto en cada fila o quita las filas vacías.';return;}
+   const all=entries.flatMap(p=>p.parts);
+   const invalid=all.flatMap(p=>p.inputs).find(({key,input})=>!input.checkValidity()||!Number.isFinite(Number(input.value))||(key==='cantidad'&&!Number.isSafeInteger(Number(input.value))));
+   if(invalid){state.textContent='Completa las cantidades y variables. Cantidad: entero positivo; otras variables: valores no negativos.';invalid.input.focus();return;}
+   payload={quick:true,quickMode:mode,parts:all.map(p=>({
+    quickIndex:p.index,partId:'quick-'+p.index,partReference:p.name,partConcept:p.name,partDescription:p.name,
+    partQuantity:Number(p.inputs.find(x=>x.key==='cantidad').input.value),conceptSnapshotV1:quickSnapshot(p.recipe,p.name)
    }))};
-   const report=calculate();
-   state.textContent=report.materials.length?'':'Los conceptos elegidos no aportan materiales con estas cantidades y variables.';
+   const previousMode=window.LDHSeriesMode;
+   let report;
+   try{window.LDHSeriesMode=opt.value;report=calculate();}
+   catch(error){result.hidden=true;state.textContent='No se pudo calcular: '+String(error?.message||error);return;}
+   finally{window.LDHSeriesMode=previousMode;}
+   state.textContent=report.materials.length?'':'Los conceptos elegidos no aportan materiales con estos valores.';
    result.hidden=false;
   };
-  section.addEventListener('input',event=>{if(event.target.matches('input'))changed();});
-  get('ldhQuickBack').onclick=()=>{
-   section.hidden=true;main.classList.remove('ldh-quick-mode');
-   start.focus();
-  };
+  section.addEventListener('input',event=>{if(event.target.matches('input,select'))changed();});
+  opt.addEventListener('change',changed);
+  get('ldhQuickBack').onclick=()=>{section.hidden=true;main.classList.remove('ldh-quick-mode');(mode==='variable'?variable:start).focus();};
   add.disabled=run.disabled=!concepts.length;
-  addPart(window.App?.concept?.name||'',document.getElementById('var_cantidad')?.value||1);
- };
+  const current=window.App?.concept,seedVars={};
+  if(mode==='compound')for(const k of quickRecipeKeys(current))if(k!=='cantidad')seedVars[k]=get('var_'+k)?.value??'';
+  addPart(mode==='compound'&&current?'std:'+current.name:'',get('var_cantidad')?.value||1,false,seedVars);
+ }
 }
 
 function init(){
