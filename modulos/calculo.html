@@ -564,6 +564,8 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      if(!g||!endOK(g.endA)||!endOK(g.endB))return [base];
      if(Math.abs(g.endA.slopeY)+Math.abs(g.endA.slopeZ)+Math.abs(g.endB.slopeY)+Math.abs(g.endB.slopeZ)<1e-6)return [base];
      const flip=(e,y,z)=>({...e,offsetMm:-e.offsetMm,slopeY:y*e.slopeY,slopeZ:z*e.slopeZ});
+     // Only proper rotations; never reflect a piece. Preserve both axes
+     // even for square profiles; no assumed 90-degree stock rotation.
      return [base,{g:{...g,endA:flip(g.endB,-1,1),endB:flip(g.endA,-1,1)},rotation:'Y',cost:1},{g:{...g,endA:flip(g.endB,1,-1),endB:flip(g.endA,1,-1)},rotation:'Z',cost:1}];
    });
    const compatible=(a,b)=>{
@@ -591,52 +593,59 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    const out=paths[0].seq.map((j,i)=>states[i][j]);
    return out.map((s,i)=>({...s,match:i>0&&compatible(out[i-1],s)}));
  }
+ function endPlane(e){
+   if(!endOK(e))return '?';
+   const y=Math.abs(e.slopeY)>1e-6,z=Math.abs(e.slopeZ)>1e-6;
+   return y&&z?'YZ':y?'Y':z?'Z':'';
+ }
  function barSegment(c,x,w,y,axis,fill,mono,id,rotation='',match=false){
    const g=c.geometry,stroke=mono?'#333':'#102035',h=27;
    let body;
    if(g&&endOK(g.endA)&&endOK(g.endB)){
-     const slope=axis==='Y'?'slopeY':'slopeZ';
+     // Single schematic: each cap is drawn in its own dominant local plane.
+     // Explicit Y/Z/YZ tags prevent interpreting it as one physical projection.
+     const slope=e=>Math.abs(e.slopeY)>=Math.abs(e.slopeZ)?e.slopeY:e.slopeZ;
+     const sa=slope(g.endA),sb=slope(g.endB);
      // Exaggerated transverse scale for legible mitres; never alters the
      // longitudinal allocated envelope or implies shared cuts.
      const maxInset=Math.min(w*.42,18);
-     const inset=e=>Math.min(maxInset,Math.abs(e[slope])*h);
-     const a=inset(g.endA),b=inset(g.endB);
-     const p=[ [x+(g.endA[slope]<0?a:0),y],
-       [x+w-(g.endB[slope]>0?b:0),y],
-       [x+w-(g.endB[slope]<0?b:0),y+h],
-       [x+(g.endA[slope]>0?a:0),y+h] ];
+     const a=Math.min(maxInset,Math.abs(sa)*h),b=Math.min(maxInset,Math.abs(sb)*h);
+     const p=[ [x+(sa<0?a:0),y],
+       [x+w-(sb>0?b:0),y],
+       [x+w-(sb<0?b:0),y+h],
+       [x+(sa>0?a:0),y+h] ];
      body='<polygon points="'+p.map(p=>p.join(',')).join(' ')+'" fill="'+fill+'" stroke="'+stroke+'" stroke-width=".7"/>';
    }else{
      body='<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+fill+'" stroke="'+stroke+'" stroke-width=".9" stroke-dasharray="3 2"/>';
      if(w>=12)body+='<text x="'+(x+3)+'" y="'+(y+10)+'" font-size="9" fill="white">?</text>';
    }
    const ends=g?'A '+F(g.endA.angleDeg)+'° / B '+F(g.endB.angleDeg)+'°':'Extremos no verificados';
-   return '<g><title>'+E(id+' · '+F(c.mm)+' mm · '+ends+' · Vista '+axis+(rotation?' · Giro 180° alrededor de '+rotation:'')+(match?' · Inglete compatible con el anterior; comprobar en máquina':''))+'</title>'+body+
-     (w>=26?'<text x="'+(x+w/2)+'" y="'+(y+17)+'" text-anchor="middle" fill="white" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+(rotation?' ↶'+rotation:'')+'</text>':'')+(match?'<path d="M'+x+' '+y+'v27" stroke="'+(mono?'#26664f':'#9af2be')+'" stroke-width="2" stroke-dasharray="2 2"/>':'')+'</g>';
+   const planes=g?[endPlane(g.endA),endPlane(g.endB)]:['?','?'];
+   const markers=g&&w>=18?planes.map((p,i)=>p?'<text x="'+(i?x+w-2:x+2)+'" y="'+(y-3)+'" text-anchor="'+(i?'end':'start')+'" font-size="9" font-weight="bold" fill="currentColor">'+p+'</text>':'').join(''):'';
+   const turn=rotation?'<text x="'+(x+w/2)+'" y="'+(y+37)+'" text-anchor="middle" fill="currentColor" font-size="9">↶'+rotation+'</text>':'';
+   return '<g><title>'+E(id+' · '+F(c.mm)+' mm · '+ends+' · Esquema local por extremo'+(rotation?' · Giro 180° alrededor de '+rotation:'')+(match?' · Inglete compatible con el anterior; comprobar en máquina':''))+'</title>'+body+
+     (w>=26?'<text x="'+(x+w/2)+'" y="'+(y+17)+'" text-anchor="middle" fill="white" font-size="10">'+id+(w>=65?' '+E(F(c.mm)):'')+'</text>':'')+markers+turn+(match?'<path d="M'+x+' '+y+'v27" stroke="'+(mono?'#26664f':'#9af2be')+'" stroke-width="2" stroke-dasharray="2 2"/>':'')+'</g>';
  }
  function barHtml(m,b,index,mono,indices=[index+1]){
    const repeat=indices.length;
    const grouped=new Map(),used=Number(b.used),rest=Math.max(0,6000-used);
    const orientations=orientBar(b.cuts);
-   const dual=b.cuts.some(c=>c.geometry&&[c.geometry.endA,c.geometry.endB].some(e=>Math.abs(e.slopeZ)>1e-6));
-   const axes=dual?['Y','Z']:['Y'];
-   let pos=0,svg='';const rows=axes.map(()=>[]);
+   const matches=orientations.filter(o=>o.match).length;
+   const turned=orientations.filter(o=>o.rotation).length;
+   let pos=0,svg='';
    for(const [ci,c] of b.cuts.entries()){
      const orientation=orientations[ci];
      const k=displayKey(c),tag=m.ids.get(k),id=tag.id;
      const group=grouped.get(k)||{c,qty:0,id,refs:new Set()};group.qty++;if(c.geometry?.ref)group.refs.add(c.geometry.ref);grouped.set(k,group);
      const x=pos/6000*900,w=c.mm/6000*900;
      const fill=colorFor(tag);
-     axes.forEach((axis,i)=>rows[i].push(barSegment({...c,geometry:orientation?.g},x,w,2+i*34,axis,fill,mono,id,orientation?.rotation,orientation?.match)));
+     svg+=barSegment({...c,geometry:orientation?.g},x,w,14,'local',fill,mono,id,orientation?.rotation,orientation?.match);
      pos+=c.mm+2;
    }
-   axes.forEach((axis,i)=>{
-     if(rest>0)rows[i].push('<rect x="'+(used/6000*900)+'" y="'+(2+i*34)+'" width="'+(rest/6000*900)+'" height="27" fill="'+(mono?'#eee':'#354152')+'" stroke="#777" stroke-width=".5"/>');
-     svg+='<g>'+rows[i].join('')+(dual?'<text x="909" y="'+(20+i*34)+'" fill="currentColor" font-size="11">'+axis+'</text>':'')+'</g>';
-   });
+   if(rest>0)svg+='<rect x="'+(used/6000*900)+'" y="14" width="'+(rest/6000*900)+'" height="27" fill="'+(mono?'#eee':'#354152')+'" stroke="#777" stroke-width=".5"/>';
    const missing=[...grouped.values()].some(g=>!g.c.geometry);
-   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 '+(dual?926:900)+' '+(dual?66:32)+'" role="img" aria-label="Distribucion de barra con extremos esquematicos">'+svg+'</svg><div class="cut-bar-foot">Ingletes esquemáticos (escala transversal ampliada)'+(dual?' · Vistas Y / Z locales de cada pieza':' · Vista Y local')+' · ? = extremo sin verificar · Sin cortes compartidos'+(orientations.some(o=>o.match)?' · ↶Y/Z: giro 180° sobre eje local indicado. Línea verde: planos compatibles, comprobar sujeción y disco. No se descuenta material.':'')+'</div>'+assemblyHtml(m,b,mono)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
-     const g=c.geometry,ends=g?'A: '+(Math.abs(g.endA.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endA.angleDeg)+'°')+' · B: '+(Math.abs(g.endB.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endB.angleDeg)+'°'):'Geometría no verificada — solo longitud';
+   return '<article class="cut-bar"><div class="cut-bar-head"><span>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — PATRÓN '+String(index+1).padStart(2,'0')+'</span><span class="cut-repeat">× '+repeat+' '+(repeat===1?'BARRA':'BARRAS')+' · 6.000 mm</span></div><div class="cut-bar-foot">Barras: '+E(compactIndices(indices))+'</div><svg class="cut-scale" viewBox="0 0 900 '+(turned?54:44)+'" role="img" aria-label="Una barra: esquema de extremos">'+svg+'</svg><div class="cut-bar-foot">UNA BARRA · Y/Z/YZ = plano local del extremo; consultar la ficha de pieza. Esquema no a escala transversal. ? = sin verificar.'+(matches?' · '+matches+' pareja(s) de planos compatibles (línea verde); no implica corte común.':'')+(turned?' · ↶Y/Z = orientación alternativa 180°; verificar en máquina.':'')+' · Sin descuento de material por ingletes.</div>'+assemblyHtml(m,b,mono)+'<div class="cut-items">'+[...grouped.values()].map(({c,qty,id,refs})=>{
+     const g=c.geometry,ends=g?'A: '+(Math.abs(g.endA.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endA.angleDeg)+'° ('+endPlane(g.endA)+')')+' · B: '+(Math.abs(g.endB.angleDeg-90)<.002?'Recto':'Inglete '+F(g.endB.angleDeg)+'° ('+endPlane(g.endB)+')'):'Geometría no verificada — solo longitud';
      return '<div class="cut-item" style="border-left:4px solid '+colorFor(m.ids.get(displayKey(c)))+'"><label><span class="cut-desc"><b>'+swatch(colorFor(m.ids.get(displayKey(c))))+id+' · '+qty+' × '+E(F(c.mm))+' mm</b><small>'+qty+' por barra · '+(qty*repeat)+' en total</small><small>'+E([c.ref,c.source,[...refs].join(' / ')].filter(Boolean).join(' · '))+'</small>'+shape(g,mono,colorFor(m.ids.get(displayKey(c))))+'<small>'+E(ends)+'</small></span></label></div>';
    }).join('')+'</div><div class="cut-bar-foot">Sobrante: '+E(F(rest))+' mm · '+b.cuts.length+' piezas/barra · '+(b.cuts.length*repeat)+' piezas en total · Margen: 2 mm/corte'+(missing?' · Agrupación por longitud en piezas sin geometría; comprobar cada extremo por separado':'')+'</div>'+checklist(indices,mono)+'</article>';
  }
