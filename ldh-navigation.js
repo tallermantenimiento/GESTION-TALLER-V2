@@ -16,7 +16,7 @@
   }
 
   // R2: window controls belong to LDH, not the applications.
-  const shell = new URL('ldh-module-window.html?v=3', root);
+  const shell = new URL('ldh-module-window.html?v=4', root);
   const externalApps = [
     new URL('https://romanfreebiker.github.io/nexo/'),
     new URL('https://romanfreebiker.github.io/fusion-vr-studio/kubika/'),
@@ -38,6 +38,16 @@
     } catch { return null; }
   }
 
+  // R4: each explicit opening of a local LDH module requests fresh HTML.
+  // Never reload an active module or change credentials, storage or external URLs.
+  function freshLocalModule(url, stamp=Date.now()) {
+    const u=new URL(url.href);
+    if(u.origin===root.origin && (u.pathname.startsWith(modulePath) ||
+       u.pathname.startsWith(new URL('programas_direccion/',root).pathname)) &&
+       /\.html$/i.test(u.pathname)) u.searchParams.set('_ldhrev',String(stamp));
+    return u;
+  }
+
   if (isMenu(location.href) && window.top === window) {
     const launched = new Map();
     window.addEventListener('message', event => {
@@ -55,7 +65,7 @@
         alert('Chrome ha bloqueado la ventana del módulo. Permite ventanas emergentes para LDH y vuelve a abrirlo.');
         return;
       }
-      launched.set(child, {url:url.href, title:title.slice(0,100)});
+      launched.set(child, {url:freshLocalModule(url).href, title:title.slice(0,100)});
       try { child.focus(); } catch {}
     }
     document.addEventListener('click', event => {
@@ -179,7 +189,7 @@
       title.textContent=String(event.data.title||'Módulo LDH');
       document.title=title.textContent+' · LDH';
       status.hidden=true; toolbar.hidden=false; frame.hidden=false;
-      frame.src=url.href;
+      frame.src=freshLocalModule(url).href;
       enterFullscreen();
     });
     if (opener && !opener.closed) {
