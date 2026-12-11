@@ -497,7 +497,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      ['oriented',g.section,g.widthMm,g.heightMm,g.endA,g.endB];
    return JSON.stringify([square(g.endA)&&square(g.endB)?nominalLength(c.mm):c.mm,c.material||'',c.source||'',c.ref||'',c.partId||'',geometry]);
  }
- function physicalStraightKey(c){
+ function physicalCutKey(c){
    const g=c.geometry;
    // Source and body reference are traceability, not manufacturing setup.
    // Only verified geometry; mitres require exact oriented end planes.
@@ -506,8 +506,8 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    const end=e=>[e.offsetMm,e.slopeY,e.slopeZ,e.angleDeg];
    return JSON.stringify(['oriented',c.mm,c.material||'',g.section,g.widthMm,g.heightMm,end(g.endA),end(g.endB)]);
  }
- function patternKey(c){return physicalStraightKey(c)||key(c);}
- function cutTag(m,c){const physical=physicalStraightKey(c);return (physical&&m.physicalTags?.get(physical))||m.ids.get(displayKey(c));}
+ function patternKey(c){return physicalCutKey(c)||key(c);}
+ function cutTag(m,c){const physical=physicalCutKey(c);return (physical&&m.physicalTags?.get(physical))||m.ids.get(displayKey(c));}
  function groupPatterns(buckets){
    const patterns=[],known=new Map();
    for(const [index,b] of (buckets||[]).entries()){
@@ -607,11 +607,11 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
      shared.set(key,{tags:sharedCutGroups(item.concept),prefix:contexts.length>1?'C'+(i+1)+'-':''});
    }
    return materials.map(m=>{
-     const ids=new Map(),physicalTags=new Map();let seq=0;
+     const ids=new Map(),physicalTags=new Map(),physicalTagOwners=new Map();let seq=0;
      for(const b of m.buckets||[])for(const c of b.cuts||[]){
-       const k=displayKey(c),physical=physicalStraightKey(c);
+       const k=displayKey(c),physical=physicalCutKey(c);
        if(physical&&physicalTags.has(physical)){if(!ids.has(k))ids.set(k,physicalTags.get(physical));continue;}
-       if(ids.has(k)){if(physical)physicalTags.set(physical,ids.get(k));continue;}
+       if(ids.has(k)&&!physical)continue;
        const ctx=shared.get(JSON.stringify([String(c.partId||''),String(c.source||'')]));
        const tag=c.geometry&&ctx?.tags.get(JSON.stringify([c.material,c.geometry.ref]));
        if(tag&&commonFusion){
@@ -622,7 +622,13 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
          ids.set(k,commonTags.get(signature));
        }else if(tag)ids.set(k,{...tag,id:ctx.prefix+tag.id});
        else ids.set(k,{id:'U'+String(++seq).padStart(2,'0'),index:seq-1});
-       if(physical)physicalTags.set(physical,ids.get(k));
+       if(physical){
+         let selected=ids.get(k);
+         if(physicalTagOwners.has(selected.id)&&physicalTagOwners.get(selected.id)!==physical){
+           const index=commonSeq++;selected={id:'X'+String(index+1).padStart(2,'0'),index,color:sharedPalette[index]};
+         }
+         physicalTagOwners.set(selected.id,physical);physicalTags.set(physical,selected);
+       }
      }
      const pending=groupPatterns(m.buckets),patterns=[];let last=null,number=0;
      if(m.buckets.every(b=>b.cutOrder==='descending')){
@@ -805,7 +811,12 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
  }
  function stageNumber(v){return Number(v).toLocaleString('es-ES',{maximumFractionDigits:6});}
  function stageHtml(m,stage,index,mono){
-   const rows=stage.groups.map(g=>{
+   const batches=stage.groups.flatMap(g=>{
+     const result=[];
+     for(let i=0;i<g.members.length;i+=40){const members=g.members.slice(i,i+40);result.push({...g,bars:members.map(r=>r.bar),allCuts:members.flatMap(r=>r.cuts)});}
+     return result;
+   });
+   const rows=batches.map(g=>{
      const items=new Map();
      for(const c of g.allCuts){
        const k=patternKey(c),tag=cutTag(m,c);
@@ -848,7 +859,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
        for(let j=0;j<p.indices.length;j+=50)blocks.push(barHtml(m,p.bar,i,true,p.indices.slice(j,j+50),p.members.slice(j,j+50)));
      }
    }
-   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Informe de cortes</title><style>'+css+'</style><body><div class="actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="print-intro"><h1>LDH · INFORME DE CORTES</h1><p style="font-size:9px;color:#40586b">Revisión cortes: R20261211-C23</p><p>'+E(title)+'</p><p>Barras de 6.000 mm · Margen: 2 mm/corte</p><p class="print-note">Y/Z/YZ: plano de corte · Línea verde: planos compatibles, no corte común · ↶: giro 180° · Verificar ángulo y extremos antes de cortar.</p>'+(warning?'<p class="warning">'+E(warning)+'</p>':'')+'</div>'+blocks.join('')+'</body></html>');w.document.close();
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Informe de cortes</title><style>'+css+'</style><body><div class="actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="print-intro"><h1>LDH · INFORME DE CORTES</h1><p style="font-size:9px;color:#40586b">Revisión cortes: R20261211-C23</p><p>'+E(title)+'</p><p>Barras de 6.000 mm · Margen: 2 mm/corte</p><p class="print-note">Y/Z/YZ: plano de corte · Línea verde: planos compatibles, no corte común · ↶: giro 180° · Verificar ángulo y extremos antes de cortar.</p>'+(materials.some(m=>m.descending)?'<p class="print-note"><b>'+(referenceOnly?'DISTRIBUCIÓN FINAL DE REFERENCIA. No es el orden de corte.':'PLAN DE CORTE POR LONGITUDES. Numerar todas las barras; conservar el mismo número en su retal. Terminar cada longitud en todos los retales indicados antes de cambiar el tope.')+'</b></p>':'')+(warning?'<p class="warning">'+E(warning)+'</p>':'')+'</div>'+blocks.join('')+'</body></html>');w.document.close();
    function fitOversize(){
      // A4 height less 24 mm margins. A small allowance avoids browser rounding.
      const maxHeight=1000;
@@ -900,7 +911,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
          return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts}))};
        })};
        const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C22.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C23.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
      };holder.append(diag);
    });
  }
@@ -947,8 +958,10 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
       if(base.rejected.length||!base.buckets.length)return base;
       const identify=identity||window.LDHCutViewR1?.patternKey;
       const series=window.LDHSeriesMode==='series';
-      const improved=series?seriesPlan(cuts,barMm,kerf,base,identify):base;
-      return repeatPatternPlan(cuts,barMm,kerf,improved,identify,series,series?seriesBarLimit(base.buckets.length):base.buckets.length);
+      const material=repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length);
+      if(!series)return material;
+      const improved=seriesPlan(cuts,barMm,kerf,material,identify);
+      return repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,seriesBarLimit(material.buckets.length));
     }
     const canonicalIdentity=identity||window.LDHCutViewR1?.patternKey;
     const originalIdentity=rawIdentity||(!identity?window.LDHCutViewR1?.rawPatternKey:null);
@@ -1277,7 +1290,8 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   }
   function repeatPatternPlan(cuts,cap,kerf,base,identity,series,limit){
     if(cuts.length>5000||base.buckets.length>300)return base;
-    const id=identity||(x=>String(x.mm));
+    const identify=identity||(x=>String(x.mm));
+    const keys=new Map(cuts.map(c=>[c,identify(c)])),id=x=>keys.get(x)??identify(x);
     const groups=new Map();
     for(const c of cuts){
       const k=id(c);
