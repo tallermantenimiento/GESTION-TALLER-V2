@@ -847,6 +847,111 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
  function checklist(indices,mono,alternate=false,label='CONTROL DE BARRAS CORTADAS'){
    return '<div class="cut-checklist"><b>'+E(label)+'</b><div class="cut-check-grid">'+indices.map((i,j)=>'<label><input type="checkbox" aria-label="Barra '+i+(alternate?' secuencia '+(j%2?'B':'A'):'')+'"> '+String(i).padStart(2,'0')+(alternate?' <b>'+(j%2?'B':'A')+'</b>':'')+'</label>').join('')+'</div><small class="cut-progress">'+(mono?'':'0 de '+indices.length+' barras completadas')+'</small></div>';
  }
+ 
+ function compactWorkshop(m){
+   const order=(a,b)=>b.mm-a.mm||patternKey(a).localeCompare(patternKey(b));
+   const flat=m.buckets.flatMap(b=>b.cuts),types=new Map();
+   for(const c of flat.slice().sort(order)){
+     const k=patternKey(c);if(!types.has(k))types.set(k,{c,qty:0,tag:{id:'P'+String(types.size+1).padStart(2,'0'),index:types.size},refs:new Map()});
+     const t=types.get(k);t.qty++;
+     const label=[c.source,c.ref,c.geometry?.ref].filter(Boolean).join(' · ');
+     if(label)t.refs.set(label,(t.refs.get(label)||0)+1);
+   }
+   const ids=new Map(),physicalTags=new Map();
+   for(const c of flat){const tag=types.get(patternKey(c)).tag,p=physicalCutKey(c);ids.set(displayKey(c),tag);if(p)physicalTags.set(p,tag);}
+   const view={...m,ids,physicalTags};
+   const lengthKey=v=>Math.round(v*1e8)/1e8; // numerical noise only; never change a cut length
+   const consumed=cs=>cs.reduce((sum,c)=>sum+c.mm+2,0);
+   const stock=new Map(),retalRows=new Map(),retals=new Map(),final=new Map();
+   const add=(target,input,cuts,out,retal='',origin='')=>{
+     const k=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin]);
+     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,count:0};target.set(k,row);}row.count++;
+   };
+   const retalClass=(mm,last)=>{
+     const g=last.geometry;
+     const square=g&&endOK(g.endA)&&endOK(g.endB)&&straightEnd(g.endA,g)&&straightEnd(g.endB,g);
+     const k=JSON.stringify([lengthKey(mm),square?'recto':patternKey(last)]);
+     if(!retals.has(k))retals.set(k,{id:'R'+String(retals.size+1).padStart(2,'0'),mm,count:0,used:0,checkEnd:!square});
+     return retals.get(k);
+   };
+   for(const b of m.buckets){
+     const cuts=b.cuts.slice().sort(order),rest=Math.max(0,6000-consumed(cuts));
+     if(Math.abs(consumed(cuts)-b.used)>1e-6||consumed(cuts)>6000+1e-7)throw Error('Plan de corte incoherente');
+     if(rest>1e-7){const k=lengthKey(rest),f=final.get(k)||{mm:rest,count:0};f.count++;final.set(k,f);}
+     if(!m.descending){add(stock,6000,cuts,rest);continue;}
+     // First pass: homogeneous longest length on every new bar. Smaller
+     // assigned pieces are deferred to the bank of generated offcuts.
+     const longest=cuts[0].mm,primary=cuts.filter(c=>c.mm===longest),tail=cuts.filter(c=>c.mm!==longest);
+     const remaining=Math.max(0,6000-consumed(primary));
+     let bank=null;
+     if(remaining>1e-7){bank=retalClass(remaining,primary[primary.length-1]);bank.count++;}
+     add(stock,6000,primary,remaining,bank?.id||'');
+     if(tail.length){
+       if(!bank||consumed(tail)>remaining+1e-7)throw Error('Retal insuficiente');
+       bank.used++;add(retalRows,remaining,tail,rest,'',bank.id);
+     }
+   }
+   const sortRows=rows=>[...rows.values()].sort((a,b)=>b.cuts[0].mm-a.cuts[0].mm||b.count-a.count||b.input-a.input);
+   return {view,types:[...types.values()],stock:sortRows(stock),retalRows:sortRows(retalRows),retals:[...retals.values()].sort((a,b)=>b.mm-a.mm),final:[...final.values()].sort((a,b)=>b.mm-a.mm),pieces:flat.length};
+ }
+ function compactMm(v){return Number(v).toLocaleString('es-ES',{maximumFractionDigits:6});}
+ function compactRuns(cuts){
+   const runs=[];
+   for(const c of cuts){const k=patternKey(c),last=runs[runs.length-1];if(last&&last.k===k)last.n++;else runs.push({k,c,n:1});}
+   return runs;
+ }
+ function compactDiagram(m,row,mono){
+   let x=0,svg='';
+   for(const run of compactRuns(row.cuts)){
+     const w=run.n*(run.c.mm+2)/row.input*480,tag=cutTag(m,run.c);
+     const fill=mono?['#c8d0d6','#e1e6e9','#aeb9c2'][tag.index%3]:colorFor(tag);
+     svg+='<rect x="'+x+'" y="1" width="'+w+'" height="12" rx="1" fill="'+fill+'" stroke="'+(mono?'#505b62':'#a0b7c8')+'" stroke-width=".6"/>';
+     x+=w;
+   }
+   if(row.out>1e-7)svg+='<rect x="'+x+'" y="1" width="'+Math.max(0,480-x)+'" height="12" fill="none" stroke="#89939c" stroke-dasharray="3 2" stroke-width=".7"/>';
+   return '<svg class="cw-diagram" viewBox="0 0 480 14" role="img" aria-label="Distribución de longitudes, izquierda a derecha">'+svg+'</svg>';
+ }
+ function compactTable(m,rows,isRetal,mono){
+   if(!rows.length)return '<p class="cw-note">No hay cortes en este bloque.</p>';
+   return '<table class="cw-table"><thead><tr><th>Origen</th><th>Repetir</th><th>Cortar por cada '+(isRetal?'retal':'barra')+' (mm)</th><th>Sobrante</th><th>OK</th></tr></thead><tbody>'+rows.map(row=>{
+     const runs=compactRuns(row.cuts).map(({c,n})=>'<span class="cw-run"><b>'+n+' × '+E(compactMm(c.mm))+'</b> <small>'+E(cutTag(m,c).id)+'</small></span>').join(' <span class="cw-arrow">→</span> ');
+     return '<tr><td>'+(isRetal?'<b>'+E(row.origin)+'</b><br>'+E(compactMm(row.input))+' mm':'6.000 mm')+'</td><td><b>'+row.count+' ×</b></td><td>'+compactDiagram(m,row,mono)+'<div>'+runs+'</div></td><td>'+E(compactMm(row.out))+' mm'+(row.retal?'<br><b>'+E(row.retal)+'</b>':'')+'</td><td><input class="cw-check" type="checkbox" aria-label="Grupo terminado"></td></tr>';
+   }).join('')+'</tbody></table>';
+ }
+ function compactLegend(m,types,mono){
+   return '<div class="cw-legend">'+types.map(t=>{
+     const c=t.c,g=c.geometry,tag=t.tag;
+     const end=e=>straightEnd(e,g)?'90°':compactMm(e.angleDeg)+'° '+[Math.abs(e.slopeY)>1e-6?'Y'+(e.slopeY>0?'+':'−'):'',Math.abs(e.slopeZ)>1e-6?'Z'+(e.slopeZ>0?'+':'−'):''].filter(Boolean).join('/');
+     const ok=g&&endOK(g.endA)&&endOK(g.endB);
+     const inclined=ok&&(!straightEnd(g.endA,g)||!straightEnd(g.endB,g));
+     return '<div class="cw-type"><b>'+E(tag.id)+' · '+E(compactMm(c.mm))+' mm</b> <span>× '+t.qty+'</span><small>'+(ok?E(end(g.endA)+' / '+end(g.endB)):'Extremos sin verificar')+'</small>'+(inclined?shape(g,mono,mono?'#7b8790':colorFor(tag)):'')+'</div>';
+   }).join('')+'</div>';
+ }
+ function compactInventory(rows,bank=false){
+   if(!rows.length)return '<span class="cw-note">Ninguno.</span>';
+   return '<div class="cw-inventory">'+rows.map(r=>'<span>'+(bank?'<b>'+E(r.id)+'</b> · ':'')+E(compactMm(r.mm))+' mm <b>× '+r.count+'</b>'+(bank?' · usar '+r.used+(r.checkEnd?' · verificar extremo':''):'')+'</span>').join('')+'</div>';
+ }
+ function compactProfile(m,mono){
+   const w=compactWorkshop(m),v=w.view;
+   return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>'+m.buckets.length+' barras · '+w.pieces+' piezas'+(!m.descending?' · '+w.stock.length+' patrones':'')+' · '+E(m.descending?'Largas + retales':m.cutMode==='series'?'Serie':'Ahorro')+'</small></h2>'+
+      (m.descending?'<h3>1 · Barras nuevas — solo las piezas más largas de cada barra</h3>':'<h3>Plan de corte · repetir cada fila el número indicado</h3>')+
+      compactTable(v,w.stock,false,mono)+
+      (m.descending?'<h3>2 · Guardar estos retales (marcar código y longitud)</h3>'+compactInventory(w.retals,true)+'<h3>3 · Al finalizar las barras nuevas, cortar los retales</h3>'+compactTable(v,w.retalRows,true,mono):'')+
+      '<h3>Sobrantes finales</h3>'+compactInventory(w.final)+
+      '<h3>Identificación de piezas y extremos A / B</h3>'+compactLegend(v,w.types,mono)+'</section>';
+ }
+ const compactCSS='@page{size:A4 portrait;margin:9mm}.cw-profile{margin:12px 0 20px}.cw-profile h2{font-size:15px;margin:6px 0;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px;break-after:avoid}.cw-profile h2 small{font-size:11px;font-weight:600}.cw-profile h3{font-size:11px;margin:8px 0 3px;break-after:avoid}.cw-table{width:100%;border-collapse:collapse;font-size:11px;line-height:1.16;table-layout:fixed}.cw-table th,.cw-table td{padding:3px 4px;border:1px solid #8797a4;vertical-align:middle;overflow-wrap:anywhere}.cw-table th{text-align:left;font-size:10px}.cw-table th:nth-child(1){width:15%}.cw-table th:nth-child(2){width:9%}.cw-table th:nth-child(4){width:13%}.cw-table th:nth-child(5){width:5%}.cw-table tr{break-inside:avoid}.cw-table thead{display:table-header-group}.cw-diagram{display:block;width:100%;height:13px;margin:0 0 2px}.cw-run{display:inline-block;white-space:nowrap;margin-right:2px}.cw-run small{font-size:9px;opacity:.85}.cw-arrow{opacity:.6}.cw-inventory{display:flex;flex-wrap:wrap;gap:3px 7px;font-size:10px}.cw-inventory span{border:1px solid #8797a4;padding:2px 4px;break-inside:avoid;border-radius:2px}.cw-legend{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}.cw-type{padding:3px;border:1px solid #8797a4;break-inside:avoid;font-size:10px;overflow-wrap:anywhere}.cw-type small{display:block;font-size:9px}.cw-type .cut-shape{width:100%;height:23px;display:block}.cw-note{font-size:10px}.cw-check{width:12px!important;height:12px!important;min-width:0!important;margin:0!important}.cw-refs{font-size:11px;line-height:1.3}.cw-print-actions{padding:5px 0}.cw-ref-table{font-size:11px;line-height:1.4}.cw-ref-table td{vertical-align:top;padding:4px;border-bottom:1px solid #8797a4}@media print{body{margin:0;font:10px Arial,sans-serif;color:#111;background:#fff}.cw-profile{margin:7px 0 12px}.cw-profile h2{font-size:13px}.cw-profile h3{margin:5px 0 2px}.cw-table{font-size:10px}.cw-table th,.cw-table td{padding:2px 3px}.cw-diagram{height:10px}.cw-legend{grid-template-columns:repeat(4,minmax(0,1fr))}.cw-type{font-size:9px;padding:2px}.cw-type small{font-size:8px}.cw-type .cut-shape{height:19px}.cw-print-actions{display:none}.cw-check{appearance:none;border:1px solid #444}.cw-intro{break-inside:avoid}.cw-profile h2,.cw-profile h3{break-after:avoid}}';
+ function printCompact(materials,title,warning){
+   const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir.');return;}
+   const body=materials.map(m=>compactProfile(m,true)).join('');
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA DE CORTE COMPACTA</h1><p style="margin:2px 0">'+E(title)+' · R20261211-C24</p><p class="cw-note">Barras de 6.000 mm · 2 mm por corte · leer la secuencia de izquierda a derecha. En los retales, conservar código y comprobar longitud útil y extremos. No se presupone corte común ni recorte extra. Las cotas son longitudes de la pieza; Y/Z y +/− indican plano y sentido de inclinación. Verificar los ingletes en el plano.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
+   w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
+ }
+ function compactReferences(m){
+   const w=compactWorkshop(m),v=w.view;
+   return '<p class="cw-note">Referencias y ubicación de las piezas; no forman parte de la impresión compacta.</p><table class="cw-ref-table"><tbody>'+w.types.map(t=>'<tr><td><b>'+E(t.tag.id)+' · '+E(compactMm(t.c.mm))+' mm</b></td><td>'+E([...t.refs].map(([label,n])=>n+' × '+label).join(' / '))+'</td></tr>').join('')+'</tbody></table>'+assemblyHtml(v,{cuts:m.buckets.flatMap(b=>b.cuts)},false);
+ }
+
  function print(materials,title,warning,referenceOnly=false){
    const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir el informe.');return;}
    const css='@page{size:A4 portrait;margin:12mm}.cut-sequence{border:1px solid #8da99e;border-radius:4px;padding:5px 7px;margin:6px 0}.cut-seq-head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;font-weight:bold}.cut-seq-schedule{border-left:3px solid #478775;padding:5px 8px;margin:6px 0;font-size:11px}.cut-seq-chips{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin:4px 0}.cut-seq-chip{display:inline-block;border:1px solid #8da99e;border-radius:3px;padding:3px 6px;font-size:12px}.cut-sequence .cut-scale{margin:4px 0}.cut-sequence .cut-bar-foot{margin-top:3px}*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font:11px Arial,sans-serif;color:#14202b;background:white;margin:0 auto;width:186mm}h1{font-size:20px;margin:0 0 5px;color:#17364e}h2{font-size:14px;margin:14px 0 4px;break-after:avoid}.cut-bar{border:1px solid #a2b3c2;border-radius:5px;padding:9px;margin:8px 0;break-inside:avoid;break-inside:avoid-page;page-break-inside:avoid}.cut-bar-head{display:flex;justify-content:space-between;align-items:center;font-weight:bold;color:#17364e;border-bottom:1px solid #d2dbe3;padding-bottom:5px}.cut-scale{width:100%;height:auto;display:block;margin:7px 0}.cut-items{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}.cut-item{border:1px solid #cad4de;padding:5px;break-inside:avoid;border-radius:3px}.cut-item label{display:flex;align-items:flex-start;gap:5px}.cut-desc{flex:1;min-width:0;overflow-wrap:anywhere}.cut-item small{display:block;font-size:9px}.cut-shape{width:100%;height:34px;display:block}.cut-bar-foot{font-size:10px;margin-top:6px;color:#40586b}.warning{font-weight:bold;border:1px solid #a2b3c2;padding:6px;color:#733f1d}.actions{padding:8px 0}.cut-repeat{font-size:13px;border:1px solid #8da99e;color:#205d46;padding:3px 6px;border-radius:4px}.cut-checklist{margin-top:8px;border-top:1px solid #aaa;padding-top:6px;break-inside:avoid}.cut-check-grid{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:3px;margin:5px 0}.cut-check-grid label{display:flex;align-items:center;gap:3px;break-inside:avoid}.cut-check-grid input{appearance:none;width:10px;height:10px;border:1px solid #222;margin:1px;flex:none}.cut-progress{display:none}.cut-swatch{display:inline-block;width:11px;height:11px;margin-right:3px;vertical-align:-1px}.cut-assembly{margin:5px 0 8px;padding:5px;border:1px solid #c8d3dd;border-radius:4px;break-inside:avoid}.cut-assembly-label{font-weight:bold;color:#17364e;font-size:10px}.cut-assembly-grid{display:flex;flex-wrap:wrap;gap:5px}.cut-assembly-model{flex:1 1 30%;min-width:105px;text-align:center}.cut-assembly-name{font-size:9px;font-weight:bold;overflow-wrap:anywhere}.cut-assembly-svg{width:100%;height:190px;display:block}.cut-assembly-legend,.cut-assembly-caption,.cut-assembly-missing{font-size:9px;color:#40586b;margin:3px 0}.cut-assembly-missing{padding:3px;border-left:2px solid #aab6c1}.print-intro{break-inside:avoid}.print-note{font-size:10px;color:#40586b}@media print{.actions{display:none}body{margin:0;width:186mm}}';
@@ -875,35 +980,35 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
    if(!node)return;
    node.replaceChildren();
    const candidates=(rows||[]).filter(m=>Array.isArray(m.buckets)&&m.buckets.length);
-   const materials=prepare(candidates,contexts);
+   const materials=prepare(candidates,contexts).map(m=>({...m,cutMode:m.descending?'descending':window.LDHSeriesMode==='series'?'series':'material'}));
    if(!materials.length){node.hidden=true;return;}
    node.hidden=false;
+   if(!document.getElementById('ldhCompactCutStyles')){const style=document.createElement('style');style.id='ldhCompactCutStyles';style.textContent=compactCSS;document.head.append(style);}
    const incomplete=!!blocked||(rows||[]).some(m=>m.unavailable);
    const unknown=materials.some(m=>m.buckets.some(b=>b.cuts.some(c=>!c.geometry)));
    const warning=[incomplete?'Informe parcial: hay perfiles sin despiece válido o errores pendientes.':'',unknown?'Extremos sin verificar: comprobar cada pieza antes de cortar.':''].filter(Boolean).join(' ');
    const outer=document.createElement('details');outer.className='ldh-cut-view';outer.innerHTML='<summary>✂ VER DISTRIBUCIÓN DE CORTES</summary><div class="cut-content"></div>';node.append(outer);
    outer.addEventListener('toggle',()=>{
      const holder=outer.querySelector('.cut-content');if(!outer.open||holder.dataset.loaded)return;holder.dataset.loaded='1';
-     if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}const legend=document.createElement('p');legend.className='ldh-cut-note';legend.textContent='Y/Z/YZ: plano de corte · Línea verde: planos compatibles, no corte común · ↶: giro 180° · Verificar ángulo y extremos antes de cortar.';holder.append(legend);
+     if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}const legend=document.createElement('p');legend.className='ldh-cut-note';legend.textContent='Hoja compacta: una fila por grupo repetido. Cortar de izquierda a derecha según la fila. Referencias y montaje disponibles aparte. Y/Z/YZ: plano de corte; verificar ángulos y extremos.';holder.append(legend);
      for(const m of materials){
-       const d=document.createElement('details');d.innerHTML='<summary>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+m.buckets.length+' barras · '+(m.descending?m.stages.length+' etapas de longitud · ':'')+m.patterns.length+' patrones</summary><div></div>';holder.append(d);
+       const d=document.createElement('details');d.innerHTML='<summary>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+m.buckets.length+' barras · HOJA COMPACTA</summary><div></div>';holder.append(d);
        d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.loaded){d.dataset.loaded='1';const host=d.lastElementChild;
-          if(m.descending){
-            host.innerHTML='<p class="ldh-cut-note"><b>ORDEN REAL DE CORTE:</b> identificar cada barra y conservar sus retales numerados. Terminar toda una longitud antes de cambiar el tope. Reutilizar primero los retales indicados. Verificar los extremos inclinados y la longitud útil del retal: no se presupone ahorro por corte común ni recorte extra. No confundir la distribución final con el orden de corte.</p>'+m.stages.map((stage,i)=>stageHtml(m,stage,i,false)).join('');
-            const ref=document.createElement('details');ref.innerHTML='<summary>Distribución final por barras y ubicación de las piezas (referencia)</summary><div></div>';host.append(ref);
-            ref.addEventListener('toggle',()=>{if(ref.open&&!ref.dataset.loaded){ref.dataset.loaded='1';ref.lastElementChild.innerHTML=m.patterns.map((p,i)=>barHtml(m,p.bar,i,false,p.indices,p.members)).join('');}});
-          }else host.innerHTML=m.patterns.map((p,i)=>barHtml(m,p.bar,i,false,p.indices,p.members)).join('');}});
+          host.innerHTML=compactProfile(m,false);
+          const one=document.createElement('button');one.type='button';one.className='btn';one.textContent='IMPRIMIR SOLO ESTE PERFIL';one.onclick=()=>printCompact([m],title,warning);host.append(one);
+          const ref=document.createElement('details');ref.innerHTML='<summary>Ver referencias y montaje (opcional)</summary><div></div>';host.append(ref);
+          ref.addEventListener('toggle',()=>{if(ref.open&&!ref.dataset.loaded){ref.dataset.loaded='1';ref.lastElementChild.innerHTML=compactReferences(m);}});
+       }});
      }
      holder.addEventListener('change',ev=>{
        if(!ev.target.matches('.cut-check-grid input'))return;
        const block=ev.target.closest('.cut-checklist'),all=block.querySelectorAll('input'),done=block.querySelectorAll('input:checked').length;
        block.querySelector('.cut-progress').textContent=done+' de '+all.length+' barras completadas';
      });
-     const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR INFORME DE CORTES A4';btn.onclick=()=>print(materials,title,warning);holder.append(btn);
-     if(materials.some(m=>m.descending)){const refPrint=document.createElement('button');refPrint.type='button';refPrint.className='btn';refPrint.textContent='IMPRIMIR DISTRIBUCIÓN FINAL Y MONTAJE (REFERENCIA)';refPrint.onclick=()=>print(materials,title,warning,true);holder.append(refPrint);}
-     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C23';
+     const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR HOJA COMPACTA A4';btn.onclick=()=>printCompact(materials,title,warning);holder.append(btn);
+     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C24';
      diag.onclick=()=>{
-       const report={revision:'R20261211-C23',title,profiles:materials.map(m=>{
+       const report={revision:'R20261211-C24',title,profiles:materials.map(m=>{
          const entries=new Map();
          for(const b of m.buckets)for(const cut of b.cuts){
            const k=key(cut);if(!entries.has(k))entries.set(k,{cut,displayKey:displayKey(cut),patternKey:patternKey(cut),qty:0});entries.get(k).qty++;
@@ -911,7 +1016,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
          return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts})),realBars:m.buckets.map((b,i)=>({bar:i+1,used:b.used,cutOrder:b.cutOrder||'pattern',cuts:b.cuts})),stages:m.descending?m.stages.map(s=>({mm:s.mm,total:s.total,newBars:s.newBars,reusedBars:s.reusedBars,rows:s.rows})):undefined};
        })};
        const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C23.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C24.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
      };holder.append(diag);
    });
  }
@@ -1450,7 +1555,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
     const anchor=document.getElementById('conceptSelect');
     if(!anchor||document.getElementById('ldhSeriesMode'))return;
     const box=document.createElement('div');box.className='no-print';box.style.cssText='margin:10px 0;padding:10px;border:1px solid #38506a;border-radius:8px';
-    box.innerHTML='<label for="ldhSeriesMode">OPTIMIZACIÓN DE CORTES</label><select id="ldhSeriesMode"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhSeriesExtraWrap" hidden><label for="ldhSeriesExtra">Máximo de barras adicionales por perfil</label><select id="ldhSeriesExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small style="display:block">Serie prioriza menos patrones dentro del margen elegido. De mayor a menor: cortar por etapas de longitud, reutilizando primero los retales numerados. La cantidad real de barras se incluye en el cálculo.</small>';
+    box.innerHTML='<label for="ldhSeriesMode">OPTIMIZACIÓN DE CORTES</label><select id="ldhSeriesMode"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhSeriesExtraWrap" hidden><label for="ldhSeriesExtra">Máximo de barras adicionales por perfil</label><select id="ldhSeriesExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small style="display:block">Serie prioriza menos patrones dentro del margen elegido. De mayor a menor: cortar las largas de barras nuevas, guardar y aprovechar los retales al final. La cantidad real de barras se incluye en el cálculo.</small>';
     anchor.parentElement.after(box);
     const mode=box.querySelector('#ldhSeriesMode'),extra=box.querySelector('#ldhSeriesExtra'),wrap=box.querySelector('#ldhSeriesExtraWrap');
     extra.value=window.LDHSeriesExtra;
@@ -3717,7 +3822,7 @@ function init(){
  const sect=document.createElement('section');sect.className='card';sect.id='ldhBulkCalc';
  sect.innerHTML=`<h2>🧩 Cálculo conjunto · ${esc(payload.masterReference)} <span class="pill">R5</span></h2>
  <p class="muted">${payload.parts.length} partidas · Conservamos las recetas estándar y variables sin modificarlas. El despiece es opcional y las barras sin despiece son estimaciones para pruebas.</p>
- <div class="no-print" style="max-width:480px;margin:12px 0"><label for="ldhBulkOpt">Optimización de cortes</label><select id="ldhBulkOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhBulkExtraWrap" hidden><label for="ldhBulkExtra">Máximo adicional por perfil</label><select id="ldhBulkExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small class="muted">De mayor a menor: etapas por longitud y reutilización de retales numerados.</small></div>
+ <div class="no-print" style="max-width:480px;margin:12px 0"><label for="ldhBulkOpt">Optimización de cortes</label><select id="ldhBulkOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhBulkExtraWrap" hidden><label for="ldhBulkExtra">Máximo adicional por perfil</label><select id="ldhBulkExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small class="muted">De mayor a menor: barras nuevas primero y banco de retales al final.</small></div>
  <label>Margen fijo por corte (mm)</label><input type="number" id="ldhBulkKerf" value="2" readonly style="max-width:140px">
  <div id="ldhBulkParts"></div>
  <p class="muted" id="ldhBulkRestoreStatus" role="status">Buscando despieces guardados y piezas explícitas en los conceptos...</p>
