@@ -1,4 +1,4 @@
-/* LDH: registro monotono de bajas de conceptos variables. R1 candidato. */
+/* LDH: registro monotono de bajas de conceptos variables. R1. */
 (function(root){
   'use strict';
   const KEY='LDH_VARIABLE_CONCEPT_DELETIONS_V1';
@@ -40,7 +40,7 @@
   }
   function references(value,concept){
     if(!value||typeof value!=='object')return false;
-    const id=String(concept.id||''), names=new Set([concept.name,...(concept.parts||[]).map(p=>p.recipe?.name)].map(norm).filter(Boolean));
+    const id=String(concept.id||''), names=new Set([concept.name,...(Array.isArray(concept.parts)?concept.parts:[]).map(p=>p?.recipe?.name)].map(norm).filter(Boolean));
     const visit=(v)=>{
       if(!v||typeof v!=='object')return false;
       for(const [k,x] of Object.entries(v)){
@@ -84,9 +84,10 @@
     if(!check.exists()||!Object.hasOwn(check.data().ids||{},concept.id))throw Error('Borrado no confirmado en nube');
     apply(check.data().ids);return true;
   }
-  let started=false;
+  let started=false, starting=false;
   async function start(){
-    if(started)return;
+    if(started||starting)return;
+    starting=true;
     try{
       const c=await connect();started=true;
       c.auth.onAuthStateChanged(c.au,user=>{
@@ -103,7 +104,7 @@
           root.dispatchEvent(new CustomEvent(EVENT));
         },err=>console.warn('[LDH bajas estándar]',err));
       });
-    }catch(e){started=false;}
+    }catch(e){started=false;}finally{starting=false;}
   }
   root.addEventListener('storage',e=>{if(e.key===KEY||e.key===STANDARD_KEY){refreshCache();root.dispatchEvent(new CustomEvent(EVENT));}});
   root.LDHConceptDeletionsV1={filter,standardFilter,references,union,verify,assertUnused,deleteVariable,isVerified:()=>verified,isDeleted:id=>Object.hasOwn(refreshCache(),String(id)),start,EVENT};
