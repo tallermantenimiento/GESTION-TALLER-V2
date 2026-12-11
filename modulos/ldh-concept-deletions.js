@@ -3,6 +3,7 @@
   'use strict';
   const KEY='LDH_VARIABLE_CONCEPT_DELETIONS_V1';
   const EVENT='ldh:concept-deletions-changed';
+  const STANDARD_KEY='LDH_STANDARD_CONCEPT_DELETIONS_V1';
   const SDK='https://www.gstatic.com/firebasejs/12.7.0/';
   const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase().replace(/\s+/g,' ');
   const validId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,160}$/.test(id)&&!['__proto__','constructor','prototype'].includes(id);
@@ -13,8 +14,9 @@
     }
     return out;
   }
-  function read(storage){try{return JSON.parse(storage.getItem(KEY)||'{}')}catch(_){return {}}}
-  let ids=union(read(localStorage),read(sessionStorage)), standard=Object.create(null), verified=false, unsubscribe=null, unsubStandard=null;
+  function read(storage,key=KEY){try{return JSON.parse(storage.getItem(key)||'{}')}catch(_){return {}}}
+  function standardUnion(...maps){const out=Object.create(null);for(const map of maps)for(const [name,value] of Object.entries(map||{})){const k=norm(name),ts=Number(value);if(k&&Number.isFinite(ts)&&ts>0)out[k]=Math.max(out[k]||0,ts);}return out;}
+  let ids=union(read(localStorage),read(sessionStorage)), standard=standardUnion(read(localStorage,STANDARD_KEY),read(sessionStorage,STANDARD_KEY)), verified=false, unsubscribe=null, unsubStandard=null;
   function refreshCache(){ids=union(ids,read(localStorage),read(sessionStorage));return ids;}
   function apply(remote){
     const before=JSON.stringify(ids);ids=union(refreshCache(),remote);
@@ -24,7 +26,7 @@
   }
   function filter(rows){const deleted=refreshCache();return (Array.isArray(rows)?rows:[]).filter(v=>v&&!Object.hasOwn(deleted,String(v.id||'')));}
   function standardFilter(rows){
-    let tomb=Object.create(null);
+    let tomb=standardUnion(standard,read(localStorage,STANDARD_KEY),read(sessionStorage,STANDARD_KEY));
     for(const st of [localStorage,sessionStorage])for(const k of ['ldh_db','TallerFlowDB'])try{
       const data=JSON.parse(st.getItem(k)||'{}');
       for(const [name,ts] of Object.entries(data?.conceptTombstones||{}))tomb[norm(name)]=Math.max(tomb[norm(name)]||0,Number(ts)||0);
@@ -65,12 +67,15 @@
     apply(snap.exists()?snap.data().ids:{});
     verified=true;return c;
   }
+  async function assertUnused(concept,c){
+    c=c||await connect();if(!c.au.currentUser)throw Error('Inicia sesion en LDH');
+    const [orders,deleted]=await Promise.all([c.fs.getDocsFromServer(c.fs.collection(c.db,'taller_data','work_orders','orders')),c.fs.getDocsFromServer(c.fs.collection(c.db,'taller_data','work_orders','deleted'))]);
+    if([...orders.docs,...deleted.docs].some(d=>references(d.data(),concept)))throw Error('Concepto utilizado por una OT. No se puede eliminar.');
+    return c;
+  }
   async function deleteVariable(concept){
     if(!validId(concept?.id))throw Error('Identificador no valido');
-    const c=await verify();
-    const orders=await c.fs.getDocsFromServer(c.fs.collection(c.db,'taller_data','work_orders','orders'));
-    const deleted=await c.fs.getDocsFromServer(c.fs.collection(c.db,'taller_data','work_orders','deleted'));
-    if([...orders.docs,...deleted.docs].some(d=>references(d.data(),concept)))throw Error('Concepto utilizado por una OT. Solo puedes archivarlo.');
+    const c=await verify();await assertUnused(concept,c);
     await c.fs.runTransaction(c.db,async tx=>{
       const snap=await tx.get(c.ref), merged=union(snap.exists()?snap.data().ids:{},{[concept.id]:Date.now()});
       tx.set(c.ref,{schema:1,ids:{...merged},updatedAt:c.fs.serverTimestamp()});
@@ -93,14 +98,17 @@
         },err=>{verified=false;console.warn('[LDH bajas]',err);});
         unsubStandard=c.fs.onSnapshot(c.standardRef,{includeMetadataChanges:true},snap=>{
           if(snap.metadata.fromCache||snap.metadata.hasPendingWrites||!snap.exists())return;
-          standard=snap.data().conceptTombstones||{};
+          standard=standardUnion(standard,snap.data().conceptTombstones);
+          for(const st of [localStorage,sessionStorage])try{st.setItem(STANDARD_KEY,JSON.stringify(standard));}catch(_){}
           root.dispatchEvent(new CustomEvent(EVENT));
         },err=>console.warn('[LDH bajas estándar]',err));
       });
     }catch(e){started=false;}
   }
-  root.addEventListener('storage',e=>{if(e.key===KEY){refreshCache();root.dispatchEvent(new CustomEvent(EVENT));}});
-  root.LDHConceptDeletionsV1={filter,standardFilter,references,union,verify,deleteVariable,isVerified:()=>verified,isDeleted:id=>Object.hasOwn(refreshCache(),String(id)),start,EVENT};
+  root.addEventListener('storage',e=>{if(e.key===KEY||e.key===STANDARD_KEY){refreshCache();root.dispatchEvent(new CustomEvent(EVENT));}});
+  root.LDHConceptDeletionsV1={filter,standardFilter,references,union,verify,assertUnused,deleteVariable,isVerified:()=>verified,isDeleted:id=>Object.hasOwn(refreshCache(),String(id)),start,EVENT};
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();
   root.addEventListener('load',start,{once:true});
+  root.addEventListener('focus',start);
+  let retries=0;const timer=setInterval(()=>{if(started||++retries>30){clearInterval(timer);return;}start();},500);
 })(window);
