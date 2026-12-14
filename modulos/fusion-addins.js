@@ -260,8 +260,8 @@ const syncShared=el('button','Sincronizar ahora');
 const disconnectShared=el('button','Desvincular maleta');
 const sharedControls=el('div',undefined,'row');
 sharedControls.append(chooseShared,syncShared,disconnectShared);
-sharedPanel.append(el('h2','Maleta compartida'),el('p','Selecciona en cada PC la misma carpeta privada sincronizada por OneDrive, Dropbox o un servicio equivalente. Los complementos marcados se sincronizan en ambos sentidos mientras esta página está abierta. Reinicia el complemento en Fusion para cargar los archivos nuevos.'),sharedControls,sharedStatus);
-$('shortcutPanel').after(sharedPanel);
+sharedPanel.append(el('h2','Maleta compartida'),el('p','Selecciona en cada PC la misma carpeta privada sincronizada por OneDrive, Dropbox o un servicio equivalente. Método anterior, exclusivamente manual. Detén Fusion antes de sincronizar; comprueba el origen de los cambios y conserva las copias.'),sharedControls,sharedStatus);
+$('legacyTools').append(sharedPanel);
 
 function renderSharedControls(){
  const available=typeof window.showDirectoryPicker==='function'&&window.isSecureContext;
@@ -274,8 +274,7 @@ async function initializeShared(){
  sharedRoot=await setting('get',undefined,SHARED_ROOT_KEY)||null;
  renderInstalled();
  renderSharedControls();
- if(sharedRoot)await synchronizeShared(false);
- setInterval(()=>synchronizeShared(false),15000);
+ if(sharedRoot)sharedStatus.textContent='Maleta vinculada. Sincronización automática antigua desactivada.';
 }
 chooseShared.onclick=async()=>{
  if(sharedBusy)return;
@@ -284,10 +283,10 @@ chooseShared.onclick=async()=>{
   if(norm(dir.name)==='addins')throw Error('Selecciona una carpeta compartida independiente de AddIns.');
   await setting('put',dir,SHARED_ROOT_KEY);
   sharedRoot=dir;knownPackages.clear();stableSnapshots.clear();renderSharedControls();
-  await synchronizeShared(false);
+  sharedStatus.textContent='Maleta vinculada. No se han copiado archivos.';
  }catch(e){if(e.name!=='AbortError')sharedStatus.textContent=e.message;}
 };
-syncShared.onclick=()=>synchronizeShared(true);
+syncShared.onclick=()=>{if(confirm('¿Sincronizar mediante la maleta anterior? Cierra Fusion primero. Puede publicar o aplicar cambios en las carpetas marcadas.'))synchronizeShared(true);};
 disconnectShared.onclick=async()=>{
  if(sharedBusy)return;
  try{
