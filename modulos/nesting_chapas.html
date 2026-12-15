@@ -2624,6 +2624,15 @@ byId('clearResult').addEventListener('click',()=>{closePieceMenu();ed.active=fal
 'use strict';
 const $=id=>document.getElementById(id);
 const DB_NAME='ldh_chapas_biblioteca_v85',DB_VERSION=1,STORE='jobs',META='meta';
+const fusionParams=new URLSearchParams(location.hash.slice(1));
+const fusionImport=new URLSearchParams(location.search).get('ldh_nestra')==='1';
+const fusionNonce=fusionParams.get('lote')||'';
+const fusionPort=Number(fusionParams.get('puerto'));
+const fusionValid=fusionImport&&/^[a-f0-9]{32}$/.test(fusionNonce)&&Number.isInteger(fusionPort)&&fusionPort>=1024&&fusionPort<=65535;
+const restoredFusion=history.state?.nestraFusionBatch;
+const fusionDraftId=fusionValid?fusionNonce:/^[a-f0-9]{32}$/.test(restoredFusion||'')?restoredFusion:'';
+const draftKey=fusionDraftId?'fusion-draft-'+fusionDraftId:'draft';
+
 const OPT_IDS=['company','ref','desc','material','thickness','sheetFinish','sheetFinishDetail','providerNotes','process','gap','margin','s1','s2','s3','custom','cw','ch','rotMode','seconds'];
 let jobId=null,loadedCreated=null,dirty=false,ready=false,draftTimer=0,lastCloudSavedAt='',jobArchived=false;
 const newId=()=>globalThis.crypto?.randomUUID?.()||('chp-'+Date.now()+'-'+Math.random().toString(36).slice(2));
@@ -2696,14 +2705,14 @@ function applyData(raw,{id=null,created=null,archived=null}={}){
  }else{msg('Proyecto recuperado: piezas, diseños y parámetros listos. Calcula el plano cuando lo necesites.');}
  dirty=false;notice('Trabajo recuperado'+(id?' de la biblioteca':' desde JSON')+'.','saved');
 }
-async function writeDraft(){if(!ready||!dirty)return;const data=snapshot();await dbPut(META,{key:'draft',savedAt:stamp(),id:jobId,data});notice('Borrador de seguridad guardado · Pendiente de guardar OT.','dirty')}
+async function writeDraft(){if(!ready||!dirty)return;const data=snapshot();await dbPut(META,{key:draftKey,savedAt:stamp(),id:jobId,data});notice('Borrador de seguridad guardado · Pendiente de guardar OT.','dirty')}
 function markChanged(){if(!ready)return;dirty=true;notice('Cambios sin guardar · Borrador automático pendiente.','dirty');clearTimeout(draftTimer);draftTimer=setTimeout(()=>writeDraft().catch(e=>notice('No se ha podido proteger el borrador: '+e.message,'dirty')),700)}
 window.__chapasChanged=markChanged;
 async function saveJob(){
  const data=snapshot(),name=String($('desc').value||'').trim(),ref=String($('ref').value||'').trim(),company=String($('company').value||'').trim();
  if(!ref||!name){notice('Introduce una referencia OT y un nombre del trabajo antes de guardar.','dirty');$('ref').focus();return false}
  const id=jobId||newId(),createdAt=loadedCreated||stamp(),record={id,ref,name,company,archived:jobArchived,createdAt,updatedAt:stamp(),data};
- await dbPut(STORE,record);jobId=id;loadedCreated=createdAt;dirty=false;clearTimeout(draftTimer);await dbDelete(META,'draft');notice('OT '+ref+' · '+name+' · Guardado en biblioteca local.','saved');await drawLibrary();cloudEnqueue(publishPending);return true;
+ await dbPut(STORE,record);jobId=id;loadedCreated=createdAt;dirty=false;clearTimeout(draftTimer);await dbDelete(META,draftKey);notice('OT '+ref+' · '+name+' · Guardado en biblioteca local.','saved');await drawLibrary();cloudEnqueue(publishPending);return true;
 }
 async function drawLibrary(){
  const all=await dbAll();all.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -2737,7 +2746,7 @@ async function archiveJob(id,archive){
 }
 async function resetIfDeleted(id){
  if(jobId!==id)return;
- clearTimeout(draftTimer);const draft=await dbGet(META,'draft');if(draft?.id===id)await dbDelete(META,'draft');
+ clearTimeout(draftTimer);const draft=await dbGet(META,draftKey);if(draft?.id===id)await dbDelete(META,draftKey);
  newBaseline();dirty=false;
 }
 async function deleteArchivedJob(id){
@@ -2751,7 +2760,7 @@ async function deleteArchivedGroup(list){
  for(const j of list){const fresh=await dbGet(STORE,j.id);if(fresh?.archived){await dbDelete(STORE,j.id);await resetIfDeleted(j.id)}}
  notice('Archivados de esta OT eliminados de la biblioteca local.','saved');await drawLibrary();
 }
-async function loadJob(id){if(dirty&&!confirm('Hay cambios sin guardar. ¿Quieres abrir otro trabajo y descartar los cambios actuales? El borrador de seguridad se conserva.'))return;const j=await dbGet(STORE,id);if(!j)throw Error('No se encuentra el trabajo');applyData(j.data,{id:j.id,created:j.createdAt,archived:!!j.archived});await dbDelete(META,'draft')}
+async function loadJob(id){if(dirty&&!confirm('Hay cambios sin guardar. ¿Quieres abrir otro trabajo y descartar los cambios actuales? El borrador de seguridad se conserva.'))return;const j=await dbGet(STORE,id);if(!j)throw Error('No se encuentra el trabajo');applyData(j.data,{id:j.id,created:j.createdAt,archived:!!j.archived});await dbDelete(META,draftKey)}
 async function duplicateJob(id=jobId){
  if(id&&id!==jobId){if(dirty&&!confirm('Hay cambios sin guardar. ¿Descartarlos y duplicar otro cálculo?'))return;const found=await dbGet(STORE,id);if(!found)throw Error('No se encontró el cálculo');applyData(found.data,{archived:!!found.archived})}
  if(!state.parts.length){notice('Primero crea o abre un cálculo con piezas.','dirty');return}
@@ -2766,7 +2775,7 @@ async function newSameOT(){if(dirty&&!confirm('Tienes cambios sin guardar. ¿Cre
  const mother=$('ref').value.trim();if(!mother){$('ref').focus();notice('Indica primero la OT madre.','dirty');return}
  const company=$('company').value,material=$('material').value,thickness=$('thickness').value,finish=$('sheetFinish').value;
  const prev=(await dbAll()).filter(j=>String(j.ref||'').trim().toUpperCase()===mother.toUpperCase()).length;
- await dbDelete(META,'draft');newBaseline();$('ref').value=mother;$('company').value=company;$('material').value=material;$('thickness').value=thickness;$('sheetFinish').value=finish;
+ await dbDelete(META,draftKey);newBaseline();$('ref').value=mother;$('company').value=company;$('material').value=material;$('thickness').value=thickness;$('sheetFinish').value=finish;
  $('desc').value='Corte '+String(prev+1).padStart(2,'0');renderSheetFinish();markChanged();notice('Cálculo nuevo para OT '+mother+'. Importa las piezas y guarda.','dirty');
 }
 
@@ -2888,8 +2897,93 @@ async function restoreAllJobs(){
 
 function downloadJson(){const data=snapshot(),name=String($('ref').value||'TRABAJO').replace(/[^a-zA-Z0-9_-]/g,'_');download('CHAPAS_'+name+'.json',JSON.stringify(data,null,2),'application/json')}
 function importJson(){const inp=document.createElement('input');inp.type='file';inp.accept='.json';inp.onchange=async()=>{try{if(!inp.files?.length)return;if(dirty&&!confirm('¿Sustituir el trabajo actual?'))return;const text=await inp.files[0].text();if(text.length>15e6)throw Error('Archivo excesivamente grande');applyData(JSON.parse(text));markChanged();notice('Proyecto importado. Guarda con su OT y nombre para incorporarlo a la biblioteca.','dirty')}catch(e){notice('Error de importación: '+e.message,'dirty')}};inp.click()}
-async function maybeRestoreDraft(){const rec=await dbGet(META,'draft');if(!rec?.data)return;const text='Se ha encontrado un borrador automático del '+new Date(rec.savedAt).toLocaleString('es-ES')+'. ¿Recuperarlo?';if(confirm(text)){applyData(rec.data,{id:rec.id});dirty=true;notice('Borrador recuperado · No olvides guardar la OT.','dirty')}else await dbDelete(META,'draft')}
-async function newJob(){if(dirty&&!confirm('Hay cambios sin guardar. ¿Crear una OT nueva?'))return;await dbDelete(META,'draft');newBaseline();dirty=false;notice('Trabajo nuevo. Introduce referencia OT y nombre antes de guardar.');$('ref').focus()}
+function decodeFusionBatch(data){
+ if(data?.schema!=='ldh-nestra-1'||!Number.isFinite(data.thicknessMm)||data.thicknessMm<0.1||
+    typeof data.material!=='string'||data.material.length>150||typeof data.curves!=='boolean'||
+    !Array.isArray(data.pieces)||data.pieces.length<1||data.pieces.length>128){
+   throw Error('El lote de Fusion es incompleto o no es compatible.');
+ }
+ const ids=new Set();
+ return data.pieces.map(piece=>{
+   if(!/^[a-f0-9]{32}$/.test(piece?.id||'')||ids.has(piece.id)||
+      typeof piece.design!=='string'||!piece.design.trim()||piece.design.length>150||
+      typeof piece.name!=='string'||!piece.name.trim()||piece.name.length>150||
+      typeof piece.dxf!=='string'||piece.dxf.length>100000){
+     throw Error('El lote de Fusion contiene una pieza incompleta.');
+   }
+   ids.add(piece.id);
+   const parsed=parseDxfContours(piece.dxf);
+   if(parsed.insunits!==4||parsed.polys.length!==1||parsed.warns.length||Object.keys(parsed.ignored).length||
+      parsed.polys[0].poly.length>1000){
+     throw Error('Contorno no compatible para «'+piece.name+'» de «'+piece.design+'».');
+   }
+   const {poly,layer}=parsed.polys[0];
+   return {id:piece.id,name:piece.name,design:piece.design,file:piece.design+' · '+piece.name+'.dxf',layer,qty:1,poly};
+ });
+}
+async function startFusionReceive(){
+ if(!fusionImport)return;
+ const retry=document.createElement('button');
+ retry.type='button';retry.className='btn';retry.textContent='Reintentar recepción desde Fusion';
+ $('status').append(retry);
+ let busy=false;
+ let imported=false;
+ let importMessage='';
+ async function receive(){
+   if(busy)return;
+   busy=true;
+   retry.disabled=true;
+   msg('Recibiendo el lote de Fusion…');
+   $('status').append(retry);
+   try{
+     if(!fusionValid)throw Error('Abre NESTRA desde el botón Enviar a NESTRA de Fusion.');
+     const base='http://127.0.0.1:'+fusionPort+'/'+fusionNonce;
+     const options={cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(20000)};
+     if(!imported){
+       const response=await fetch(base+'/batch',options);
+       if(!response.ok)throw Error('El envío local de Fusion no está disponible.');
+       const source=await response.text();
+       if(source.length>8*1024*1024)throw Error('El lote de Fusion supera 8 MB.');
+       const batch=JSON.parse(source);
+       const parts=decodeFusionBatch(batch);
+       const ids=new Set(state.parts.map(part=>part.id));
+       const previouslyReceived=parts.every(part=>ids.has(part.id));
+       if(!previouslyReceived&&(state.parts.length||dirty||jobId))throw Error('Hay un estudio en uso. Abre el lote en una pestaña nueva.');
+       if(!previouslyReceived){
+         state.parts.push(...parts);
+         $('thickness').value=String(batch.thicknessMm);
+         const stock=[...$('material').options].find(option=>option.value.trim().toLowerCase()===batch.material.toLowerCase());
+         if(stock)$('material').value=stock.value;
+         invalidate();render();markChanged();
+       }
+       clearTimeout(draftTimer);
+       await writeDraft();
+       imported=true;
+       importMessage=parts.length+' chapas de '+new Set(parts.map(part=>part.design)).size+' diseños recibidas. Revisa el material'+
+           (batch.material?' (Fusion: '+batch.material+')':'')+' y el espesor antes de optimizar.'+
+           (batch.curves?' Las curvas se han convertido en segmentos con tolerancia de 0,01 mm.':'');
+     }
+     const acknowledgement=await fetch(base+'/received',{...options,method:'POST'});
+     if(!acknowledgement.ok)throw Error('NESTRA no pudo confirmar el lote en Fusion.');
+     const url=new URL(location.href);
+     url.searchParams.delete('ldh_nestra');
+     url.hash='';
+     history.replaceState({...history.state,nestraFusionBatch:fusionNonce},'',url);
+     msg(importMessage);
+     retry.remove();
+   }catch(error){
+     msg(error.message+(imported?' El estudio ya está en NESTRA.':' Si el navegador lo solicita, permite el acceso local.'),true);
+     $('status').append(retry);
+     retry.disabled=false;
+   }finally{
+     busy=false;
+   }
+ }
+ retry.onclick=receive;
+ await receive();
+}
+async function maybeRestoreDraft(){const rec=await dbGet(META,draftKey);if(!rec?.data)return;const text='Se ha encontrado un borrador automático del '+new Date(rec.savedAt).toLocaleString('es-ES')+'. ¿Recuperarlo?';if(confirm(text)){applyData(rec.data,{id:rec.id});dirty=true;notice('Borrador recuperado · No olvides guardar la OT.','dirty')}else await dbDelete(META,draftKey)}
+async function newJob(){if(dirty&&!confirm('Hay cambios sin guardar. ¿Crear una OT nueva?'))return;await dbDelete(META,draftKey);newBaseline();dirty=false;notice('Trabajo nuevo. Introduce referencia OT y nombre antes de guardar.');$('ref').focus()}
 // El modo piloto es una escritura específica y voluntaria, nunca una migración.
 const FIREBASE_CONFIG={apiKey:'AIzaSyDXKRAam6e8dlHFajtzMNueIo2hUMW-Gkg',authDomain:'gestion-taller-v2.firebaseapp.com',projectId:'gestion-taller-v2',storageBucket:'gestion-taller-v2.firebasestorage.app',messagingSenderId:'888590823508',appId:'1:888590823508:web:6dfd420a3e7ac17d647dc1'};
 
@@ -3090,7 +3184,7 @@ document.addEventListener('input',e=>{if(e.target?.closest('#workLibrary'))retur
 document.addEventListener('change',e=>{if(e.target?.closest('#workLibrary'))return;if(e.target?.matches('input,textarea,select')&&!['files'].includes(e.target.id))markChanged()},true);
 window.addEventListener('beforeunload',e=>{if(!dirty)return;e.preventDefault();e.returnValue='';});
 window.addEventListener('pagehide',()=>{if(dirty){clearTimeout(draftTimer);writeDraft().catch(console.warn)}});
-(async()=>{try{await openDB().then(db=>db.close());ready=true;let seeded={added:0};try{seeded=await installOlasoStudiesOnce()}catch(seedError){console.warn('No se pudieron precargar los estudios OLASO:',seedError)}await drawLibrary();await maybeRestoreDraft();cloudEnqueue(startSharedSync);if(!dirty)notice(seeded.added?'Biblioteca lista: '+seeded.added+' estudio(s) de la OT OLASO incorporado(s) automaticamente.':'Biblioteca lista. Introduce OT y nombre para guardar.','saved')}catch(e){notice('Biblioteca local no disponible: '+e.message,'dirty')}})();
+(async()=>{try{await openDB().then(db=>db.close());ready=true;let seeded={added:0};try{seeded=await installOlasoStudiesOnce()}catch(seedError){console.warn('No se pudieron precargar los estudios OLASO:',seedError)}await drawLibrary();await maybeRestoreDraft();await startFusionReceive();cloudEnqueue(startSharedSync);if(!dirty)notice(seeded.added?'Biblioteca lista: '+seeded.added+' estudio(s) de la OT OLASO incorporado(s) automaticamente.':'Biblioteca lista. Introduce OT y nombre para guardar.','saved')}catch(e){notice('Biblioteca local no disponible: '+e.message,'dirty')}})();
 })();
 
 </script><script src="../asistente_ia_global.js?v=20261125-r69" data-ldh-ai-global-loader="chapas"></script></body></html>
