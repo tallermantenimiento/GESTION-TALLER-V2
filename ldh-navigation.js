@@ -16,7 +16,7 @@
   }
 
   // R2: window controls belong to LDH, not the applications.
-  const shell = new URL('ldh-module-window.html?v=4', root);
+  const shell = new URL('ldh-module-window.html?v=5', root);
   const externalApps = [
     new URL('https://romanfreebiker.github.io/nexo/'),
     new URL('https://romanfreebiker.github.io/fusion-vr-studio/kubika/'),
@@ -45,6 +45,7 @@
     if(u.origin===root.origin && (u.pathname.startsWith(modulePath) ||
        u.pathname.startsWith(new URL('programas_direccion/',root).pathname)) &&
        /\.html$/i.test(u.pathname)) u.searchParams.set('_ldhrev',String(stamp));
+    else if(externalApps.some(a=>u.origin===a.origin&&(u.pathname===a.pathname.slice(0,-1)||u.pathname.startsWith(a.pathname)))) u.searchParams.set('_ldhrev',String(stamp));
     return u;
   }
 
