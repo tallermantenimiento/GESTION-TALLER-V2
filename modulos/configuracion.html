@@ -65,10 +65,46 @@
      }catch(e){alert('No se pudo enviar el catálogo. Comprueba el acceso a la red local del navegador y vuelve a cargarlo desde Fusion. '+e.message);}
    });
  }
+ function mergeFusionCuts(old,inc,actions){
+   if(!old||old.fusionCatalogV1||!Array.isArray(old.lines)||!inc?.lines?.length||!Array.isArray(inc.lines)||inc.commercialBarMmV1!==6000)throw Error('Se necesita una receta simple con cortes de barras de 6.000 mm.');
+   const parse=s=>{
+     const m=/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*(\*\s*[\wáéíóúñ]+)?\s*$/i.exec(s);
+     if(!m||!(Number(m[2].replace(',','.'))>0))throw Error('Fórmula sin verificar. Se conserva la receta: '+s);
+     return {name:m[1].trim(),mm:Number(m[2].replace(',','.')),factor:m[3]||''};
+   };
+   const key=n=>n.toLowerCase().replace(/\s/g,'').replace(/×/g,'x').replace(/,/g,'.');
+   const fmt=v=>v.toLocaleString('es-ES',{maximumFractionDigits:6});
+   const lines=old.lines.slice(),cuts={...old.cutsV1},geo={...old.cutGeometryV1},seen=new Set();
+   const existing=lines.map(x=>String(x).split('=')[0].trim());
+   const incomingGeo=window.LDHValidateCutGeometryV1(inc,inc.cutGeometryV1||{});
+   for(const row of inc.lines){
+     const n=parse(row),id=inc.stockLinks?.lines?.[n.name];
+     const hits=existing.map((name,i)=>key(name)===key(n.name)?i:-1).filter(i=>i>=0);
+     if(hits.length!==1||seen.has(hits[0])||['__proto__','constructor','prototype'].includes(n.name))throw Error('Sin coincidencia única en el concepto: '+n.name+'. Revisa Material LDH. No se ha guardado.');
+     const i=hits[0],o=parse(lines[i]),prev=old.stockLinks?.lines?.[o.name];
+     if(prev&&id&&String(prev)!==String(id))throw Error('Fichas de stock distintas para '+o.name+'. Revisa el vínculo.');
+     const arr=inc.cutsV1?.[n.name];
+     if(!Array.isArray(arr)||!arr.length||arr.some(a=>!Number.isFinite(a?.mm)||a.mm<=0||a.mm>6000||!Number.isSafeInteger(a.qty)||a.qty<1)||arr.reduce((s,a)=>s+a.qty,0)>2000||Math.abs(arr.reduce((s,a)=>s+a.qty*a.mm,0)-n.mm)>.005)throw Error('Cortes incompletos o fuera de medida: '+o.name);
+     seen.add(i);
+     lines[i]=o.name+'='+n.mm+o.factor;
+     cuts[o.name]=arr.map(({mm,qty})=>({mm,qty}));
+     delete geo[o.name];
+     if(incomingGeo[n.name])geo[o.name]=incomingGeo[n.name];
+     const delta=n.mm-o.mm;
+     actions.push(o.name+' · '+arr.reduce((s,a)=>s+a.qty,0)+' cortes · '+fmt(o.mm)+' → '+fmt(n.mm)+' mm'+(delta?' ('+(delta>0?'+':'')+fmt(delta)+' mm)':''));
+   }
+   const missing=existing.filter((name,i)=>!seen.has(i));
+   if(missing.length)actions.push('Sin cambios: '+missing.join(', '));
+   const next={...old,lines,cutsV1:cuts,commercialBarMmV1:6000,fusionCutsRequiredV1:true,cutGeometryV1:geo};
+   const preview=window.LDHValidateAssemblyPreviewV1(inc.assemblyPreviewV1,geo,cuts);
+   if(preview)next.assemblyPreviewV1=preview;
+   else {if(old.assemblyPreviewV1)actions.push('La vista anterior se retirará al no poder verificarla.');delete next.assemblyPreviewV1;}
+   return next;
+ }
  window.ldhDocumentLink=async payload=>{
    await ready();
    const t=payload.documentationOnlyV1,kind=t.kind,variable=kind==='variable';
-   if(!/^[a-f0-9]{64}$/.test(t.source)||!Array.isArray(t.sent)||!t.sent.length||t.sent.some(k=>!['model','pdf'].includes(k)))throw Error('Envío incompleto.');
+   if(!/^[a-f0-9]{64}$/.test(t.source)||!Array.isArray(t.sent)||!t.sent.length||t.sent.some(k=>!['model','pdf','cuts'].includes(k))||t.sent.includes('cuts')&&(!t.sent.includes('model')||!payload.fusionCutUpdateV1))throw Error('Envío incompleto.');
    const matches=list(kind).filter(c=>{const d=describe(c,kind);return d.id===t.id&&d.name===t.name&&d.stamp===t.stamp;});
    if(matches.length!==1||variable&&!t.id)throw Error('El concepto cambió o no es único. Recarga el catálogo en Fusion.');
    const c=matches[0],before=describe(c,kind),ref=window.LDHDriveLocalV1.normalize(payload.driveLocalV1);
@@ -79,9 +115,11 @@
      if(sent?!next.length:JSON.stringify(next)!==JSON.stringify(files(before.drive)))throw Error('Documentación incompleta. Vuelve a cargar el catálogo.');
      actions.push((k==='model'?'3D':'Planos PDF')+(sent?' · actualizar ('+next.length+')':' · conservar'));
    }
-   if(!confirm('Vincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+'\nSe mantienen los materiales y despieces.'))return false;
+   const updating=t.sent.includes('cuts');
+   const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions):null;
+   if(!confirm('Vincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe conservan los accesorios y los perfiles no enviados. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
    const now=Math.max(Date.now(),Number(before.stamp)+1);
-   const next={...c,driveLocalV1:ref,fusionDocumentHashV1:t.source,_ldhUpdatedAtMs:now};
+   const next={...(updating?(variable?{...c,recipe:merged}:merged):c),driveLocalV1:ref,fusionDocumentHashV1:t.source,_ldhUpdatedAtMs:now};
    if(variable){
      next.updatedAtMs=now;
      const a=App.state.variableConceptsV1,i=a.findIndex(v=>v.id===c.id);
@@ -94,9 +132,9 @@
      }catch(e){if(a[i]===next)a[i]=c;throw e;}
    }else{
      next.fusionConceptIdV1=t.id||crypto.randomUUID();
-     await guard().saveDocumentation(c,next);
+     await guard().saveDocumentation(c,next,updating);
    }
-   alert(variable?'Documentación guardada en este PC. Comprueba la sincronización de LDH.':'Vinculación confirmada en el catálogo de LDH.');
+   alert(variable?'Cambios guardados en este PC. Comprueba la sincronización de LDH.':updating?'Despiece y 3D confirmados. Vuelve a calcular el concepto en Cálculo.':'Vinculación confirmada en el catálogo de LDH.');
    return false;
  };
 })();
@@ -115,7 +153,7 @@
         history.replaceState(history.state, '', location.pathname + location.search);
         transfer = {encoded, createdAt: Date.now()};
         try { sessionStorage.setItem(draftKey, JSON.stringify(transfer)); } catch (_) {}
-    } else if(!location.search.includes('selector=110')&&!location.search.includes('selector=112')) {
+    } else if(!location.search.includes('selector=125')&&!location.search.includes('selector=110')&&!location.search.includes('selector=112')) {
         try {
             transfer = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
             if (transfer && Date.now() - transfer.createdAt > 20 * 60 * 1000) discardTransfer();
@@ -10814,18 +10852,20 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }catch(e){alert('Consulta sin confirmar. '+e.message);}
     finally{checkDrive.disabled=false;}
   };
-  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next){
+  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next,updating=false){
     await opsChain;
     const same=window.LDHConceptEskalaR1.sameRecord;
     if(!same(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
     const fields={driveLocalV1:window.LDHDriveLocalV1.normalize(next.driveLocalV1),fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1};
-    const matches=c=>same({driveLocalV1:c.driveLocalV1,fusionConceptIdV1:c.fusionConceptIdV1,fusionDocumentHashV1:c.fusionDocumentHashV1},fields);
+    if(updating)for(const k of ['lines','cutsV1','cutGeometryV1','commercialBarMmV1','fusionCutsRequiredV1','assemblyPreviewV1'])if(Object.hasOwn(next,k))fields[k]=next[k];
+    const matches=c=>Object.keys(fields).every(k=>same({v:c[k]},{v:fields[k]}))&&(!updating||!!fields.assemblyPreviewV1||!c.assemblyPreviewV1);
     try{
       const expected=await runTransaction(FB.db,async tx=>{
         const {raw,record}=await serverRecord(tx,target.name);
         if(matches(record))return record;
         if(!same(record,target))throw Error('El concepto cambió en otro equipo. Revisa la selección en Fusion.');
         const value={...record,...fields,_ldhUpdatedAtMs:Math.max(Date.now(),C.time(record)+1)};
+        if(updating&&!fields.assemblyPreviewV1)delete value.assemblyPreviewV1;
         tx.update(REF,{concepts:raw.concepts.map(c=>c===record?value:c),updatedAt:serverTimestamp(),source:'guardado_concepto_individual'});
         return value;
       });
