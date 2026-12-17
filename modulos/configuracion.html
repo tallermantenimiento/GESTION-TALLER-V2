@@ -3,6 +3,77 @@
 <head>
 <script src="ldh-concept-deletions.js?v=20261211-1"></script>
 <script src="ldh-drive-local.js?v=20261217-1"></script>
+<script>
+(() => {
+ 'use strict';
+ const request=/^#ldh-selector=(\d{4,5})\/([a-f0-9]{48})$/.exec(location.hash);
+ const guard=()=>window.LDH_CFG_CATALOG_PROTECTED_R1;
+ async function ready(){
+   for(let i=0;i<450;i++){
+     if(guard()?.isVerified()&&window.__FIREBASE__?.auth?.currentUser&&window.LDHConceptEskalaR1&&window.LDH_VariableConceptConfigV2)return;
+     await new Promise(resolve=>setTimeout(resolve,200));
+   }
+   throw Error('Inicia sesión y comprueba el catálogo protegido de LDH. Repite el envío.');
+ }
+ function list(kind){
+   if(kind==='standard')return App.state.concepts;
+   if(kind==='variable')return window.LDHConceptDeletionsV1.filter(App.state.variableConceptsV1||[]);
+   throw Error('Tipo de concepto no válido.');
+ }
+ function describe(c,kind){
+   return {kind,name:c.name,id:String(kind==='variable'?c.id:c.fusionConceptIdV1||c.id||''),
+     source:c.fusionDocumentHashV1||'',stamp:String(c._ldhUpdatedAtMs??c.updatedAtMs??0),
+     drive:c.driveLocalV1?window.LDHDriveLocalV1.normalize(c.driveLocalV1):null};
+ }
+ if(request){
+   history.replaceState(history.state,'',location.pathname+location.search);
+   addEventListener('DOMContentLoaded',async()=>{
+     try{
+       await ready();
+       const rows=['standard','variable'].flatMap(k=>list(k).filter(c=>c.name&&(k==='standard'||c.id)).map(c=>describe(c,k)));
+       if(!confirm('¿Compartir con LDHconnect en este PC los nombres, identificadores y referencias de documentación de '+rows.length+' conceptos?'))return;
+       const res=await fetch('http://127.0.0.1:'+request[1]+'/'+request[2],{method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/json'},body:JSON.stringify(rows.sort((a,b)=>a.name.localeCompare(b.name,'es')))});
+       if(!res.ok)throw Error('Conexión local rechazada.');
+       alert('Catálogo enviado. Vuelve a Fusion para elegir el concepto.');
+     }catch(e){alert('No se pudo enviar el catálogo. Comprueba el acceso a la red local del navegador y vuelve a cargarlo desde Fusion. '+e.message);}
+   });
+ }
+ window.ldhDocumentLink=async payload=>{
+   await ready();
+   const t=payload.documentationOnlyV1,kind=t.kind,variable=kind==='variable';
+   if(!/^[a-f0-9]{64}$/.test(t.source)||!Array.isArray(t.sent)||!t.sent.length||t.sent.some(k=>!['model','pdf'].includes(k)))throw Error('Envío incompleto.');
+   const matches=list(kind).filter(c=>{const d=describe(c,kind);return d.id===t.id&&d.name===t.name&&d.stamp===t.stamp;});
+   if(matches.length!==1||variable&&!t.id)throw Error('El concepto cambió o no es único. Recarga el catálogo en Fusion.');
+   const c=matches[0],before=describe(c,kind),ref=window.LDHDriveLocalV1.normalize(payload.driveLocalV1);
+   const actions=[];
+   for(const k of ['model','pdf']){
+     const files=r=>(r?.assets||[]).filter(a=>a.kind===k).map(a=>[a.sha256,a.name]);
+     const sent=t.sent.includes(k),next=files(ref);
+     if(sent?!next.length:JSON.stringify(next)!==JSON.stringify(files(before.drive)))throw Error('Documentación incompleta. Vuelve a cargar el catálogo.');
+     actions.push((k==='model'?'3D':'Planos PDF')+(sent?' · actualizar ('+next.length+')':' · conservar'));
+   }
+   if(!confirm('Vincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+'\nSe mantienen los materiales y despieces.'))return false;
+   const now=Math.max(Date.now(),Number(before.stamp)+1);
+   const next={...c,driveLocalV1:ref,fusionDocumentHashV1:t.source,_ldhUpdatedAtMs:now};
+   if(variable){
+     next.updatedAtMs=now;
+     const a=App.state.variableConceptsV1,i=a.findIndex(v=>v.id===c.id);
+     if(i<0||!window.LDHConceptEskalaR1.sameRecord(a[i],c)||!guard().isVerified())throw Error('Catálogo modificado. Vuelve a cargarlo.');
+     a[i]=next;
+     try{
+       const ok=App.saveData();
+       const stored=JSON.parse(localStorage.getItem('ldh_db')||'null')?.variableConceptsV1?.find(v=>v.id===c.id);
+       if(ok===false||!window.LDHConceptEskalaR1.sameRecord(stored,next))throw Error('Guardado local sin confirmar. Revisa la sincronización.');
+     }catch(e){if(a[i]===next)a[i]=c;throw e;}
+   }else{
+     next.fusionConceptIdV1=t.id||crypto.randomUUID();
+     await guard().saveDocumentation(c,next);
+   }
+   alert(variable?'Documentación guardada en este PC. Comprueba la sincronización de LDH.':'Vinculación confirmada en el catálogo de LDH.');
+   return false;
+ };
+})();
+</script>
 <script id="ldhFusionDraft">
 (() => {
     const prefix = '#ldh-fusion=';
@@ -17,7 +88,7 @@
         history.replaceState(history.state, '', location.pathname + location.search);
         transfer = {encoded, createdAt: Date.now()};
         try { sessionStorage.setItem(draftKey, JSON.stringify(transfer)); } catch (_) {}
-    } else {
+    } else if(!location.search.includes('selector=110')) {
         try {
             transfer = JSON.parse(sessionStorage.getItem(draftKey) || 'null');
             if (transfer && Date.now() - transfer.createdAt > 20 * 60 * 1000) discardTransfer();
@@ -161,6 +232,10 @@
         });
     }
     async function importFusionDraft(payload){
+        if(payload?.documentationOnlyV1){
+            discardTransfer();
+            try{return await window.ldhDocumentLink(payload);}catch(e){alert(e.message);throw e;}
+        }
         if(payload?.fusionCompoundV1===true)return loadDraft(payload);
         if(payload?.format!=='ldh_concepts_v2'||!Array.isArray(payload.concepts)||payload.concepts.length!==1)return loadDraft(payload);
         const mode=await chooseFusionMode();if(!mode)return false;
@@ -10571,7 +10646,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }catch(err){lastError=String(err?.message||err);console.error('[Catalogo protegido R1] Alta bloqueada',err);status('Publicacion NO verificada. Sin restauraciones. '+lastError,'bad');}
     finally{busy=false;statusRefreshButtons();}
   }
-  async function writeOps(ops){
+  async function writeOps(ops,strict=false){
     if(!active||!user||!ops.length)return;
     status('Guardando cambios del catálogo protegido en Firestore…');
     try{
@@ -10583,7 +10658,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
         // confirmado por este equipo, pero nunca se pisa un cambio ajeno.
         const rebased=ops.map(op=>{
           const actual=C.pick(remote,op.key),own=ownWrites.get(op.key);
-          if(op.type==='upsert' && actual && own && JSON.stringify(actual)===JSON.stringify(own)
+          if(!strict && op.type==='upsert' && actual && own && JSON.stringify(actual)===JSON.stringify(own)
              && C.time(op.value)>=C.time(actual))return {...op,expected:actual};
           return op;
         });
@@ -10672,7 +10747,19 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     await applyRemote(verified);
     return true;
   }
-  window.LDH_CFG_CATALOG_PROTECTED_R1={verify,activate,recoverMissing,deleteStandard,setEskalaReference,isVerified:()=>active,count:()=>lastCloudCount,cloudCopy:()=>latest?C.copy(latest):null};
+  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next){
+    if(!active||!user)throw Error('Catálogo remoto no verificado.');
+    await opsChain;
+    const remote=await readCanonical(),actual=remote&&C.pick(remote,target.name);
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    if(!same(actual,target)||!same(C.pick(currentCatalog(),target.name),target))throw Error('El concepto ha cambiado. Recarga el catálogo en Fusion.');
+    const key=C.norm(target.name);
+    const value={...actual,driveLocalV1:next.driveLocalV1,fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1,_ldhUpdatedAtMs:next._ldhUpdatedAtMs};
+    await writeOps([{type:'upsert',key,value,expected:actual,expectedTomb:Number(remote.conceptTombstones[key]||0)}],true);
+    const verified=await readCanonical();
+    if(!verified||!same(C.pick(verified,target.name),value))throw Error('Vinculación sin confirmar. Comprueba el catálogo.');
+    await applyRemote(verified);
+  },verify,activate,recoverMissing,deleteStandard,setEskalaReference,isVerified:()=>active,count:()=>lastCloudCount,cloudCopy:()=>latest?C.copy(latest):null};
   ensurePanel();
   }
 }
