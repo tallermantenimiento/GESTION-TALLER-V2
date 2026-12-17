@@ -10783,16 +10783,56 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     await applyRemote(verified);
     return true;
   }
-  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next){
-    if(!active||!user)throw Error('Catálogo remoto no verificado.');
-    await opsChain;
-    const remote=await readCanonical(),actual=remote&&C.pick(remote,target.name);
-    const same=window.LDHConceptEskalaR1.sameRecord;
-    if(!same(actual,target)||!same(C.pick(currentCatalog(),target.name),target))throw Error('El concepto ha cambiado. Recarga el catálogo en Fusion.');
-    const key=C.norm(target.name);
-    const value={...actual,driveLocalV1:next.driveLocalV1,fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1,_ldhUpdatedAtMs:next._ldhUpdatedAtMs};
+  function uniqueConcept(raw,name){
+    const hits=raw.concepts.filter(x=>C.norm(x?.name)===C.norm(name));
+    if(hits.length!==1)throw Error(hits.length?'Nombre duplicado en el servidor.':'Concepto ausente del catálogo protegido.');
+    const c=hits[0],deleted=Number(raw.conceptTombstones?.[C.norm(name)]||0);
+    if(deleted>0&&deleted>=C.time(c))throw Error('El concepto figura como eliminado.');
+    return c;
+  }
+  async function serverRecord(tx,name){
+    if(!active||!user)throw Error('Espera a que LDH verifique la nube.');
+    const snap=await tx.get(REF);
+    if(!snap.exists())throw Error('Catálogo no disponible.');
+    const raw=snap.data();
+    return {raw,record:uniqueConcept(raw,name)};
+  }
+  const checkDrive=document.createElement('button');
+  checkDrive.type='button';checkDrive.className='btn btn-ghost';checkDrive.textContent='Comprobar 3D en nube';
+  document.getElementById('btnSaveCfg')?.after(checkDrive);
+  checkDrive.onclick=async()=>{
+    const name=document.getElementById('cfgListSel')?.value;
+    if(!name)return alert('Selecciona un concepto estándar guardado.');
+    checkDrive.disabled=true;
     try{
-      await writeOps([{type:'upsert',key,value,expected:actual,expectedTomb:Number(remote.conceptTombstones[key]||0)}],true);
+      const {record}=await runTransaction(FB.db,tx=>serverRecord(tx,name));
+      const ref=record.driveLocalV1?window.LDHDriveLocalV1.normalize(record.driveLocalV1):null;
+      const model=ref?.assets.find(a=>a.kind==='model');
+      const local=C.pick(currentCatalog(),name);
+      const synced=window.LDHConceptEskalaR1.sameRecord({ref:local?.driveLocalV1||null},{ref:record.driveLocalV1||null});
+      alert('«'+name+'» · Catálogo protegido\n'+(model?'3D vinculado en Drive · '+model.name+' · '+ref.folder.slice(0,17)+'…':'Sin referencia 3D de Drive en el servidor.')+'\n'+(synced?'Referencia local coincidente.':'La referencia local es distinta. No reenvíes todavía.'));
+    }catch(e){alert('Consulta sin confirmar. '+e.message);}
+    finally{checkDrive.disabled=false;}
+  };
+  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next){
+    await opsChain;
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    if(!same(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
+    const fields={driveLocalV1:window.LDHDriveLocalV1.normalize(next.driveLocalV1),fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1};
+    const matches=c=>same({driveLocalV1:c.driveLocalV1,fusionConceptIdV1:c.fusionConceptIdV1,fusionDocumentHashV1:c.fusionDocumentHashV1},fields);
+    try{
+      const expected=await runTransaction(FB.db,async tx=>{
+        const {raw,record}=await serverRecord(tx,target.name);
+        if(matches(record))return record;
+        if(!same(record,target))throw Error('El concepto cambió en otro equipo. Revisa la selección en Fusion.');
+        const value={...record,...fields,_ldhUpdatedAtMs:Math.max(Date.now(),C.time(record)+1)};
+        tx.update(REF,{concepts:raw.concepts.map(c=>c===record?value:c),updatedAt:serverTimestamp(),source:'guardado_concepto_individual'});
+        return value;
+      });
+      const {raw,record}=await runTransaction(FB.db,tx=>serverRecord(tx,target.name));
+      if(!matches(record))throw Error('La referencia de Drive o el identificador de Fusion difieren tras el guardado. Usa Comprobar 3D en nube.');
+      if(!same(record,expected))throw Error('Vínculo confirmado en nube. La ficha ha cambiado después. Revisa el concepto antes de continuar.');
+      try{await applyRemote(C.cat(raw));}catch(e){throw Error('Vínculo confirmado en nube. Falló la actualización local. No reenvíes. '+e.message);}
     }catch(e){
       if(e.message?.startsWith('Vínculo confirmado'))throw e;
       throw Error('LDH no pudo confirmar «'+target.name+'». '+(e.code?e.code+' · ':'')+e.message);
