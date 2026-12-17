@@ -10647,7 +10647,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     finally{busy=false;statusRefreshButtons();}
   }
   async function writeOps(ops,strict=false){
-    if(!active||!user||!ops.length)return;
+    if(!active||!user||!ops.length){if(strict)throw Error('Sesión o catálogo sin verificar.');return;}
     status('Guardando cambios del catálogo protegido en Firestore…');
     try{
       await runTransaction(FB.db,async tx=>{
@@ -10658,7 +10658,11 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
         // confirmado por este equipo, pero nunca se pisa un cambio ajeno.
         const rebased=ops.map(op=>{
           const actual=C.pick(remote,op.key),own=ownWrites.get(op.key);
-          if(!strict && op.type==='upsert' && actual && own && JSON.stringify(actual)===JSON.stringify(own)
+          if(strict){
+            if(!window.LDHConceptEskalaR1.sameRecord(actual,op.expected))throw Error('El concepto cambió o fue eliminado en otro equipo. Recarga el catálogo en Fusion.');
+            return {...op,expected:actual};
+          }
+          if(op.type==='upsert' && actual && own && JSON.stringify(actual)===JSON.stringify(own)
              && C.time(op.value)>=C.time(actual))return {...op,expected:actual};
           return op;
         });
@@ -10670,12 +10674,17 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
       if(!confirmed)throw new Error('No se ha podido releer lo guardado');
       for(const op of ops){
         const entry=C.pick(confirmed,op.key);
-        if(op.type==='upsert' && (!entry||JSON.stringify(entry)!==JSON.stringify(op.value)))throw new Error('El concepto no está confirmado en el servidor: '+op.key);
+        if(op.type==='upsert' && (!entry||(strict?!window.LDHConceptEskalaR1.sameRecord(entry,op.value):JSON.stringify(entry)!==JSON.stringify(op.value))))throw new Error('El concepto no está confirmado en el servidor: '+op.key);
         if(op.type==='delete' && entry)throw new Error('El borrado no está confirmado: '+op.key);
       }
       for(const op of ops){if(op.type==='upsert')ownWrites.set(op.key,C.copy(op.value));else ownWrites.delete(op.key);}
+      if(strict){
+        try{await applyRemote(confirmed);}catch(e){throw Error('Vínculo confirmado en la nube. Falló la actualización local. No reenvíes. '+e.message);}
+        return true;
+      }
       await applyRemote(confirmed);
     }catch(err){
+      if(strict)throw err;
       lastError=String(err?.message||err);
       console.error('[Catalogo protegido R1] Cambio no confirmado',err);
       if(err?.ldhLocalQuota){active=false;window.__LDH_CFG_CATALOG_R1_VERIFIED=false;}
@@ -10755,10 +10764,12 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     if(!same(actual,target)||!same(C.pick(currentCatalog(),target.name),target))throw Error('El concepto ha cambiado. Recarga el catálogo en Fusion.');
     const key=C.norm(target.name);
     const value={...actual,driveLocalV1:next.driveLocalV1,fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1,_ldhUpdatedAtMs:next._ldhUpdatedAtMs};
-    await writeOps([{type:'upsert',key,value,expected:actual,expectedTomb:Number(remote.conceptTombstones[key]||0)}],true);
-    const verified=await readCanonical();
-    if(!verified||!same(C.pick(verified,target.name),value))throw Error('Vinculación sin confirmar. Comprueba el catálogo.');
-    await applyRemote(verified);
+    try{
+      await writeOps([{type:'upsert',key,value,expected:actual,expectedTomb:Number(remote.conceptTombstones[key]||0)}],true);
+    }catch(e){
+      if(e.message?.startsWith('Vínculo confirmado'))throw e;
+      throw Error('LDH no pudo confirmar «'+target.name+'». '+(e.code?e.code+' · ':'')+e.message);
+    }
   },verify,activate,recoverMissing,deleteStandard,setEskalaReference,isVerified:()=>active,count:()=>lastCloudCount,cloudCopy:()=>latest?C.copy(latest):null};
   ensurePanel();
   }
