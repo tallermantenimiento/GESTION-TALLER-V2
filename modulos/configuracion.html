@@ -142,7 +142,30 @@
         if(JSON.stringify(parts).length>300000)throw Error('El concepto supera el límite de seguridad de esta importación. Divide el conjunto en varios conceptos.');
         return {name,parts};
     }
-    function loadDraft(payload) {
+    // Choice for simple Fusion recipes. Compound recipes stay in the existing
+    // variable editor: converting them to a standard would lose model selection.
+    function chooseFusionMode(){
+        return new Promise(resolve=>{
+            const dlg=document.createElement('dialog');
+            dlg.style.cssText='max-width:min(550px,92vw);width:100%;padding:20px;border-radius:12px;border:1px solid #527599;background:#101d31;color:#f1f5f9';
+            const title=document.createElement('h3');title.textContent='¿Cómo guardar el concepto de Fusion?';
+            const explanation=document.createElement('p');explanation.textContent='Elige la modalidad del editor. Revisarás los materiales antes de guardar.';
+            const options=document.createElement('div');options.style.cssText='display:flex;flex-direction:column;gap:10px';
+            for(const [value,text] of [['standard','Concepto estándar'],['variable','Concepto variable / a medida'],['','Cancelar']]){
+                const b=document.createElement('button');b.type='button';b.className=value?'btn btn-primary':'btn btn-ghost';b.textContent=text;b.onclick=()=>dlg.close(value);options.append(b);
+            }
+            dlg.append(title,explanation,options);
+            dlg.addEventListener('close',()=>{const value=dlg.returnValue;dlg.remove();resolve(value);},{once:true});
+            document.body.append(dlg);dlg.showModal();
+        });
+    }
+    async function importFusionDraft(payload){
+        if(payload?.fusionCompoundV1===true)return loadDraft(payload);
+        if(payload?.format!=='ldh_concepts_v2'||!Array.isArray(payload.concepts)||payload.concepts.length!==1)return loadDraft(payload);
+        const mode=await chooseFusionMode();if(!mode)return false;
+        return loadDraft(payload,mode);
+    }
+    function loadDraft(payload, mode='standard') {
         if(payload?.fusionCompoundV1===true){
             const validated=validateCompoundFusion(payload);
             if(!window.LDH_VariableConceptConfigV2?.loadFusionDraft)throw Error('El editor variable aún no está listo. Vuelve a importar el JSON.');
@@ -174,6 +197,31 @@
                 const id = Object.hasOwn(links, material) ? links[material] : '';
                 rows.push({table, material, quantity: match[2], id: typeof id === 'string' ? id : ''});
             }
+        }
+
+        if(mode==='variable'){
+            if(!window.LDH_VariableConceptConfigV2?.loadFusionSimpleDraft)throw Error('Editor variable no disponible.');
+            const recipe={name,vars:['cantidad'],lines:[],units:[],stockLinks:{lines:{},units:{}},fusionSimpleImportV1:true};
+            for(const r of rows){
+                const k=r.table==='cfgTblLines'?'lines':'units';
+                if(['__proto__','constructor','prototype'].includes(r.material))throw Error('Material no válido.');
+                recipe[k].push(r.material+'='+r.quantity+'*cantidad');
+                if(r.id)recipe.stockLinks[k][r.material]=r.id;
+            }
+            if(recipe.lines.length&&(concept.fusionCutsRequiredV1||concept.commercialBarMmV1===6000||concept.cutsV1)){
+                recipe.fusionCutsRequiredV1=true;recipe.commercialBarMmV1=6000;recipe.cutsV1={};
+                for(const r of rows.filter(r=>r.table==='cfgTblLines')){
+                    if(Object.hasOwn(recipe.cutsV1,r.material))throw Error('Material repetido en el despiece: '+r.material);
+                    const cuts=Object.hasOwn(concept.cutsV1||{},r.material)?concept.cutsV1[r.material]:null;
+                    if(!Array.isArray(cuts)||!cuts.length||cuts.length>2000||cuts.some(c=>!c||!Number.isFinite(c.mm)||c.mm<=0||!Number.isSafeInteger(c.qty)||c.qty<1)||Math.abs(cuts.reduce((n,c)=>n+c.mm*c.qty,0)-Number(r.quantity))>.005)throw Error('Despiece incompleto o no coincide con los mm: '+r.material);
+                    recipe.cutsV1[r.material]=cuts.map(c=>({mm:c.mm,qty:c.qty}));
+                }
+                const geometry=window.LDHValidateCutGeometryV1(recipe,concept.cutGeometryV1||{});
+                if(Object.keys(geometry).length)recipe.cutGeometryV1=geometry;
+                const preview=validateAssemblyPreview(concept.assemblyPreviewV1,geometry,recipe.cutsV1);
+                if(preview)recipe.assemblyPreviewV1=preview;
+            }
+            return window.LDH_VariableConceptConfigV2.loadFusionSimpleDraft({name,recipe});
         }
 
         const select = document.getElementById('cfgListSel');
@@ -249,12 +297,16 @@
             clearStatus();
         });
 
+        window.addEventListener('ldh:variable-concept-saved',e=>{
+            if(e.detail?.fusionTransfer===true)discardTransfer();
+        });
+
         const showError = error => { status.textContent = error.message; const v=document.getElementById('ldhVcStatus');if(v){v.textContent=error.message;v.className='ldh-vc-status warn';} };
         document.getElementById('cfgFusionDraftFile').addEventListener('change', async event => {
             const input = event.target;
             const file = input.files[0];
             if (!file) return;
-            try { loadDraft(JSON.parse(await file.text())); }
+            try { await importFusionDraft(JSON.parse(await file.text())); }
             catch (error) { showError(error); }
             finally { input.value = ''; }
         });
@@ -266,7 +318,7 @@
             try {
                 const payload=await decodeFusionPayload(current.encoded);
                 if(transfer!==current)return;
-                if (!loadDraft(payload)) discardTransfer();
+                if (!await importFusionDraft(payload)) discardTransfer();
             } catch (error) {
                 discardTransfer();
                 showError(error);
@@ -9740,10 +9792,13 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
     const tb=document.querySelector(`#${prefix}Units tbody`);if(tb&&!Array.from(tb.querySelectorAll('tr')).some(tr=>isPaintMaterialName(tr.querySelector('[data-role="name"]')?.value,tr.querySelector('[data-role="var"]')?.value))){tb.insertAdjacentHTML('beforeend',rowHtml('unit',{name:'Pintura',qty:0,varName:'color'},false));}
   }
   function preserveFusionRecipe(previous,next){
-    if(!previous?.fusionOriginIdV1)return next;
-    next.fusionOriginIdV1=String(previous.fusionOriginIdV1);
-    if(previous.fusionCatalogV1===true)next.fusionCatalogV1=true;
-    else next.fusionInitialQuantityV1=Math.max(1,Math.round(Number(previous.fusionInitialQuantityV1)||1));
+    if(!previous?.fusionOriginIdV1&&!previous?.fusionSimpleImportV1)return next;
+    if(previous.fusionSimpleImportV1===true)next.fusionSimpleImportV1=true;
+    if(previous.fusionOriginIdV1){
+      next.fusionOriginIdV1=String(previous.fusionOriginIdV1);
+      if(previous.fusionCatalogV1===true)next.fusionCatalogV1=true;
+      else next.fusionInitialQuantityV1=Math.max(1,Math.round(Number(previous.fusionInitialQuantityV1)||1));
+    }
     if(previous.fusionCutsRequiredV1){
       next.fusionCutsRequiredV1=true;next.commercialBarMmV1=6000;
       const canonical=r=>JSON.stringify([(r.lines||[]).map(x=>{const p=parseFormula(x);return [p.name,Number(p.qty),p.varName];}).sort(),Object.entries(r.stockLinks?.lines||{}).sort()]);
@@ -9756,6 +9811,15 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
   function cleanRecipe(r,name){
     r=r||DEFAULT_RECIPE(name);
     return preserveFusionRecipe(r,{name,vars:parseVars((r.vars||[]).join(',')),lines:Array.isArray(r.lines)?r.lines.map(String):[],units:Array.isArray(r.units)?r.units.map(String):[],paintUnits:Array.isArray(r.paintUnits)?r.paintUnits.map(String):[],paintCalculationV1:r.paintCalculationV1&&typeof r.paintCalculationV1==='object'?clone(r.paintCalculationV1):null,stockLinks:{lines:{...(r.stockLinks?.lines||{})},units:{...(r.stockLinks?.units||{})}}});
+  }
+  function loadFusionSimpleDraft(data){
+    if(!document.getElementById('ldhVariableConceptPanel'))throw Error('Editor variable no disponible.');
+    if(draft?.name&&!confirm('¿Abrir un nuevo borrador de Fusion? Los cambios no guardados del editor variable se perderán.'))return false;
+    const d=newDraft();d.type='simple';d.name=data.name;d.recipe=clone(data.recipe);d.parts=[];
+    let suffix=2;while(variableNameExists(d.name,d.id)||standardNameExists(d.name))d.name=data.name+' ('+(suffix++)+')';
+    d.recipe.name=d.name;draft=d;currentPart=0;showMode('variable');renderDraft();
+    status('Fusion: receta simple importada. Revisa los materiales y pulsa Guardar diseño.','warn');
+    return true;
   }
   function loadFusionDraft(data){
     if(!document.getElementById('ldhVariableConceptPanel'))throw Error('Editor variable no disponible.');
@@ -9841,7 +9905,7 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
   function selectPart(i){captureCurrent();ensureParts(draft);currentPart=Math.max(0,Math.min(Number(i)||0,draft.parts.length-1));renderDraft();}
   function addPart(){captureCurrent();ensureParts(draft);draft.parts.push({id:uid('vp_'),name:`Partida ${String.fromCharCode(65+draft.parts.length)}`,recipe:DEFAULT_RECIPE('')});currentPart=draft.parts.length-1;renderDraft();}
   function removeRow(btn){btn?.closest('tr')?.remove();}
-  function duplicate(){captureCurrent();if(!draft)return;const copy=clone(draft);copy.id=uid('vc_');copy.name=(copy.name||'Concepto variable')+' · copia';copy.archived=true;copy.designStatus='pending';copy.designArchivedByUserV1=false;copy.createdAtMs=now();copy.updatedAtMs=now();copy._ldhUpdatedAtMs=now();(copy.parts||[]).forEach(p=>{p.id=uid('vp_');delete p.quantity;});draft=copy;currentPart=0;renderDraft();status('Copia en diseño pendiente: guardar diseño o finalizarlo después de revisarlo.','warn');}
+  function duplicate(){captureCurrent();if(!draft)return;const copy=clone(draft);delete copy.eskalaModelV1;copy.id=uid('vc_');copy.name=(copy.name||'Concepto variable')+' · copia';copy.archived=true;copy.designStatus='pending';copy.designArchivedByUserV1=false;copy.createdAtMs=now();copy.updatedAtMs=now();copy._ldhUpdatedAtMs=now();(copy.parts||[]).forEach(p=>{p.id=uid('vp_');delete p.quantity;});draft=copy;currentPart=0;renderDraft();status('Copia en diseño pendiente: guardar diseño o finalizarlo después de revisarlo.','warn');}
   function toggleArchive(){
     captureCurrent();const stored=all().find(v=>v.id===draft?.id);
     if(!stored){alert('Guarda primero el concepto variable.');return;}
@@ -9881,6 +9945,7 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
     const originalManualArchive=manuallyArchived(draft);
     if(draft.type==='simple'){
       draft.recipe=cleanRecipe(draft.recipe,name);
+      if(draft.recipe.fusionSimpleImportV1&&draft.recipe.fusionCutsRequiredV1&&draft.recipe.lines.some(line=>!draft.recipe.cutsV1?.[parseFormula(line).name]?.length))return alert('El despiece importado ha cambiado o está incompleto. Reimporta desde Fusion antes de guardar.');
       if(!(draft.recipe.lines.length||draft.recipe.units.length))return alert('Añade al menos un material, accesorio o pintura a la receta.');
       draft.parts=[];draft.designStatus='complete';
     }else{
@@ -9907,13 +9972,20 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
     // Agenda existente descarta archived=true. Protege las OT sin tocar Agenda.
     draft.archived=draft.designStatus==='pending'||originalManualArchive;
     draft.updatedAtMs=draft._ldhUpdatedAtMs=now();
-    const arr=all(),idx=arr.findIndex(v=>v.id===draft.id),saved=clone(draft);
+    const arr=all(),idx=arr.findIndex(v=>v.id===draft.id);
+    // The link is managed independently of recipe edits. Never overwrite a
+    // link changed on the saved record with an older draft or duplicated model.
+    if(idx>=0){
+      if(arr[idx].eskalaModelV1)draft.eskalaModelV1=clone(arr[idx].eskalaModelV1);
+      else delete draft.eskalaModelV1;
+    }
+    const saved=clone(draft);
     if(idx>=0)arr[idx]=saved;else arr.push(saved);
     const storedOk=App.saveData();if(storedOk===false){status('Guardado no confirmado. Conserva el JSON de Fusion y revisa el almacenamiento antes de continuar.','warn');return;}draft=clone(saved);renderDraft();
     if(draft.designStatus==='pending')status('Diseño pendiente guardado. Podrás continuar después; NO aparece para nuevas OT en Agenda.','warn');
     else if(draft.archived)status('Diseño completo guardado y archivado. Actívalo para ofrecerlo en Agenda.','ok');
     else status('Diseño completo guardado. Ya puede utilizarse en nuevas OT de Agenda.','ok');
-    try{window.dispatchEvent(new CustomEvent('ldh:variable-concept-saved',{detail:{id:saved.id,name:saved.name,type:saved.type,designStatus:saved.designStatus,archived:saved.archived}}));}catch(_){ }
+    try{window.dispatchEvent(new CustomEvent('ldh:variable-concept-saved',{detail:{id:saved.id,name:saved.name,type:saved.type,designStatus:saved.designStatus,archived:saved.archived,fusionTransfer:saved.recipe?.fusionSimpleImportV1===true||saved.parts?.some(p=>!!p.recipe?.fusionOriginIdV1)}}));}catch(_){ }
   }
   function wrapExportImport(){
     if(App.__ldhVariableExportImportV1)return;App.__ldhVariableExportImportV1=true;
@@ -9921,7 +9993,21 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
     App.importConceptsJson=function(ev){try{const file=ev?.target?.files?.[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{try{const parsed=JSON.parse(String(reader.result||'{}'));let standard=Array.isArray(parsed)?parsed:(Array.isArray(parsed?.concepts)?parsed.concepts:(Array.isArray(parsed?.state?.concepts)?parsed.state.concepts:(Array.isArray(parsed?.ldh_db?.concepts)?parsed.ldh_db.concepts:[])));let vars=Array.isArray(parsed?.variableConceptsV1)?parsed.variableConceptsV1:(Array.isArray(parsed?.state?.variableConceptsV1)?parsed.state.variableConceptsV1:(Array.isArray(parsed?.ldh_db?.variableConceptsV1)?parsed.ldh_db.variableConceptsV1:[]));if(!standard.length&&!vars.length)return alert('❌ El JSON no contiene conceptos estándar ni variables.');if(!Array.isArray(this.state.concepts))this.state.concepts=[];const byName=new Map(this.state.concepts.map(c=>[norm(c?.name),c]));standard.filter(c=>c&&String(c.name||'').trim()).forEach(c=>byName.set(norm(c.name),c));this.state.concepts=Array.from(byName.values());if(!Array.isArray(this.state.variableConceptsV1))this.state.variableConceptsV1=[];const byId=new Map(this.state.variableConceptsV1.map(v=>[String(v.id||'name:'+norm(v.name)),v]));vars.filter(v=>v&&String(v.name||'').trim()).forEach(v=>{const k=String(v.id||'name:'+norm(v.name));byId.set(k,v);});this.state.variableConceptsV1=Array.from(byId.values());this.saveData();this.refreshConceptSelects();renderList();alert(`✅ Importación OK. Estándar: ${standard.length}. Variables: ${vars.length}.`);}catch(e){console.error(e);alert('❌ Error leyendo JSON: '+(e?.message||e));}finally{try{ev.target.value='';}catch(_){}}};reader.readAsText(file,'UTF-8');}catch(e){console.error(e);alert('❌ Error importando: '+(e?.message||e));}};
   }
   function boot(){if(!window.App||!App.state){setTimeout(boot,80);return;}ensureState();buildPanel();wrapExportImport();draft=newDraft();renderDraft();if(location.hash==='#variable')showMode('variable');consumeVariablePaintReturn();const slot=document.createElement('div');slot.className='ldh-ai-reserved-slot';slot.setAttribute('aria-hidden','true');document.body.appendChild(slot);}
-  window.LDH_VariableConceptConfigV2={addRow,addPaint,removeRow,selectPart,addPart,showMode,sendPaint,designState,recipeReady,loadFusionDraft};
+  function setEskalaReference(target,ref){
+    if(!window.LDH_CFG_CATALOG_PROTECTED_R1?.isVerified()||!window.__FIREBASE__?.auth?.currentUser)throw Error('Catálogo no verificado.');
+    if(!draft||draft.id!==target.id||window.LDHConceptDeletionsV1.isDeleted(target.id))throw Error('Concepto variable no disponible.');
+    const list=all(),idx=list.findIndex(v=>v.id===target.id);
+    if(idx<0||!window.LDHConceptEskalaR1.sameRecord(list[idx],target))throw Error('El concepto cambió. Vuelve a seleccionarlo.');
+    const next=window.LDHConceptEskalaR1.updateReference(list[idx],ref,Date.now(),true);
+    list[idx]=next;
+    const ok=App.saveData();
+    const stored=JSON.parse(localStorage.getItem('ldh_db')||'null')?.variableConceptsV1?.find(v=>v.id===target.id);
+    if(ok===false||!window.LDHConceptEskalaR1.sameRecord(stored,next))throw Error('Guardado local no confirmado. Comprueba el almacenamiento y la sincronización de LDH.');
+    if(next.eskalaModelV1)draft.eskalaModelV1=clone(next.eskalaModelV1);else delete draft.eskalaModelV1;
+    draft._ldhUpdatedAtMs=next._ldhUpdatedAtMs;draft.updatedAtMs=next.updatedAtMs;
+    return true;
+  }
+  window.LDH_VariableConceptConfigV2={addRow,addPaint,removeRow,selectPart,addPart,showMode,sendPaint,designState,recipeReady,loadFusionDraft,loadFusionSimpleDraft,setEskalaReference};
   window.LDH_VariableConceptConfigV1=window.LDH_VariableConceptConfigV2;
   window.LDH_VARIABLE_CONCEPT_CONFIG_V2='PARTIDAS-SIN-CANTIDAD-FIJA-Y-CALCULO-PINTURA-20261002';
   window.LDH_VARIABLE_DESIGN_V3='GUARDAR-DISENO-PENDIENTE-Y-FINALIZAR-PARA-OT-20261107';
@@ -10559,7 +10645,22 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     if(user){status('Sesión confirmada. Comprobando catálogo protegido…');verify();}
     else status('Inicia sesión para verificar el catálogo. Los datos locales no se modifican.','warn');
   });
-  window.LDH_CFG_CATALOG_PROTECTED_R1={verify,activate,recoverMissing,deleteStandard,isVerified:()=>active,count:()=>lastCloudCount,cloudCopy:()=>latest?C.copy(latest):null};
+  async function setEskalaReference(target,ref){
+    if(!active||!user)throw Error('Catálogo remoto no verificado.');
+    await opsChain;
+    const local=C.pick(currentCatalog(),target.name);
+    if(!window.LDHConceptEskalaR1.sameRecord(local,target))throw Error('El concepto cambió. Vuelve a seleccionarlo.');
+    const remote=await readCanonical(),actual=C.pick(remote,target.name);
+    if(!remote||!window.LDHConceptEskalaR1.sameRecord(actual,target))throw Error('El concepto no coincide con la nube. Comprueba la sincronización antes de vincular.');
+    const key=C.norm(target.name);
+    const value=window.LDHConceptEskalaR1.updateReference(actual,ref);
+    await writeOps([{type:'upsert',key,value,expected:actual,expectedTomb:Number(remote.conceptTombstones[key]||0)}]);
+    const verified=await readCanonical(),entry=C.pick(verified,target.name);
+    if(!window.LDHConceptEskalaR1.sameRecord(entry,value))throw Error('La nube no ha confirmado el vínculo. No se modifica la receta.');
+    await applyRemote(verified);
+    return true;
+  }
+  window.LDH_CFG_CATALOG_PROTECTED_R1={verify,activate,recoverMissing,deleteStandard,setEskalaReference,isVerified:()=>active,count:()=>lastCloudCount,cloudCopy:()=>latest?C.copy(latest):null};
   ensurePanel();
   }
 }
@@ -10596,5 +10697,6 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
 })();
 </script>
 
+<script type="module" src="ldh-concept-eskala.mjs?v=20261217-1"></script>
 </body></html>
 
