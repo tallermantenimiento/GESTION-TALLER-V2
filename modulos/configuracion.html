@@ -10945,6 +10945,9 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
   const checkDrive=document.createElement('button');
   checkDrive.type='button';checkDrive.className='btn btn-ghost';checkDrive.textContent='Comprobar 3D en nube';
   document.getElementById('btnSaveCfg')?.after(checkDrive);
+  const reviewDrive=document.createElement('button');reviewDrive.type='button';reviewDrive.className='btn btn-ghost';reviewDrive.textContent='Revisar lotes Drive';
+  checkDrive.after(reviewDrive);
+  reviewDrive.onclick=async()=>{reviewDrive.disabled=true;try{await showDriveReview();}catch(e){alert('No se pudo abrir la revisión. No se ha eliminado nada. '+e.message);}finally{reviewDrive.disabled=false;}};
   checkDrive.onclick=async()=>{
     const name=document.getElementById('cfgListSel')?.value;
     if(!name)return alert('Selecciona un concepto estándar guardado.');
@@ -10959,6 +10962,147 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }catch(e){alert('Consulta sin confirmar. '+e.message);}
     finally{checkDrive.disabled=false;}
   };
+  // R130: diagnóstico de lotes sustituidos. Sin escritura en Firestore ni en Drive.
+  const DRIVE_REVIEW_DB='LDH_DRIVE_REVIEW_R130';
+  let driveReviewDB;
+  function openDriveReview(){
+    if(driveReviewDB)return driveReviewDB;
+    driveReviewDB=new Promise((resolve,reject)=>{
+      if(!window.indexedDB){reject(Error('IndexedDB no disponible.'));return;}
+      const r=indexedDB.open(DRIVE_REVIEW_DB,1);
+      r.onupgradeneeded=()=>r.result.createObjectStore('replacements',{keyPath:'key'});
+      r.onsuccess=()=>resolve(r.result);
+      r.onerror=()=>reject(r.error);
+      r.onblocked=()=>reject(Error('Registro de lotes bloqueado.'));
+    }).catch(e=>{driveReviewDB=null;throw e;});
+    return driveReviewDB;
+  }
+  async function driveReviewRecords(){
+    const db=await openDriveReview();
+    return new Promise((resolve,reject)=>{
+      const r=db.transaction('replacements','readonly').objectStore('replacements').getAll();
+      r.onsuccess=()=>resolve(r.result.sort((a,b)=>b.at-a.at));
+      r.onerror=()=>reject(r.error);
+    });
+  }
+  async function rememberDriveReplacement(before,after){
+    if(!before?.driveLocalV1||!after?.driveLocalV1)return;
+    const oldRef=window.LDHDriveLocalV1.normalize(before.driveLocalV1),newRef=window.LDHDriveLocalV1.normalize(after.driveLocalV1);
+    if(oldRef.folder===newRef.folder)return;
+    const entry={key:oldRef.folder+'|'+newRef.folder+'|'+C.norm(after.name),name:after.name,at:Date.now(),stamp:C.time(after),oldRef,newRef};
+    const db=await openDriveReview();
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction('replacements','readwrite');
+      tx.objectStore('replacements').put(entry);
+      tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Registro cancelado.'));
+    });
+  }
+  async function readDriveReviewBackup(){
+    const snap=await getDocFromServer(BACKUP);
+    if(!snap.exists())throw Error('Respaldo general no disponible.');
+    const m=snap.data(),n=Number(m.totalChunks);
+    if(!m.revision||!Number.isSafeInteger(n)||n<1||n>40)throw Error('Respaldo general no verificable.');
+    const chunks=await Promise.all(Array.from({length:n},(_,i)=>getDocFromServer(doc(FB.db,'backups','backup_main','chunks',String(i)))));
+    if(chunks.some((s,i)=>!s.exists()||s.data().revision!==m.revision||typeof s.data().part!=='string'||s.data().i!==i))throw Error('Respaldo en actualización o incompleto.');
+    const text=chunks.map(s=>s.data().part).join('');
+    const again=await getDocFromServer(BACKUP);
+    if(!again.exists()||again.data().revision!==m.revision)throw Error('El respaldo cambió durante la comprobación.');
+    const all=JSON.parse(text),db=typeof all.ldh_db==='string'?JSON.parse(all.ldh_db):all.ldh_db;
+    if(!db||!Array.isArray(db.concepts)||!Array.isArray(db.variableConceptsV1))throw Error('No se pudieron comprobar ambos catálogos del respaldo.');
+    return {revision:m.revision,text,db};
+  }
+  function driveReviewDecision(entry,protectedRaw,backup,localState,localCopies){
+    const same=window.LDHConceptEskalaR1.sameRecord,folder=entry.oldRef.folder;
+    if(!Array.isArray(protectedRaw?.concepts)||!Array.isArray(backup?.db?.concepts)||!Array.isArray(backup?.db?.variableConceptsV1)||
+       !Array.isArray(localState?.concepts)||!Array.isArray(localState?.variableConceptsV1))return 'No se pudieron comprobar todos los catálogos.';
+    const target=protectedRaw.concepts.filter(c=>C.norm(c?.name)===C.norm(entry.name));
+    if(target.length!==1||C.time(target[0])<entry.stamp||!same(target[0].driveLocalV1,entry.newRef))
+      return 'El concepto ya no apunta al nuevo lote confirmado.';
+    const backed=backup.db.concepts.filter(c=>C.norm(c?.name)===C.norm(entry.name));
+    if(backed.length!==1||!same(backed[0].driveLocalV1,entry.newRef))return 'El respaldo general aún no confirma el nuevo lote.';
+    const local=localState.concepts.filter(c=>C.norm(c?.name)===C.norm(entry.name));
+    if(local.length!==1||!same(local[0].driveLocalV1,entry.newRef))return 'El concepto local no coincide con la nube.';
+    if(JSON.stringify(protectedRaw).includes(folder))return 'El catálogo protegido todavía contiene una referencia al lote anterior.';
+    if(backup.text.includes(folder))return 'El respaldo general todavía contiene una referencia al lote anterior (espera a la sincronización).';
+    if(JSON.stringify(localState).includes(folder)||localCopies.some(t=>t.includes(folder)))return 'Este equipo todavía contiene una referencia al lote anterior.';
+    return '';
+  }
+  async function checkDriveReplacement(entry){
+    if(!active||!user)throw Error('Catálogo o sesión sin verificar.');
+    const uid=user.uid;
+    const first=await getDocFromServer(REF);
+    if(!first.exists())throw Error('Catálogo protegido no disponible.');
+    const backup=await readDriveReviewBackup();
+    const [last,meta]=await Promise.all([getDocFromServer(REF),getDocFromServer(BACKUP)]);
+    if(!last.exists()||!meta.exists()||meta.data().revision!==backup.revision||
+       JSON.stringify(last.data().concepts)!==JSON.stringify(first.data().concepts)||
+       user?.uid!==uid||!active)throw Error('Los datos cambiaron durante la comprobación. Reintenta.');
+    const copies=[];
+    for(const store of [localStorage,sessionStorage]){
+      for(const key of ['ldh_db','LDH_VARIABLE_CONCEPTS_PROTECTED_V9','LDH_VARIABLE_CONCEPTS_PROTECTED_V1','LDH_CONCEPT_DRAFT_V1']){
+        const v=store.getItem(key);if(v)copies.push(v);
+      }
+    }
+    const draft=window.LDH_VariableConceptConfigV2?.getDriveLocalDraft();
+    if(draft)copies.push(JSON.stringify(draft));
+    return driveReviewDecision(entry,last.data(),backup,App.state,copies);
+  }
+  async function verifyDriveReviewLocal(entry){
+    if(typeof window.showDirectoryPicker!=='function')throw Error('Abre LDH en Chrome o Edge de este PC.');
+    const root=await window.showDirectoryPicker({mode:'read'});
+    if(root.name!=='LDH_ESKALA')throw Error('Selecciona exactamente la carpeta LDH_ESKALA.');
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    for(const ref of [entry.oldRef,entry.newRef]){
+      const folder=await root.getDirectoryHandle(ref.folder);
+      const expected=new Set(['REFERENCIA_LDH.json',...ref.assets.map(a=>a.file)]);
+      for await(const [name,handle] of folder.entries()){
+        if(handle.kind!=='file'||!expected.delete(name))throw Error('El lote contiene archivos o carpetas no registrados: '+name);
+      }
+      if(expected.size)throw Error('El lote está incompleto.');
+      const marker=await (await folder.getFileHandle('REFERENCIA_LDH.json')).getFile();
+      if(marker.size>100000||!same(window.LDHDriveLocalV1.normalize(JSON.parse(await marker.text())),ref))throw Error('La referencia del lote no coincide.');
+      for(const asset of ref.assets){
+        const f=await (await folder.getFileHandle(asset.file)).getFile();
+        if(f.size!==asset.size)throw Error('Tamaño incorrecto: '+asset.name);
+        const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await f.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
+        if(hash!==asset.sha256)throw Error('Archivo distinto o incompleto: '+asset.name);
+      }
+    }
+  }
+  async function showDriveReview(){
+    const rows=await driveReviewRecords();
+    const dlg=document.createElement('dialog');dlg.style.cssText='max-width:min(760px,94vw);width:100%;padding:20px;border-radius:12px;border:1px solid #527599;background:#101d31;color:#f1f5f9;overflow:auto;max-height:85vh';
+    const add=(tag,text,parent=dlg)=>{const e=document.createElement(tag);e.textContent=text;parent.append(e);return e;};
+    add('h3','Revisión segura de lotes Drive');
+    add('p','Solo aparecen sustituciones confirmadas desde esta versión en este navegador. No se elimina ni se modifica ningún archivo.');
+    if(!rows.length)add('p','Todavía no hay lotes sustituidos registrados.');
+    const sel=document.createElement('select');sel.style.cssText='width:100%;margin:12px 0';dlg.append(sel);
+    for(const row of rows){const o=add('option',row.name+' · '+new Date(row.at).toLocaleString('es-ES'),sel);o.value=row.key;}
+    const summary=add('p','');summary.style.cssText='overflow-wrap:anywhere;white-space:pre-wrap';
+    const status=add('p','');status.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';
+    const act=(label,fn)=>{const b=add('button',label);b.type='button';b.className='btn btn-ghost';b.style.margin='5px';b.onclick=fn;return b;};
+    const current=()=>rows.find(r=>r.key===sel.value);
+    const check=act('Comprobar lotes y referencias',async()=>{
+      const entry=current();if(!entry)return;
+      check.disabled=true;sel.disabled=true;status.textContent='Comprobando archivos de Drive (solo lectura)…';
+      try{
+        await verifyDriveReviewLocal(entry);
+        status.textContent='Archivos locales íntegros. Consultando catálogos en Firestore…';
+        const reason=await checkDriveReplacement(entry);
+        status.textContent=reason?'CONSERVAR · '+reason:'SIN REFERENCIAS DETECTADAS en los datos consultados. Archivos comprobados en este PC. Antes de retirar, abre Google Drive web, confirma que el lote nuevo y sus archivos están subidos y que no hay otros equipos pendientes de sincronizar. Repite esta comprobación justo antes de mover el lote anterior a la papelera.';
+      }catch(e){status.textContent='CONSERVAR · '+String(e?.message||e);}
+      finally{check.disabled=false;sel.disabled=false;}
+    });
+    const copy=act('Copiar nombre del lote anterior',async()=>{const r=current();if(r)try{await navigator.clipboard.writeText(r.oldRef.folder);}catch(e){alert('Copia manualmente el nombre mostrado.');}});
+    const web=add('a','Abrir Google Drive web');web.href='https://drive.google.com/drive/my-drive';web.target='_blank';web.rel='noopener noreferrer';web.className='btn btn-ghost';
+    act('Cerrar',()=>dlg.close());
+    function render(){
+      const r=current();status.textContent='';
+      summary.textContent=r?'Anterior: '+r.oldRef.folder+'\nNuevo: '+r.newRef.folder+'\nEspacio del lote anterior: '+(r.oldRef.assets.reduce((n,a)=>n+a.size,0)/1048576).toFixed(2)+' MiB\nArchivos nuevos: '+r.newRef.assets.map(a=>a.name+' ('+(a.size/1048576).toFixed(2)+' MiB)').join(' · '):'';
+      check.disabled=copy.disabled=!r;
+    }
+    sel.onchange=render;render();dlg.addEventListener('close',()=>dlg.remove(),{once:true});document.body.append(dlg);dlg.showModal();
+  }
   async function saveFusionDraftExisting(target,next){
     await opsChain;
     const same=window.LDHConceptEskalaR1.sameRecord;
@@ -10975,6 +11119,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     const {raw,record}=await runTransaction(FB.db,tx=>serverRecord(tx,target.name));
     if(!same(record,confirmed))throw Error('El concepto no coincide con lo confirmado. Revisa el catálogo antes de reenviar.');
     try{await applyRemote(C.cat(raw));}catch(e){throw Error('Actualización confirmada en nube. Falló la copia local. No reenvíes. '+e.message);}
+    rememberDriveReplacement(target,record).catch(e=>console.warn('[LDH lotes Drive] No registrado; el lote se conserva.',e));
   }
   // R129: alta atómica del concepto desde Fusion; nunca sustituye un homónimo.
   async function saveFusionDraftNew(draft){
@@ -11032,6 +11177,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
       if(!matches(record))throw Error('La referencia de Drive o el identificador de Fusion difieren tras el guardado. Usa Comprobar 3D en nube.');
       if(!same(record,expected))throw Error('Vínculo confirmado en nube. La ficha ha cambiado después. Revisa el concepto antes de continuar.');
       try{await applyRemote(C.cat(raw));}catch(e){throw Error('Vínculo confirmado en nube. Falló la actualización local. No reenvíes. '+e.message);}
+      rememberDriveReplacement(target,record).catch(e=>console.warn('[LDH lotes Drive] No registrado; el lote se conserva.',e));
     }catch(e){
       if(e.message?.startsWith('Vínculo confirmado'))throw e;
       throw Error('LDH no pudo confirmar «'+target.name+'». '+(e.code?e.code+' · ':'')+e.message);
