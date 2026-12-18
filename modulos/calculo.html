@@ -332,7 +332,7 @@ window.LDHFabricationMetricsV1=(()=>{
  const retain=(previous,next)=>{const m=read(previous);return m&&signature(previous)===signature(next)?bind(m,next):null;};
  return {signature,validate,bind,read,retain};
 })();
-/* LDH ESTIMADOR FABRICACION E1 — consulta local; coeficientes iniciales sin calibrar. */
+/* LDH ESTIMADOR FABRICACION E4 — preparación y montaje regulables, consulta local. */
 window.LDHFabricationEstimateV1=(()=>{
  const api=window.LDHFabricationMetricsV1;
  const num=x=>Number.isFinite(Number(x))&&Number(x)>0?Number(x):0;
@@ -398,8 +398,8 @@ window.LDHFabricationEstimateV1=(()=>{
    if(incomplete||!contacts&&predicted>q)c.unknown++;
    if(missing)c.unknown++;
    expectedCuts+=linePieces;
-   // Shared setup lives outside per-piece time. Series reduces repetitive assembly, bounded 22%.
-   const series=1-Math.min(.22,.075*Math.log2(Math.max(1,q)));
+   // La repetición ahorra un poco de manipulación/posicionamiento, no cordones ni repasos.
+   const handlingSeries=1-Math.min(.05,.02*Math.log2(Math.max(1,q)));
    // Section size is an effort proxy, not a weld-length measurement.
    let sectionSum=0,sectionQty=0;
    for(const groups of Object.values(r.cutGeometryV1||{}))for(const g of Array.isArray(groups)?groups:[]){
@@ -407,7 +407,7 @@ window.LDHFabricationEstimateV1=(()=>{
     if(size&&quantity){sectionSum+=size*quantity;sectionQty+=quantity;}
    }
    const sizeFactor=sectionQty?Math.max(.65,Math.min(2.5,Math.sqrt(sectionSum/sectionQty/40))):1;
-   seriesWork+=(predicted*1.6+joints*7.5*sizeFactor)*series;
+   seriesWork+=predicted*1.6*handlingSeries+joints*7.5*sizeFactor;
   }
   if(!validParts)return null;
   const fallbackCuts=Math.max(0,expectedCuts-c.cuts);
@@ -416,25 +416,38 @@ window.LDHFabricationEstimateV1=(()=>{
   if(!c.cuts)c.unknown++;
   const cut=c.cuts*.85+c.angled*.65+c.bars*1.25+c.stops*.9+c.angles*.75+c.setups*3;
   const assembly=seriesWork;
-  const factor=num(opts.factor)||1;
-  const minutes=(cut+assembly+Math.max(8,validParts*3))*factor;
+  // Preparación incluye los ajustes iniciales; cada unión mantiene todo su trabajo de montaje.
+  const prepFactor=num(opts.preparationFactor)||num(opts.factor)||1,assemblyFactor=num(opts.assemblyFactor)||num(opts.factor)||1;
+  const preparation=(cut+Math.max(8,validParts*3))*prepFactor;
+  const mounting=assembly*assemblyFactor;
+  const minutes=preparation+mounting;
   const workers=num(opts.workers)||1,day=num(opts.day)||7;
   const effective=day*(1+(workers-1)*.70);
   const uncertainty=c.unknown ? .35 : .20;
-  return {counts:c,hours:minutes/60,days:minutes/60/effective,low:minutes/60/effective*(1-uncertainty),high:minutes/60/effective*(1+uncertainty),cutHours:cut*factor/60,assemblyHours:assembly*factor/60,uncertain:!!c.unknown};
+  return {counts:c,hours:minutes/60,days:minutes/60/effective,low:minutes/60/effective*(1-uncertainty),high:minutes/60/effective*(1+uncertainty),preparationHours:preparation/60,cutHours:preparation/60,assemblyHours:mounting/60,uncertain:!!c.unknown};
  }
- // E3: el factor confirmado es independiente de los parámetros de consulta.
+ // E4: los dos factores confirmados son independientes de los ajustes temporales.
  const PREF='LDH_FAB_ESTIMATE_SETTINGS_V1',CACHE='LDH_FAB_CONFIRMED_FACTOR_V1';
- let settings={workers:1,day:7},confirmed={factor:1,revision:0},ready=false,busy=false,adapter=null,message='Conectando calibración compartida…';
+ let settings={workers:1,day:7},confirmed={preparationFactor:1,assemblyFactor:1,revision:0},ready=false,busy=false,adapter=null,message='Conectando calibración compartida…';
  const validFactor=x=>typeof x==='number'&&Number.isFinite(x)&&x>=.25&&x<=4&&Math.abs(x*20-Math.round(x*20))<1e-7;
- const validState=x=>x&&validFactor(x.factor)&&Number.isSafeInteger(x.revision)&&x.revision>=0;
- try{const x=JSON.parse(localStorage.getItem(PREF)||'null');if(x&&Number.isInteger(x.workers)&&x.workers>=1&&x.workers<=20&&x.day>=1&&x.day<=12)settings={workers:x.workers,day:x.day};const c=JSON.parse(localStorage.getItem(CACHE)||'null');if(validState(c))confirmed=c;}catch(_){}
- const listeners=new Map();
- function notify(reset=false){for(const f of listeners.values())f(reset);}
- function receive(state){
-  if(!validState(state)){unavailable('Factor compartido no válido. Guardado bloqueado.');return;}
-  const changed=state.revision!==confirmed.revision||state.factor!==confirmed.factor;
-  confirmed={factor:state.factor,revision:state.revision};ready=true;message='Factor confirmado compartido: ×'+fmt(confirmed.factor);
+ const factors=['preparationFactor','assemblyFactor'];
+ function normalizeState(x){
+  if(!x||!Number.isSafeInteger(x.revision)||x.revision<0)return null;
+  const both=Object.hasOwn(x,'preparationFactor')||Object.hasOwn(x,'assemblyFactor');
+  // No escribir al migrar: repartir el factor E3 a ambos hasta guardar explícitamente.
+  const p=both?x.preparationFactor:x.factor,m=both?x.assemblyFactor:x.factor;
+  return validFactor(p)&&validFactor(m)?{preparationFactor:p,assemblyFactor:m,revision:x.revision}:null;
+ }
+ try{const x=JSON.parse(localStorage.getItem(PREF)||'null');if(x&&Number.isInteger(x.workers)&&x.workers>=1&&x.workers<=20&&x.day>=1&&x.day<=12)settings={workers:x.workers,day:x.day};const c=normalizeState(JSON.parse(localStorage.getItem(CACHE)||'null'));if(c)confirmed=c;}catch(_){}
+ const listeners=new Map(),drafts=new Map();
+ function notify(reset=false){if(reset)drafts.clear();for(const f of listeners.values())f(reset);}
+ function receive(raw){
+  const state=normalizeState(raw);
+  if(!state){unavailable('Factores compartidos no válidos. Guardado bloqueado.');return;}
+  // Una confirmación anterior no puede sustituir una revisión más reciente recibida en directo.
+  if(ready&&state.revision<confirmed.revision)return;
+  const changed=state.revision!==confirmed.revision||factors.some(k=>state[k]!==confirmed[k]);
+  confirmed=state;ready=true;message='Base guardada · Preparación ×'+fmt(confirmed.preparationFactor)+' · Montaje ×'+fmt(confirmed.assemblyFactor);
   try{localStorage.setItem(CACHE,JSON.stringify(confirmed));}catch(_){}
   notify(changed);
  }
@@ -447,7 +460,7 @@ window.LDHFabricationEstimateV1=(()=>{
   if(!anchor)return;
   const id=anchor.id+'FabricationEstimateV1';let panel=document.getElementById(id);
   listeners.delete(id);
-  if(!enabled||!parts?.length){if(panel)panel.hidden=true;return;}
+  if(!enabled||!parts?.length){drafts.delete(id);if(panel)panel.hidden=true;return;}
   if(!panel){panel=document.createElement('details');panel.id=id;panel.className='card no-print';panel.style.cssText='margin:12px 0;padding:16px;border:1px solid #47749b';anchor.after(panel);}
   panel.hidden=false;
   const wasOpen=panel.open;panel.replaceChildren();
@@ -456,46 +469,51 @@ window.LDHFabricationEstimateV1=(()=>{
   const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin:12px 0';body.append(controls);
   const results=document.createElement('div');body.append(results);
   const fields={};
-  for(const [key,label,min,max,step] of [['workers','Operarios',1,20,1],['day','Horas efectivas/día',1,12,.5],['factor','Factor general del taller',.25,4,.05]]){
-   const wrap=document.createElement('label');wrap.textContent=label;wrap.style.cssText='display:grid;gap:4px;min-width:130px';const input=document.createElement('input');input.type='number';input.min=min;input.max=max;input.step=step;input.value=key==='factor'?confirmed.factor:settings[key];input.style.width='130px';fields[key]=input;
-   if(key==='factor'){
+  for(const [key,label,min,max,step] of [['workers','Operarios',1,20,1],['day','Horas efectivas/día',1,12,.5],['preparationFactor','Factor preparación',.25,4,.05],['assemblyFactor','Factor montaje',.25,4,.05]]){
+   const wrap=document.createElement('label');wrap.textContent=label;wrap.style.cssText='display:grid;gap:4px;min-width:130px';const input=document.createElement('input');input.type='number';input.min=min;input.max=max;input.step=step;input.value=factors.includes(key)?(drafts.get(id)?.[key]??confirmed[key]):settings[key];input.style.width='130px';fields[key]=input;
+   if(factors.includes(key)){
     const row=document.createElement('div');row.style.cssText='display:flex;gap:5px;align-items:center';wrap.append(row);
-    for(const delta of [-.05,.05]){const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=delta<0?'−':'+';b.addEventListener('click',()=>{if(busy)return;input.value=Math.max(.25,Math.min(4,Math.round((Number(input.value)||confirmed.factor)*20+delta*20)/20));refresh();});if(delta<0)row.append(b,input);else row.append(b);}
+    for(const delta of [-.05,.05]){const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=delta<0?'−':'+';b.addEventListener('click',()=>{if(busy)return;input.value=Math.max(.25,Math.min(4,Math.round((Number(input.value)||confirmed[key])*20+delta*20)/20));refresh();});if(delta<0)row.append(b,input);else row.append(b);}
    }else wrap.append(input);
-   controls.append(wrap);input.addEventListener('input',()=>refresh(key!=='factor'));
+   controls.append(wrap);input.addEventListener('input',()=>refresh(!factors.includes(key)));
   }
   const actions=document.createElement('div');actions.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin:8px 0';body.append(actions);
   const button=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=label;b.addEventListener('click',fn);actions.append(b);return b;};
-  const reset=button('Restablecer ×1',()=>{fields.factor.value=1;refresh();});
-  const cancel=button('Cancelar cambio',()=>{fields.factor.value=confirmed.factor;refresh();});
-  const save=button('Confirmar y guardar factor',async()=>{
-   const factor=Number(fields.factor.value),revision=confirmed.revision;
-   if(!ready||busy||!adapter||!validFactor(factor)||factor===confirmed.factor)return;
-   if(!window.confirm('¿Guardar ×'+fmt(factor)+' como factor general del taller para futuras consultas?')){fields.factor.value=confirmed.factor;refresh();return;}
+  const restore=()=>{for(const k of factors)fields[k].value=confirmed[k];drafts.delete(id);};
+  const reset=button('Restablecer ×1',()=>{for(const k of factors)fields[k].value=1;refresh();});
+  const cancel=button('Recuperar factores base',()=>{restore();refresh();});
+  const save=button('Guardar como factores base',async()=>{
+   const candidate=Object.fromEntries(factors.map(k=>[k,Number(fields[k].value)])),revision=confirmed.revision;
+   if(!ready||busy||!adapter||!factors.every(k=>validFactor(candidate[k]))||!factors.some(k=>candidate[k]!==confirmed[k]))return;
+   if(!window.confirm('¿Guardar como base compartida?\nPreparación ×'+fmt(candidate.preparationFactor)+'\nMontaje ×'+fmt(candidate.assemblyFactor)+'\nSe aplicarán a las futuras consultas.'))return;
    busy=true;notify();
-   try{const state=await adapter.save(factor,revision);receive(state);}
-   catch(e){unavailable('No se guardó el cambio. '+(e?.message||'Comprueba conexión y permisos.')+' Vuelve a abrir Cálculo para consultar el factor confirmado.');fields.factor.value=confirmed.factor;}
+   try{const state=await adapter.save(candidate,revision);receive(state);}
+   catch(e){restore();unavailable('No se guardó el cambio. '+(e?.message||'Comprueba conexión y permisos.')+' Vuelve a abrir Cálculo para consultar la base confirmada.');}
    finally{busy=false;notify();}
   });
   const status=document.createElement('p');status.className='muted';body.append(status);
   function refresh(savePrefs=false){
-   const factor=Number(fields.factor.value),dirty=factor!==confirmed.factor;
-   save.disabled=!ready||busy||!validFactor(factor)||!dirty;cancel.disabled=busy||!dirty;reset.disabled=busy;fields.factor.disabled=busy;
-   status.textContent=message+(dirty?' · Vista provisional, sin guardar.':'')+(busy?' · Guardando…':'');
-   if(Object.values(fields).some(x=>!x.checkValidity()||x.value==='')||!validFactor(factor)){summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';results.textContent='Introduce valores válidos.';return;}
+   const current=Object.fromEntries(factors.map(k=>[k,Number(fields[k].value)])),dirty=factors.some(k=>current[k]!==confirmed[k]);
+   const valid=factors.every(k=>validFactor(current[k]));
+   if(dirty&&valid)drafts.set(id,current);else if(!dirty)drafts.delete(id);
+   save.disabled=!ready||busy||!valid||!dirty;cancel.disabled=busy||!dirty;reset.disabled=busy;
+   for(const k of factors)fields[k].disabled=busy;
+   status.textContent=message+(dirty?' · Ajuste temporal sin guardar.':'')+(busy?' · Guardando…':'');
+   if(Object.values(fields).some(x=>!x.checkValidity()||x.value==='')||!valid){summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';results.textContent='Introduce valores válidos.';return;}
    settings={workers:Number(fields.workers.value),day:Number(fields.day.value)};
    if(savePrefs)try{localStorage.setItem(PREF,JSON.stringify(settings));}catch(_){}
-   const e=estimate(parts,rows,{...settings,factor});results.replaceChildren();
+   const e=estimate(parts,rows,{...settings,...current});results.replaceChildren();
    if(!e){summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';results.textContent='Sin datos suficientes de fabricación para una estimación.';return;}
    summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN · '+days(e.days);
    const headline=document.createElement('div');headline.style.cssText='font-size:28px;font-weight:800;color:#9bd5ff';headline.textContent=days(e.days)+' de trabajo';results.append(headline);
    const detail=document.createElement('p');detail.textContent=hours(e.hours)+' de mano de obra · intervalo orientativo: '+days(e.low)+' a '+days(e.high);results.append(detail);
+   const blocks=document.createElement('p');blocks.style.cssText='font-weight:700;color:#dbeafe';blocks.textContent='Preparación: '+hours(e.preparationHours)+' · Montaje: '+hours(e.assemblyHours);results.append(blocks);
    const metrics=document.createElement('p');metrics.textContent=[['piezas',e.counts.pieces],['uniones estimadas',e.counts.joints],['cortes',e.counts.cuts],['barras estimadas',e.counts.bars],['cambios de tope estimados',e.counts.stops],['cambios de ángulo detectados',e.counts.angles]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
    const note=document.createElement('p');note.className='muted';note.textContent=(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
   }
-  listeners.set(id,reset=>{if(reset)fields.factor.value=confirmed.factor;refresh();});refresh();panel.open=wasOpen;
+  listeners.set(id,reset=>{if(reset)restore();refresh();});refresh();panel.open=wasOpen;
  }
- return {estimate,mount,connect,receive,unavailable,hours,days};
+ return {estimate,mount,connect,receive,unavailable,hours,days,normalizeState};
 })();
 </script>
 </head>
@@ -3123,7 +3141,7 @@ window.LDHFabricationEstimateV1=(()=>{
   const {getFirestore,collection,query,where,getDocs}=await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js");
   const app=getApps().length?getApp():initializeApp(firebaseConfig);
   const db=getFirestore(app);
-  // E3: documento independiente; nunca escribe sin confirmación explícita de la calculadora.
+  // E4: documento independiente; nunca escribe sin confirmación explícita de la calculadora.
   (async()=>{
     const api=window.LDHFabricationEstimateV1;
     if(!api)return;
@@ -3132,15 +3150,16 @@ window.LDHFabricationEstimateV1=(()=>{
       const {getAuth,onAuthStateChanged}=await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js");
       const auth=getAuth(app),ref=doc(db,"backups","fabrication_estimator_settings_v1");
       let unsubscribe=null;
-      const decode=snap=>snap.exists()?{factor:snap.data().factor,revision:snap.data().revision}:{factor:1,revision:0};
-      api.connect({save:async(factor,revision)=>{
+      const decode=snap=>api.normalizeState(snap.exists()?snap.data():{factor:1,revision:0});
+      api.connect({save:async(factors,revision)=>{
         if(!auth.currentUser)throw Error("Inicia sesión en LDH.");
         return runTransaction(db,async tx=>{
           const previous=decode(await tx.get(ref));
-          if(previous.revision!==revision)throw Error("Otro equipo cambió el factor.");
-          if(!Number.isSafeInteger(previous.revision)||previous.revision<0||!Number.isFinite(previous.factor)||previous.factor<.25||previous.factor>4)throw Error("Factor compartido no válido.");
-          const state={factor,revision:revision+1};
-          tx.set(ref,{...state,version:1,updatedAt:serverTimestamp()});
+          if(!previous)throw Error("Factores compartidos no válidos.");
+          if(previous.revision!==revision)throw Error("Otro equipo cambió los factores.");
+          const state=api.normalizeState({...factors,revision:revision+1});
+          if(!state)throw Error("Factores no válidos.");
+          tx.set(ref,{...state,version:2,updatedAt:serverTimestamp()});
           return state;
         });
       }});
