@@ -52,6 +52,31 @@
   await verify();
   return {id,key,value,sha256:hash,verified:true};
  }
+ // A stale final fragment can follow an otherwise complete JSON object.
+ // Only recover a strictly valid first object. Preserve the entire original
+ // byte-for-byte in IndexedDB before removing any local cut data.
+ function parseBackup(raw){
+  try{return {data:JSON.parse(raw),rawFallback:null};}catch(original){
+   let i=0;while(i<raw.length&&/\s/.test(raw[i]))i++;
+   if(raw[i]!=='{')throw Error('Respaldo general dañado: no hay un objeto JSON inicial');
+   const stack=[];let quoted=false,escaped=false,end=-1;
+   for(;i<raw.length;i++){
+    const ch=raw[i];
+    if(quoted){if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')quoted=false;continue;}
+    if(ch==='"'){quoted=true;continue;}
+    if(ch==='{'||ch==='[')stack.push(ch);
+    else if(ch==='}'||ch===']'){
+     if(stack.pop()!==(ch==='}'?'{':'['))throw Error('Respaldo general dañado antes de finalizar el JSON');
+     if(!stack.length){end=i+1;break;}
+    }
+   }
+   if(end<0||!raw.slice(end).trim())throw Error('Respaldo general incompleto o inválido; no se retira nada');
+   let data;
+   try{data=JSON.parse(raw.slice(0,end));const ldh=JSON.parse(data.ldh_db);if(!Array.isArray(ldh?.concepts)||!ldh.concepts.length)throw Error('Sin conceptos');}
+   catch(e){throw Error('No se pudo verificar el objeto completo del respaldo general; no se retira nada');}
+   return {data,rawFallback:raw};
+  }
+ }
  async function readCloud(sdk,db){
   const ref=sdk.doc(db,'backups','backup_main'),head=await sdk.getDocFromServer(ref);
   if(!head.exists())throw Error('No existe backup_main; no se retira nada');
@@ -66,9 +91,9 @@
   const after=await sdk.getDocFromServer(ref);
   // Compare metadata including server timestamp to detect concurrent backup writes.
   if(!after.exists()||JSON.stringify(meta)!==JSON.stringify(after.data()))throw Error('El respaldo general cambió mientras se leía; inténtalo de nuevo');
-  const data=JSON.parse(raw);
+  const {data,rawFallback}=parseBackup(raw);
   if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Respaldo general inválido');
-  return {data,meta:JSON.stringify(meta)};
+  return {data,rawFallback,meta:JSON.stringify(meta)};
  }
  let pending=false;
  async function archive(sdk,db){
@@ -87,11 +112,16 @@
    }
    const records=[];
    for(const x of versions)records.push(await archiveCloud(sdk,db,x.key,x.value));
-   await withStore('readwrite',(s)=>records.forEach(x=>s.put(x)));
+   // Preserve the entire inconsistent general backup locally, including the
+   // suffix, not just the successfully parsed prefix. Never rewrite backup_main.
+   const rawRecord=snapshot.rawFallback===null?null:{id:'raw_backup_main_'+await digest(snapshot.rawFallback),key:'backup_main:raw-snapshot',value:snapshot.rawFallback,verified:true,source:'backup_main_inconsistent'};
+   const localRecords=rawRecord?[...records,rawRecord]:records;
+   await withStore('readwrite',(s)=>localRecords.forEach(x=>s.put(x)));
    const stored=await readAll();
-   if(records.some(x=>!stored.some(y=>y.id===x.id&&y.key===x.key&&y.value===x.value&&y.verified===true)))throw Error('Copia local independiente no confirmada');
+   if(localRecords.some(x=>!stored.some(y=>y.id===x.id&&y.key===x.key&&y.value===x.value&&y.verified===true)))throw Error('Copia local independiente no confirmada');
    // No remove if another device or tab changed either source during backup.
    const last=await readCloud(sdk,db);
+   if(snapshot.rawFallback!==last.rawFallback)throw Error('Los fragmentos del respaldo general cambiaron durante el archivado; no se retira nada');
    for(const key of KEYS)if(last.data[key]!==snapshot.data[key])throw Error('Las hojas en nube cambiaron durante el archivado; no se retira nada');
    if(originals.some(x=>localStorage.getItem(x.key)!==x.value))throw Error('Los datos locales cambiaron; no se retira nada');
    let removed=0,characters=0;
@@ -100,7 +130,7 @@
     localStorage.removeItem(x.key);
     if(localStorage.getItem(x.key)===null){removed++;characters+=x.key.length+x.value.length;}
    }
-   return {removed,characters,records};
+   return {removed,characters,records,rawBackupPreserved:!!rawRecord};
   }finally{pending=false;}
  }
  async function download(){
