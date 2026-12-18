@@ -306,6 +306,198 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   .ldh-quick-totals {overflow-x:auto}
   @media(max-width:550px){.ldh-quick-fields {grid-template-columns:minmax(0,1fr) minmax(75px,95px);gap:8px}.ldh-quick-fields > button {justify-self:start}}
 </style>
+<script id="ldhFabricationEstimateV1">
+/* LDH FABRICACION ESTIMADA V1: datos opcionales, nunca alteran el despiece. */
+window.LDHFabricationMetricsV1=(()=>{
+ const integer=(n,max=1000000)=>Number.isSafeInteger(n)&&n>=0&&n<=max;
+ const sortObject=o=>Object.entries(o||{}).sort(([a],[b])=>a.localeCompare(b));
+ const stable=x=>Array.isArray(x)?x.map(stable):x&&typeof x==='object'?Object.fromEntries(sortObject(x).map(([k,v])=>[k,stable(v)])):x;
+ const signature=r=>{const data=JSON.stringify([
+  ['lines','units'].map(k=>(Array.isArray(r?.[k])?r[k]:Array.isArray(r?.[k==='lines'?'lineales':'unidades'])?r[k==='lines'?'lineales':'unidades']:[]).map(x=>{const m=typeof x==='string'&&/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad$/i.exec(x);return m?m[1].trim()+'='+Number(m[2].replace(',','.'))+'*cantidad':typeof x==='object'?JSON.stringify(stable(x)):String(x).trim();}).sort()),
+  sortObject(r?.cutsV1).map(([k,a])=>[k,Array.isArray(a)?a.map(x=>[x.mm,x.qty]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]):null]),
+  ['lines','units'].map(k=>sortObject(r?.stockLinks?.[k]))
+ ]);let a=2166136261,b=5381;for(let i=0;i<data.length;i++){a=Math.imul(a^data.charCodeAt(i),16777619);b=Math.imul(b,33)^data.charCodeAt(i);}return (a>>>0).toString(16)+":"+(b>>>0).toString(16)+":"+data.length;};
+ const validate=m=>{
+  if(!m||m.version!==1||!['estimated','incomplete'].includes(m.status))return null;
+  const j=m.jointsSummaryV1;
+  if(!j||!['independentPiecesCount','cutPiecesCount','verifiedCutEnds','squareEnds','angledEnds'].every(k=>integer(m[k]))||
+     !['contactPairs','unresolvedPairs','testedPairs'].every(k=>integer(j[k]))||
+     !(j.fusedCandidates===null||integer(j.fusedCandidates))||
+     m.verifiedCutEnds!==m.squareEnds+m.angledEnds||m.verifiedCutEnds>2*m.cutPiecesCount||
+     j.contactPairs>j.testedPairs)return null;
+  return {version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
+ };
+ const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);return v&&v.cutPiecesCount===count?{...v,recipeSignature:signature(r)}:null;};
+ const read=r=>{const m=r?.fabricationMetricsV1;return m?.recipeSignature===signature(r)?bind(m,r):null;};
+ const retain=(previous,next)=>{const m=read(previous);return m&&signature(previous)===signature(next)?bind(m,next):null;};
+ return {signature,validate,bind,read,retain};
+})();
+/* LDH ESTIMADOR FABRICACION E1 — consulta local; coeficientes iniciales sin calibrar. */
+window.LDHFabricationEstimateV1=(()=>{
+ const api=window.LDHFabricationMetricsV1;
+ const num=x=>Number.isFinite(Number(x))&&Number(x)>0?Number(x):0;
+ const round=(n,d=1)=>Number(n.toFixed(d));
+ const parse=x=>{if(typeof x==='string'){const [name,rhs]=x.split('=');const [q,k]=(rhs||'').split('*');return {name,qty:num(q?.replace(',','.')),key:k?.trim()||'cantidad'};}return {name:x?.name||x?.nombre||x?.material||'',qty:num(x?.qty??x?.cantidad??x?.mm??x?.total),key:x?.var||x?.variable||x?.multVar||'cantidad'};};
+ const noFabrication=n=>/pintura|disolvente|solvente|ral\b/i.test(n);
+ function estimate(parts,rows,opts={}){
+  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0};
+  let seriesWork=0,validParts=0;
+  // Planned bars are counted exactly once, across matching materials and finishes.
+  for(const row of rows||[]){
+   const bs=row.buckets||[];if(!bs.length)continue;
+   c.bars+=bs.length;c.setups++;
+   let last=null,angle=null;const lengths=new Set();
+   const descending=bs.every(b=>b.cutOrder==='descending');
+   for(const b of bs)for(const cut of b.cuts||[]){
+    c.cuts++;const l=window.LDHCutViewR1?.stopLength?.(cut)||cut.mm;lengths.add(l);
+    if(!descending&&last!==null&&last!==l)c.stops++;last=l;
+    if(cut.geometry?.endA&&cut.geometry?.endB){
+     for(const end of [cut.geometry.endA,cut.geometry.endB]){
+      const a=JSON.stringify([round(Number(end.slopeY)||0,3),round(Number(end.slopeZ)||0,3)]);
+      if(angle!==null&&angle!==a)c.angles++;angle=a;
+     }
+     if([cut.geometry.endA,cut.geometry.endB].some(e=>Math.abs(Number(e.angleDeg)-90)>.1))c.angled++;
+    }else{c.unknown++;angle=null;}
+   }
+   if(descending)c.stops+=Math.max(0,lengths.size-1);
+  }
+  let expectedCuts=0,missingMm=0;
+  // Same recipe entered twice is one series if all recipe variables scale by quantity.
+  const combined=new Map();
+  for(const item of parts||[]){
+   if(!item.recipe)continue;
+   const r=item.recipe,v=item.variables||{},q=num(v.cantidad);
+   const scalable=[...(r.lines||r.lineales||[]),...(r.units||r.unidades||[])].every(x=>['cantidad','color'].includes(parse(x).key));
+   const key=scalable?api.signature(r)+'|'+JSON.stringify(r.fabricationMetricsV1||null)+'|'+JSON.stringify(r.cutGeometryV1||null):Symbol();
+   if(combined.has(key))combined.get(key).variables.cantidad+=q;
+   else combined.set(key,{recipe:r,variables:{...v,cantidad:q}});
+  }
+  for(const {recipe:r,variables:v} of combined.values()){
+   if(!r)continue;const q=num(v?.cantidad);if(!q)continue;
+   let linePieces=0,other=0,missing=0;
+   let compatible=true;
+   for(const raw of r.lines||r.lineales||[]){
+    const x=parse(raw),mult=num(v?.[x.key]??q);if(!x.qty||!mult)continue;
+    if(x.key!=='cantidad')compatible=false;
+    const cs=r.cutsV1?.[x.name],exact=Array.isArray(cs)&&cs.length&&cs.every(a=>num(a.mm)&&Number.isSafeInteger(a.qty)&&a.qty>0)&&Math.abs(cs.reduce((s,a)=>s+a.mm*a.qty,0)-x.qty)<.01;
+    const count=exact?cs.reduce((s,a)=>s+a.qty,0)*mult:Math.max(1,Math.ceil(x.qty/600))*mult;
+    linePieces+=count;
+    if(!exact||/pletina/i.test(x.name)){missing+=count;missingMm+=x.qty*mult;}
+   }
+   for(const raw of r.units||r.unidades||[]){const x=parse(raw);if(noFabrication(x.name)||x.key==='color')continue;other+=x.qty*num(v?.[x.key]??q);if(x.key!=='cantidad')compatible=false;}
+   const m=compatible?api.read(r):null;
+   const predicted=Math.max(linePieces+other,(m?.independentPiecesCount||0)*q);
+   if(!predicted)continue;validParts++;c.pieces+=predicted;
+   const j=m?.jointsSummaryV1;
+   const contacts=j?(j.contactPairs+(j.fusedCandidates||0))*q:null;
+   const rough=Math.max(0,predicted-q);
+   const incomplete=!m||m.status!=='estimated'||j?.fusedCandidates===null||j?.unresolvedPairs>0;
+   // A zero contact count on multi-piece geometry is not proof of no welds.
+   const joints=contacts===null||incomplete||(!contacts&&predicted>q)?Math.max(contacts||0,rough):contacts;
+   c.joints+=joints;
+   if(incomplete||!contacts&&predicted>q)c.unknown++;
+   if(missing)c.unknown++;
+   expectedCuts+=linePieces;
+   // Shared setup lives outside per-piece time. Series reduces repetitive assembly, bounded 22%.
+   const series=1-Math.min(.22,.075*Math.log2(Math.max(1,q)));
+   // Section size is an effort proxy, not a weld-length measurement.
+   let sectionSum=0,sectionQty=0;
+   for(const groups of Object.values(r.cutGeometryV1||{}))for(const g of Array.isArray(groups)?groups:[]){
+    const size=Math.max(num(g.widthMm),num(g.heightMm));const quantity=num(g.qty);
+    if(size&&quantity){sectionSum+=size*quantity;sectionQty+=quantity;}
+   }
+   const sizeFactor=sectionQty?Math.max(.65,Math.min(2.5,Math.sqrt(sectionSum/sectionQty/40))):1;
+   seriesWork+=(predicted*1.6+joints*7.5*sizeFactor)*series;
+  }
+  if(!validParts)return null;
+  const fallbackCuts=Math.max(0,expectedCuts-c.cuts);
+  if(fallbackCuts){c.cuts+=fallbackCuts;c.bars+=Math.max(1,Math.ceil(missingMm/6000));c.stops+=Math.ceil(fallbackCuts*.5);c.unknown++;}
+  // Prefabricated/assembly-only recipes can legitimately have no saw cuts.
+  if(!c.cuts)c.unknown++;
+  const cut=c.cuts*.85+c.angled*.65+c.bars*1.25+c.stops*.9+c.angles*.75+c.setups*3;
+  const assembly=seriesWork;
+  const factor=num(opts.factor)||1;
+  const minutes=(cut+assembly+Math.max(8,validParts*3))*factor;
+  const workers=num(opts.workers)||1,day=num(opts.day)||7;
+  const effective=day*(1+(workers-1)*.70);
+  const uncertainty=c.unknown ? .35 : .20;
+  return {counts:c,hours:minutes/60,days:minutes/60/effective,low:minutes/60/effective*(1-uncertainty),high:minutes/60/effective*(1+uncertainty),cutHours:cut*factor/60,assemblyHours:assembly*factor/60,uncertain:!!c.unknown};
+ }
+ // E3: el factor confirmado es independiente de los parámetros de consulta.
+ const PREF='LDH_FAB_ESTIMATE_SETTINGS_V1',CACHE='LDH_FAB_CONFIRMED_FACTOR_V1';
+ let settings={workers:1,day:7},confirmed={factor:1,revision:0},ready=false,busy=false,adapter=null,message='Conectando calibración compartida…';
+ const validFactor=x=>typeof x==='number'&&Number.isFinite(x)&&x>=.25&&x<=4&&Math.abs(x*20-Math.round(x*20))<1e-7;
+ const validState=x=>x&&validFactor(x.factor)&&Number.isSafeInteger(x.revision)&&x.revision>=0;
+ try{const x=JSON.parse(localStorage.getItem(PREF)||'null');if(x&&Number.isInteger(x.workers)&&x.workers>=1&&x.workers<=20&&x.day>=1&&x.day<=12)settings={workers:x.workers,day:x.day};const c=JSON.parse(localStorage.getItem(CACHE)||'null');if(validState(c))confirmed=c;}catch(_){}
+ const listeners=new Map();
+ function notify(reset=false){for(const f of listeners.values())f(reset);}
+ function receive(state){
+  if(!validState(state)){unavailable('Factor compartido no válido. Guardado bloqueado.');return;}
+  const changed=state.revision!==confirmed.revision||state.factor!==confirmed.factor;
+  confirmed={factor:state.factor,revision:state.revision};ready=true;message='Factor confirmado compartido: ×'+fmt(confirmed.factor);
+  try{localStorage.setItem(CACHE,JSON.stringify(confirmed));}catch(_){}
+  notify(changed);
+ }
+ function unavailable(reason){ready=false;message=reason;notify(false);}
+ function connect(a){adapter=a;}
+ const fmt=n=>n.toLocaleString('es-ES',{maximumFractionDigits:2});
+ function hours(n){const m=Math.max(0,Math.round(n*60));return Math.floor(m/60)+':'+String(m%60).padStart(2,'0')+' h';}
+ function days(n){const h=n>0?Math.max(1,Math.round(n*2)):0,k=Math.floor(h/2);return h===0?'0 días':h===1?'medio día':k===1?(h%2?'1 día y medio':'1 día'):(k+' días'+(h%2?' y medio':''));}
+ function mount(anchor,parts,rows,enabled=true){
+  if(!anchor)return;
+  const id=anchor.id+'FabricationEstimateV1';let panel=document.getElementById(id);
+  listeners.delete(id);
+  if(!enabled||!parts?.length){if(panel)panel.hidden=true;return;}
+  if(!panel){panel=document.createElement('details');panel.id=id;panel.className='card no-print';panel.style.cssText='margin:12px 0;padding:16px;border:1px solid #47749b';anchor.after(panel);}
+  panel.hidden=false;
+  const wasOpen=panel.open;panel.replaceChildren();
+  const summary=document.createElement('summary');summary.style.cssText='cursor:pointer;font-weight:800;color:#9bd5ff';summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';panel.append(summary);
+  const body=document.createElement('div');body.style.cssText='margin-top:12px';panel.append(body);
+  const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin:12px 0';body.append(controls);
+  const results=document.createElement('div');body.append(results);
+  const fields={};
+  for(const [key,label,min,max,step] of [['workers','Operarios',1,20,1],['day','Horas efectivas/día',1,12,.5],['factor','Factor general del taller',.25,4,.05]]){
+   const wrap=document.createElement('label');wrap.textContent=label;wrap.style.cssText='display:grid;gap:4px;min-width:130px';const input=document.createElement('input');input.type='number';input.min=min;input.max=max;input.step=step;input.value=key==='factor'?confirmed.factor:settings[key];input.style.width='130px';fields[key]=input;
+   if(key==='factor'){
+    const row=document.createElement('div');row.style.cssText='display:flex;gap:5px;align-items:center';wrap.append(row);
+    for(const delta of [-.05,.05]){const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=delta<0?'−':'+';b.addEventListener('click',()=>{if(busy)return;input.value=Math.max(.25,Math.min(4,Math.round((Number(input.value)||confirmed.factor)*20+delta*20)/20));refresh();});if(delta<0)row.append(b,input);else row.append(b);}
+   }else wrap.append(input);
+   controls.append(wrap);input.addEventListener('input',()=>refresh(key!=='factor'));
+  }
+  const actions=document.createElement('div');actions.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin:8px 0';body.append(actions);
+  const button=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=label;b.addEventListener('click',fn);actions.append(b);return b;};
+  const reset=button('Restablecer ×1',()=>{fields.factor.value=1;refresh();});
+  const cancel=button('Cancelar cambio',()=>{fields.factor.value=confirmed.factor;refresh();});
+  const save=button('Confirmar y guardar factor',async()=>{
+   const factor=Number(fields.factor.value),revision=confirmed.revision;
+   if(!ready||busy||!adapter||!validFactor(factor)||factor===confirmed.factor)return;
+   if(!window.confirm('¿Guardar ×'+fmt(factor)+' como factor general del taller para futuras consultas?')){fields.factor.value=confirmed.factor;refresh();return;}
+   busy=true;notify();
+   try{const state=await adapter.save(factor,revision);receive(state);}
+   catch(e){unavailable('No se guardó el cambio. '+(e?.message||'Comprueba conexión y permisos.')+' Vuelve a abrir Cálculo para consultar el factor confirmado.');fields.factor.value=confirmed.factor;}
+   finally{busy=false;notify();}
+  });
+  const status=document.createElement('p');status.className='muted';body.append(status);
+  function refresh(savePrefs=false){
+   const factor=Number(fields.factor.value),dirty=factor!==confirmed.factor;
+   save.disabled=!ready||busy||!validFactor(factor)||!dirty;cancel.disabled=busy||!dirty;reset.disabled=busy;fields.factor.disabled=busy;
+   status.textContent=message+(dirty?' · Vista provisional, sin guardar.':'')+(busy?' · Guardando…':'');
+   if(Object.values(fields).some(x=>!x.checkValidity()||x.value==='')||!validFactor(factor)){summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';results.textContent='Introduce valores válidos.';return;}
+   settings={workers:Number(fields.workers.value),day:Number(fields.day.value)};
+   if(savePrefs)try{localStorage.setItem(PREF,JSON.stringify(settings));}catch(_){}
+   const e=estimate(parts,rows,{...settings,factor});results.replaceChildren();
+   if(!e){summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN';results.textContent='Sin datos suficientes de fabricación para una estimación.';return;}
+   summary.textContent='⏱ ESTIMACIÓN DE FABRICACIÓN · '+days(e.days);
+   const headline=document.createElement('div');headline.style.cssText='font-size:28px;font-weight:800;color:#9bd5ff';headline.textContent=days(e.days)+' de trabajo';results.append(headline);
+   const detail=document.createElement('p');detail.textContent=hours(e.hours)+' de mano de obra · intervalo orientativo: '+days(e.low)+' a '+days(e.high);results.append(detail);
+   const metrics=document.createElement('p');metrics.textContent=[['piezas',e.counts.pieces],['uniones estimadas',e.counts.joints],['cortes',e.counts.cuts],['barras estimadas',e.counts.bars],['cambios de tope estimados',e.counts.stops],['cambios de ángulo detectados',e.counts.angles]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
+   const note=document.createElement('p');note.className='muted';note.textContent=(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
+  }
+  listeners.set(id,reset=>{if(reset)fields.factor.value=confirmed.factor;refresh();});refresh();panel.open=wasOpen;
+ }
+ return {estimate,mount,connect,receive,unavailable,hours,days};
+})();
+</script>
 </head>
 <body>
 <!-- LDH_CALC_V23_RAL_AGENDA_AUTO_20260902 -->
@@ -2568,6 +2760,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
       if(!concept){
         this.renderResults({}, {}, [], []);
         window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),[],"",false);
+        try{window.LDHFabricationEstimateV1.mount(document.getElementById("ldhSimpleCutView"),[],[],false);}catch(_){}
         this.last = null;
         return;
       }
@@ -2706,6 +2899,7 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
       };
       this.renderResults(lineales, unidades, barras, accesorios);
       window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),visualCuts,[concept.name,inputs.cantidad+" unidades",ref,company].filter(Boolean).join(" · "),false,[{partId:"",concept}]);
+      try{window.LDHFabricationEstimateV1.mount(document.getElementById("ldhSimpleCutView"),[{recipe:concept,variables:inputs}],visualCuts,!this.agendaHandoff);}catch(e){console.warn("[LDH estimación]",e);}
     },
 
     renderResults(lineales, unidades, barras, accesorios){
@@ -2929,6 +3123,40 @@ body{font-size:14px}.topbar{margin:10px 14px 0 14px;border:1px solid rgba(56,189
   const {getFirestore,collection,query,where,getDocs}=await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js");
   const app=getApps().length?getApp():initializeApp(firebaseConfig);
   const db=getFirestore(app);
+  // E3: documento independiente; nunca escribe sin confirmación explícita de la calculadora.
+  (async()=>{
+    const api=window.LDHFabricationEstimateV1;
+    if(!api)return;
+    try{
+      const {doc,onSnapshot,runTransaction,serverTimestamp}=await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js");
+      const {getAuth,onAuthStateChanged}=await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js");
+      const auth=getAuth(app),ref=doc(db,"backups","fabrication_estimator_settings_v1");
+      let unsubscribe=null;
+      const decode=snap=>snap.exists()?{factor:snap.data().factor,revision:snap.data().revision}:{factor:1,revision:0};
+      api.connect({save:async(factor,revision)=>{
+        if(!auth.currentUser)throw Error("Inicia sesión en LDH.");
+        return runTransaction(db,async tx=>{
+          const previous=decode(await tx.get(ref));
+          if(previous.revision!==revision)throw Error("Otro equipo cambió el factor.");
+          if(!Number.isSafeInteger(previous.revision)||previous.revision<0||!Number.isFinite(previous.factor)||previous.factor<.25||previous.factor>4)throw Error("Factor compartido no válido.");
+          const state={factor,revision:revision+1};
+          tx.set(ref,{...state,version:1,updatedAt:serverTimestamp()});
+          return state;
+        });
+      }});
+      onAuthStateChanged(auth,user=>{
+        if(unsubscribe){unsubscribe();unsubscribe=null;}
+        api.unavailable(user?"Conectando calibración compartida…":"Inicia sesión en LDH para guardar el factor compartido.");
+        if(!user)return;
+        unsubscribe=onSnapshot(ref,{includeMetadataChanges:true},snap=>{
+          if(snap.metadata.hasPendingWrites)return;
+          if(snap.metadata.fromCache){api.unavailable("Sin conexión verificada; se usa el último factor confirmado disponible.");return;}
+          api.receive(decode(snap));
+        },()=>api.unavailable("No se pudo leer el factor compartido. Comprueba conexión y permisos."));
+      });
+    }catch(e){api.unavailable("Calibración compartida no disponible; no se guardarán cambios.");}
+  })();
+
   const $=id=>document.getElementById(id);
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const norm=s=>String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/\s+/g," ").trim();
@@ -3607,12 +3835,13 @@ function parseCuts(raw, expected, partRef, materialName){
  return {cuts,missing:false,reason:''};
 }
 function calculate(){
- const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs(),visualMeta=new WeakMap();
+ const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs(),visualMeta=new WeakMap(),fabricationParts=[];
  if(!payload.quick&&!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
  for(const {p,c,keys,index} of parts){
   if(!c){errors.push(`Partida ${p.partReference}: concepto no encontrado (${p.partConcept}).`);continue;}
   const variables={};
   keys.forEach(key=>{const input=document.getElementById(payload.quick?quickVarId(index,key):`ldhBulkVar_${index}_${key.replace(/[^\w]/g,'_')}`);variables[key]=key==='cantidad'?Math.max(1,Math.round(n(!payload.quick&&c.fusionCatalogV1?p.partQuantity:input?.value||p.partQuantity))):n(input?.value);});
+  if(payload.quick)fabricationParts.push({recipe:c,variables});
   const partLine={reference:p.partReference,partId:p.partId,partDescription:p.partDescription,concept:p.partConcept,quantity:variables.cantidad,ironType:p.ironType,ral:p.ral,lines:[],units:[]};
   (c.lines||c.lineales||[]).forEach((source,lineIndex)=>{
    const line=parseRow(source);if(!line||!line.name||line.qty<=0)return;
@@ -3679,6 +3908,7 @@ function calculate(){
  plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
  render();
  window.LDHCutViewR1.mount(document.getElementById("ldhBulkCutView"),material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({name:m.name,ironType:m.ironType,unavailable:!!m.estimated||!m.buckets?.length,buckets:errors.length?[]:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})),[payload.quick?(payload.quickMode==="variable"?"Cálculo rápido variable":"Cálculo rápido compuesto"):payload.masterReference,payload.masterConcept,payload.companyName].filter(Boolean).join(" · "),!!errors.length,parts.map(({p,c})=>({partId:p.partId,concept:c})));
+ try{if(payload.quick)window.LDHFabricationEstimateV1.mount(document.getElementById("ldhBulkCutView"),fabricationParts,material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({buckets:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})));}catch(e){console.warn("[LDH estimación]",e);}
  return plan;
 }
 function render(){
