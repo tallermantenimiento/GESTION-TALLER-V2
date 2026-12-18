@@ -65,9 +65,19 @@
      }catch(e){alert('No se pudo enviar el catálogo. Comprueba el acceso a la red local del navegador y vuelve a cargarlo desde Fusion. '+e.message);}
    });
  }
- function mergeFusionCuts(old,inc,actions){
-   // Legacy recipes must stay calculable: import verified cuts for all bar profiles,
-   // preserving accessories, original material names and existing valid cuts.
+ // Actualizar concepto (3D + cortes): la perfilería vinculada de Fusion sustituye íntegramente la antigua.
+ // J127 no envía unidades en esta operación; se conservan accesorios, variables e identidad.
+ async function currentFusionStock(){
+   const state=()=>window.LDH_CFG_REMOTE_STOCK;
+   if(typeof window.LDH_cfgLoadRemoteStock!=='function')throw Error('Stock real no disponible. Repite el envío.');
+   if(!state()?.loading)await window.LDH_cfgLoadRemoteStock(true);
+   for(let i=0;i<100&&state()?.loading;i++)await new Promise(r=>setTimeout(r,200));
+   const stock=state();
+   if(stock?.loading||!stock?.loaded||!stock?.reconciled||!Array.isArray(stock.catalogAllRows))throw Error('No se pudo verificar el Stock real. No se ha guardado.');
+   // Igual que Fusion: una fila vigente con saldo cero no es una ficha eliminada.
+   return stock.catalogAllRows.filter(m=>!(String(m.family||'').trim().toLowerCase()==='hierro'&&String(m.type||'').trim().toLowerCase()==='hierro'));
+ }
+ function mergeFusionCuts(old,inc,actions,stock){
    if(!old||old.fusionCatalogV1||!Array.isArray(old.lines)||!Array.isArray(inc?.lines)||!inc.lines.length||inc.lines.length>250||inc.commercialBarMmV1!==6000)throw Error('Se necesita una receta simple con cortes de barras de 6.000 mm.');
    const forbidden=n=>!n||['__proto__','constructor','prototype'].includes(n);
    const parse=s=>{
@@ -78,43 +88,29 @@
    const key=n=>n.toLowerCase().replace(/\s/g,'').replace(/×/g,'x').replace(/,/g,'.');
    const fmt=v=>v.toLocaleString('es-ES',{maximumFractionDigits:6});
    const valid=(arr,total)=>Array.isArray(arr)&&arr.length>0&&arr.length<=2000&&arr.every(a=>Number.isFinite(a?.mm)&&a.mm>0&&a.mm<=6000&&Number.isSafeInteger(a.qty)&&a.qty>0)&&arr.reduce((s,a)=>s+a.qty,0)<=2000&&Math.abs(arr.reduce((s,a)=>s+a.qty*a.mm,0)-total)<=.005;
-   const lines=old.lines.slice(),cuts={...old.cutsV1},geo={...old.cutGeometryV1},seen=new Set(),renamed=new Map(),cleanInc={cutsV1:Object.create(null)};
-   const links={...old.stockLinks,lines:{...(old.stockLinks?.lines||{})}};
-   const existing=lines.map(parse);
+   if(!Array.isArray(stock))throw Error('Stock real no verificado.');
+   const lines=[],cuts={},links={},names=new Set(),ids=new Set();
    for(const row of inc.lines){
-     const n=parse(row),id=inc.stockLinks?.lines?.[n.name];
+     const n=parse(row),id=Object.hasOwn(inc.stockLinks?.lines||{},n.name)?inc.stockLinks.lines[n.name]:null;
      if(typeof id!=='string'||!id.trim())throw Error('Vincula una ficha real de Stock para '+n.name+' en Fusion.');
-     const hits=existing.map((o,i)=>key(o.name)===key(n.name)||String(links.lines[o.name]||'')===id?i:-1).filter(i=>i>=0);
-     if(hits.length!==1||seen.has(hits[0])||renamed.has(n.name))throw Error('Sin coincidencia única en el concepto: '+n.name+'. Revisa Material LDH. No se ha guardado.');
-     const i=hits[0],o=existing[i],prev=links.lines[o.name];
-     if(prev&&String(prev)!==id)throw Error('Fichas de stock distintas para '+o.name+'. Revisa el vínculo.');
-     const arr=inc.cutsV1?.[n.name];
-     if(!valid(arr,n.mm))throw Error('Cortes incompletos o fuera de medida: '+o.name);
-     seen.add(i);renamed.set(n.name,o.name);links.lines[o.name]=id;
-     // Store the canonical per-unit formula; Cálculo multiplies by quantity.
-     lines[i]=o.name+'='+n.mm+'*cantidad';
-     cuts[o.name]=arr.map(({mm,qty})=>({mm,qty}));cleanInc.cutsV1[n.name]=cuts[o.name];
-     delete geo[o.name];
-     const delta=n.mm-o.mm;
-     actions.push(o.name+' · '+arr.reduce((s,a)=>s+a.qty,0)+' cortes · '+fmt(o.mm)+' → '+fmt(n.mm)+' mm'+(delta?' ('+(delta>0?'+':'')+fmt(delta)+' mm)':''));
+     if(names.has(key(n.name))||ids.has(id))throw Error('Material o ficha de Stock repetida: '+n.name);
+     const matches=stock.filter(m=>String(m.id||m.materialId||'')===id);
+     const linearUnit=m=>/^(barra|barras|mm|milimetro|milimetros|m|ml|mlineal|mlineales|metro|metros|metrolineal|metroslineales|mls)$/.test(String(m.unit||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,''));
+     if(!matches.length||matches.some(m=>String(m.name||'').trim()!==n.name||!linearUnit(m)))throw Error('El vínculo de Stock de «'+n.name+'» ya no coincide con el catálogo actual. Actualiza el catálogo de Fusion y reenvía.');
+     const arr=Object.hasOwn(inc.cutsV1||{},n.name)?inc.cutsV1[n.name]:null;
+     if(!valid(arr,n.mm))throw Error('Cortes incompletos o fuera de medida: '+n.name);
+     names.add(key(n.name));ids.add(id);
+     lines.push(n.name+'='+n.mm+'*cantidad');links[n.name]=id;
+     cuts[n.name]=arr.map(({mm,qty})=>({mm,qty}));
+     actions.push(n.name+' · '+arr.reduce((s,a)=>s+a.qty,0)+' cortes · '+fmt(n.mm)+' mm (Stock real)');
    }
-   const missing=existing.filter((o,i)=>!seen.has(i));
-   const unresolved=missing.filter(o=>!/pletina/i.test(o.name)&&!valid(cuts[o.name],o.mm));
-   if(unresolved.length)throw Error('El concepto todavía tiene perfiles sin despiece verificable: '+unresolved.map(o=>o.name).join(', ')+'. Inclúyelos en Fusion o conserva la receta anterior. No se ha guardado ningún cambio.');
-   if(missing.length)actions.push('Sin cambios: '+missing.map(o=>o.name).join(', '));
-   // Normalize preserved bar formulas too, without changing their quantities.
-   for(let i=0;i<existing.length;i++)if(!seen.has(i)&&valid(cuts[existing[i].name],existing[i].mm))lines[i]=existing[i].name+'='+existing[i].mm+'*cantidad';
-   const incomingGeo=window.LDHValidateCutGeometryV1(cleanInc,inc.cutGeometryV1||{});
-   for(const [name,target] of renamed)if(Object.hasOwn(incomingGeo,name))geo[target]=incomingGeo[name];
-   const next={...old,lines,stockLinks:links,cutsV1:cuts,commercialBarMmV1:6000,fusionCutsRequiredV1:true,cutGeometryV1:geo};
-   let preview=null;
-   if(inc.assemblyPreviewV1&&Array.isArray(inc.assemblyPreviewV1.materials)){
-     const remapped={...inc.assemblyPreviewV1,materials:inc.assemblyPreviewV1.materials.map(n=>renamed.get(n)||n)};
-     preview=window.LDHValidateAssemblyPreviewV1(remapped,geo,cuts);
-   }
+   const geo=window.LDHValidateCutGeometryV1({cutsV1:cuts},inc.cutGeometryV1||{});
+   const next={...old,lines,stockLinks:{...old.stockLinks,lines:links},cutsV1:cuts,commercialBarMmV1:6000,fusionCutsRequiredV1:true,cutGeometryV1:geo};
+   const preview=inc.assemblyPreviewV1?window.LDHValidateAssemblyPreviewV1(inc.assemblyPreviewV1,geo,cuts):null;
    if(preview)next.assemblyPreviewV1=preview;
    else {if(old.assemblyPreviewV1)actions.push('La vista anterior se retirará al no poder verificarla.');delete next.assemblyPreviewV1;}
-   next.fabricationMetricsV1=missing.length?null:window.LDHFabricationMetricsV1.bind(inc.fabricationMetricsV1,next);
+   next.fabricationMetricsV1=window.LDHFabricationMetricsV1.bind(inc.fabricationMetricsV1,next);
+   actions.unshift('Sustituir los '+old.lines.length+' materiales lineales anteriores por '+lines.length+' materiales de Fusion.');
    return next;
  }
  window.ldhDocumentLink=async payload=>{
@@ -133,9 +129,9 @@
    }
    const updating=t.sent.includes('cuts');
    if(updating&&variable&&c.type!=='simple')throw Error('Los conceptos compuestos necesitan despieces por modelo. No se ha guardado.');
-   const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions):null;
+   const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions,await currentFusionStock()):null;
    if(updating&&variable)merged.fusionSimpleImportV1=true;
-   if(!confirm('PRUEBA J126.1 · Este cambio se guardará en el concepto seleccionado de LDH.\nVincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe conservan los accesorios y los perfiles no enviados. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
+   if(!confirm('ACTUALIZACIÓN DESDE FUSION · Este cambio se guardará en el concepto seleccionado de LDH.\nVincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe sustituye toda la perfilería antigua, incluidos los perfiles no enviados. Se conservan accesorios, identidad y planos no enviados. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
    const now=Math.max(Date.now(),Number(before.stamp)+1);
    const next={...(updating?(variable?{...c,recipe:merged}:merged):c),driveLocalV1:ref,fusionDocumentHashV1:t.source,_ldhUpdatedAtMs:now};
    if(variable){
