@@ -65,6 +65,120 @@
      }catch(e){alert('No se pudo enviar el catálogo. Comprueba el acceso a la red local del navegador y vuelve a cargarlo desde Fusion. '+e.message);}
    });
  }
+ function mergeFusionCuts(old,inc,actions){
+   // Legacy recipes must stay calculable: import verified cuts for all bar profiles,
+   // preserving accessories, original material names and existing valid cuts.
+   if(!old||old.fusionCatalogV1||!Array.isArray(old.lines)||!Array.isArray(inc?.lines)||!inc.lines.length||inc.lines.length>250||inc.commercialBarMmV1!==6000)throw Error('Se necesita una receta simple con cortes de barras de 6.000 mm.');
+   const forbidden=n=>!n||['__proto__','constructor','prototype'].includes(n);
+   const parse=s=>{
+     const m=typeof s==='string'&&/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*(?:\*\s*(cantidad))?\s*$/i.exec(s);
+     if(!m||forbidden(m[1].trim())||!Number.isFinite(Number(m[2].replace(',','.')))||!(Number(m[2].replace(',','.'))>0))throw Error('Fórmula de perfil no compatible con despiece por unidad: '+s+'. No se ha guardado.');
+     return {name:m[1].trim(),mm:Number(m[2].replace(',','.')),factor:m[3]?'*cantidad':''};
+   };
+   const key=n=>n.toLowerCase().replace(/\s/g,'').replace(/×/g,'x').replace(/,/g,'.');
+   const fmt=v=>v.toLocaleString('es-ES',{maximumFractionDigits:6});
+   const valid=(arr,total)=>Array.isArray(arr)&&arr.length>0&&arr.length<=2000&&arr.every(a=>Number.isFinite(a?.mm)&&a.mm>0&&a.mm<=6000&&Number.isSafeInteger(a.qty)&&a.qty>0)&&arr.reduce((s,a)=>s+a.qty,0)<=2000&&Math.abs(arr.reduce((s,a)=>s+a.qty*a.mm,0)-total)<=.005;
+   const lines=old.lines.slice(),cuts={...old.cutsV1},geo={...old.cutGeometryV1},seen=new Set(),renamed=new Map(),cleanInc={cutsV1:Object.create(null)};
+   const links={...old.stockLinks,lines:{...(old.stockLinks?.lines||{})}};
+   const existing=lines.map(parse);
+   for(const row of inc.lines){
+     const n=parse(row),id=inc.stockLinks?.lines?.[n.name];
+     if(typeof id!=='string'||!id.trim())throw Error('Vincula una ficha real de Stock para '+n.name+' en Fusion.');
+     const hits=existing.map((o,i)=>key(o.name)===key(n.name)||String(links.lines[o.name]||'')===id?i:-1).filter(i=>i>=0);
+     if(hits.length>1||seen.has(hits[0])||renamed.has(n.name)||[...renamed.values()].some(x=>key(x)===key(n.name)))throw Error('Sin coincidencia única en el concepto: '+n.name+'. Revisa Material LDH. No se ha guardado.');
+     const i=hits.length?hits[0]:lines.length,o=hits.length?existing[i]:{name:n.name,mm:0},prev=links.lines[o.name];
+     if(!hits.length&&Object.values(links.lines).includes(id))throw Error('Ficha de Stock repetida: '+n.name);
+     if(prev&&String(prev)!==id)throw Error('Fichas de stock distintas para '+o.name+'. Revisa el vínculo.');
+     const arr=inc.cutsV1?.[n.name];
+     if(!valid(arr,n.mm))throw Error('Cortes incompletos o fuera de medida: '+o.name);
+     seen.add(i);renamed.set(n.name,o.name);links.lines[o.name]=id;
+     // Store the canonical per-unit formula; Cálculo multiplies by quantity.
+     lines[i]=o.name+'='+n.mm+'*cantidad';
+     cuts[o.name]=arr.map(({mm,qty})=>({mm,qty}));cleanInc.cutsV1[n.name]=cuts[o.name];
+     delete geo[o.name];
+     const delta=n.mm-o.mm;
+     actions.push(o.name+' · '+arr.reduce((s,a)=>s+a.qty,0)+' cortes · '+fmt(o.mm)+' → '+fmt(n.mm)+' mm'+(delta?' ('+(delta>0?'+':'')+fmt(delta)+' mm)':''));
+   }
+   const missing=existing.filter((o,i)=>!seen.has(i));
+   const unresolved=missing.filter(o=>!/pletina/i.test(o.name)&&!valid(cuts[o.name],o.mm));
+   if(unresolved.length)throw Error('El concepto todavía tiene perfiles sin despiece verificable: '+unresolved.map(o=>o.name).join(', ')+'. Inclúyelos en Fusion o conserva la receta anterior. No se ha guardado ningún cambio.');
+   if(missing.length)actions.push('Sin cambios: '+missing.map(o=>o.name).join(', '));
+   // Normalize preserved bar formulas too, without changing their quantities.
+   for(let i=0;i<existing.length;i++)if(!seen.has(i)&&valid(cuts[existing[i].name],existing[i].mm))lines[i]=existing[i].name+'='+existing[i].mm+'*cantidad';
+   const incomingGeo=window.LDHValidateCutGeometryV1(cleanInc,inc.cutGeometryV1||{});
+   for(const [name,target] of renamed)if(Object.hasOwn(incomingGeo,name))geo[target]=incomingGeo[name];
+   const next={...old,lines,stockLinks:links,cutsV1:cuts,commercialBarMmV1:6000,fusionCutsRequiredV1:true,cutGeometryV1:geo};
+   let preview=null;
+   if(inc.assemblyPreviewV1&&Array.isArray(inc.assemblyPreviewV1.materials)){
+     const remapped={...inc.assemblyPreviewV1,materials:inc.assemblyPreviewV1.materials.map(n=>renamed.get(n)||n)};
+     preview=window.LDHValidateAssemblyPreviewV1(remapped,geo,cuts);
+   }
+   if(preview)next.assemblyPreviewV1=preview;
+   else {if(old.assemblyPreviewV1)actions.push('La vista anterior se retirará al no poder verificarla.');delete next.assemblyPreviewV1;}
+   return next;
+ }
+
+ window.LDHMergeFusionDraftCuts=mergeFusionCuts;
+ function mergeDraftUnits(old,next,incoming,actions){
+   const lines=Array.isArray(old.units)?old.units.slice():[],links={...(old.stockLinks?.units||{})};
+   const key=n=>String(n||'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+   const name=s=>String(s||'').split('=')[0].trim();
+   const seen=new Set();
+   for(const formula of incoming.units||[]){
+     const m=/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad\s*$/i.exec(formula.trim());
+     const n=m?.[1].trim(),qty=m&&Number(m[2].replace(',','.')),id=incoming.stockLinks?.units?.[n];
+     if(!n||['__proto__','constructor','prototype'].includes(n)||!Number.isFinite(qty)||qty<=0||!id)throw Error('Accesorio del borrador sin cantidad o vínculo verificable: '+formula);
+     const hits=lines.map((l,i)=>key(name(l))===key(n)||String(links[name(l)]||'')===String(id)?i:-1).filter(i=>i>=0);
+     if(hits.length>1||hits.length&&seen.has(hits[0]))throw Error('Accesorio repetido: '+n);
+     const i=hits.length?hits[0]:lines.length,target=hits.length?name(lines[i]):n,prev=links[target];
+     if(prev&&String(prev)!==String(id))throw Error('Fichas de Stock distintas para '+target);
+     if(hits.length&&!/\*\s*cantidad\s*$/i.test(lines[i]))throw Error('No se sustituye automáticamente la fórmula variable del accesorio '+target);
+     actions.push((hits.length?'Actualizar accesorio: ':'Añadir accesorio: ')+target+' · '+qty+' por unidad');
+     lines[i]=target+'='+qty+'*cantidad';links[target]=id;seen.add(i);
+   }
+   next.units=lines;next.stockLinks={...next.stockLinks,units:links};return next;
+ }
+ function mergeDraftDrive(old,incoming,actions){
+   const prior=old.driveLocalV1?window.LDHDriveLocalV1.normalize(old.driveLocalV1):null;
+   if(!incoming){actions.push('3D y planos: conservar');return prior;}
+   const ref=window.LDHDriveLocalV1.normalize(incoming);
+   const missing=(prior?.assets||[]).filter(a=>!ref.assets.some(b=>b.kind===a.kind));
+   if(missing.length){
+     // A reference points at one immutable Drive lot; never drop old assets or
+     // claim that two lots can be opened as one. Existing Fusion flow can merge.
+     actions.push('Documentación: conservar el 3D y los planos existentes. Para sustituir alguno sin perder los demás, utiliza el apartado 01 de Fusion.');
+     return prior;
+   }
+   actions.push('3D: '+(ref.assets.some(a=>a.kind==='model')?'actualizar':'sin cambios')+' · Planos: '+(ref.assets.some(a=>a.kind==='pdf')?'sustituir por los enviados':'sin cambios'));
+   return ref;
+ }
+ window.LDHMergeFusionDraftExisting=(old,incoming,drive,actions)=>{
+   const next=mergeDraftUnits(old,mergeFusionCuts(old,incoming,actions),incoming,actions);
+   const ref=mergeDraftDrive(old,drive,actions);if(ref)next.driveLocalV1=ref;
+   // Preserve the saved name, variables, identifiers, old external links and accessories not sent.
+   return next;
+ };
+ window.LDHChooseFusionDestination=(name,standards,variables)=>new Promise(resolve=>{
+   const dlg=document.createElement('dialog');dlg.style.cssText='max-width:min(580px,92vw);width:100%;padding:20px;border-radius:12px;border:1px solid #527599;background:#101d31;color:#f1f5f9';
+   const title=document.createElement('h3');title.textContent='Guardar despiece de Fusion';
+   const note=document.createElement('p');note.textContent='Crea un concepto nuevo o incorpora los cortes al concepto existente. Se conservan su identidad y los accesorios no enviados.';
+   const label=document.createElement('label');label.textContent='Concepto existente';label.htmlFor='ldhFusionTargetSelect';
+   const sel=document.createElement('select');sel.id='ldhFusionTargetSelect';sel.style.cssText='width:100%;margin:8px 0 15px';
+   const empty=document.createElement('option');empty.value='';empty.textContent='Selecciona un concepto';sel.append(empty);
+   const norm=window.LDH_CFG_CATALOG_CORE_V1.norm;
+   const unique=standards.filter(c=>c?.name&&standards.filter(x=>norm(x?.name)===norm(c.name)).length===1).sort((a,b)=>a.name.localeCompare(b.name,'es'));
+   for(const c of unique){const opt=document.createElement('option');opt.value=c.name;opt.textContent=c.name;sel.append(opt);}
+   const matching=unique.filter(c=>norm(c.name)===norm(name));if(matching.length===1)sel.value=matching[0].name;
+   const duplicate=[...standards,...variables].some(c=>norm(c?.name)===norm(name));
+   const actions=document.createElement('div');actions.style.cssText='display:flex;flex-direction:column;gap:8px';
+   function button(text,style,fn){const b=document.createElement('button');b.type='button';b.className=style;b.textContent=text;b.onclick=fn;actions.append(b);return b;}
+   let result=null;
+   const update=button('Actualizar concepto existente','btn btn-primary',()=>{result={mode:'update',name:sel.value};dlg.close();});update.disabled=!sel.value;sel.onchange=()=>{update.disabled=!sel.value;};
+   const create=button('Crear concepto nuevo','btn btn-ghost',()=>{result={mode:'create'};dlg.close();});create.disabled=duplicate;
+   if(duplicate){const msg=document.createElement('small');msg.textContent='Ya existe «'+name+'». Para crear otro, cancela y cambia el nombre del borrador.';actions.append(msg);}
+   button('Cancelar','btn btn-ghost',()=>dlg.close());
+   dlg.append(title,note,label,sel,actions);dlg.addEventListener('close',()=>{dlg.remove();resolve(result);},{once:true});document.body.append(dlg);dlg.showModal();
+ });
  window.ldhDocumentLink=async payload=>{
    await ready();
    const t=payload.documentationOnlyV1,kind=t.kind,variable=kind==='variable';
@@ -359,19 +473,13 @@
         }
         document.getElementById('cfgTableEditor').style.display = 'block';
         document.getElementById('cfgTextEditor').style.display = 'none';
-        const usedNames = new Set([...(App.state.concepts || []), ...(App.state.variableConceptsV1 || [])]
-            .map(entry => nameKey(entry?.name)));
-        let availableName = name;
-        for (let suffix = 2; usedNames.has(nameKey(availableName)); suffix++) {
-            availableName = name + ' (' + suffix + ')';
-        }
-        nameInput.value = availableName;
+        nameInput.value = name;
         document.getElementById('cfgVars').value = 'cantidad';
         rows.forEach(row => App.addConfigRow(row.table, row.material, row.quantity, 'cantidad', row.id));
         App.tableToText();
         const pending = Array.isArray(concept.ldhPendingStockMaterials)
             ? concept.ldhPendingStockMaterials.filter(value => typeof value === 'string') : [];
-        draftStatus.textContent = 'Despiece de Fusion cargado. Revisa los materiales y pulsa Guardar Concepto.' +
+        draftStatus.textContent = 'Despiece de Fusion cargado. Revisa los materiales y pulsa Guardar Concepto para elegir Crear nuevo o Actualizar existente.' +
             (pending.length ? ' Pendientes de Stock en Fusion: ' + pending.join(', ') + '.' : '');
         if(select.dataset.fusionCutGeometry){
             const verified=JSON.parse(select.dataset.fusionCutGeometry);
@@ -5155,13 +5263,34 @@ _uaPill(item){
         let existingIdx = selectedOldName
             ? this.state.concepts.findIndex(c => c && c.name === selectedOldName)
             : this.state.concepts.findIndex(c => c && c.name === name);
-        if (document.getElementById('cfgListSel').dataset.fusionDraft) {
-            const nameKey = value => String(value || '').normalize('NFD')
-                .replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
-            const used = [...this.state.concepts, ...(this.state.variableConceptsV1 || [])];
-            if (used.some(concept => nameKey(concept?.name) === nameKey(name))) {
-                return alert('Ya existe un concepto con ese nombre. Elige otro para guardar el despiece de Fusion.');
+        const fusionSel=document.getElementById('cfgListSel');
+        const fusionCreate=fusionSel.dataset.fusionDraft==='true';
+        if(fusionCreate){
+            const guard=window.LDH_CFG_CATALOG_PROTECTED_R1;
+            if(!guard?.isVerified())return alert('Espera a que se verifique el catálogo protegido de LDH.');
+            const destination=await window.LDHChooseFusionDestination(name,this.state.concepts||[],this.state.variableConceptsV1||[]);
+            if(!destination)return;
+            if(destination.mode==='update'){
+                const target=(this.state.concepts||[]).find(c=>c.name===destination.name);
+                if(!target)throw Error('El concepto ya no está disponible.');
+                const json=key=>fusionSel.dataset[key]?JSON.parse(fusionSel.dataset[key]):null;
+                const inc={name,vars,lines,units,stockLinks,cutsV1:json('fusionCuts'),cutGeometryV1:json('fusionCutGeometry'),assemblyPreviewV1:json('fusionAssemblyPreview'),commercialBarMmV1:6000};
+                // Changed stock mapping invalidates the geometric claim; require review in Fusion.
+                for(const [label,id] of Object.entries(json('fusionCutGeometryStock')||{}))if(stockLinks.lines[label]!==id&&inc.cutGeometryV1)delete inc.cutGeometryV1[label];
+                const actions=[];
+                const next=window.LDHMergeFusionDraftExisting(target,inc,json('fusionDriveLocal'),actions);
+                if(!confirm('Actualizar «'+target.name+'» (sin crear otro concepto)?\n'+actions.join('\n')+'\nSe mantienen los accesorios no enviados y la identidad del concepto.'))return;
+                await guard.saveFusionDraftExisting(target,next);
+                this.refreshConceptSelects();fusionSel.value=target.name;
+                this.loadConfigFromSel();
+                window.dispatchEvent(new CustomEvent('ldh:concept-saved',{detail:{oldName:target.name,name:target.name,concept:next}}));
+                alert('Concepto actualizado y confirmado en la nube. Ya puedes calcular las hojas de corte.');
+                return;
             }
+            // New means new, even if a different device created a namesake while the dialog was open.
+            const norm=window.LDH_CFG_CATALOG_CORE_V1.norm;
+            if([...this.state.concepts,...(this.state.variableConceptsV1||[])].some(c=>norm(c?.name)===norm(name)))return alert('Ya existe ese nombre. Elige actualizar existente o cambia el nombre.');
+            existingIdx=-1;
         }
         const existingConcept = existingIdx >= 0 ? this.state.concepts[existingIdx] : null;
 
@@ -5173,12 +5302,14 @@ _uaPill(item){
         const conceptNow = Date.now();
         const previousConcepts=JSON.parse(JSON.stringify(this.state.concepts||[]));
         const previousTombstones=JSON.parse(JSON.stringify(this.state.conceptTombstones||{}));
-        if(!this.state.conceptTombstones || typeof this.state.conceptTombstones !== 'object') this.state.conceptTombstones = {};
-        const normConceptKey = v => String(v || '').trim().toLowerCase();
-        if(selectedOldName && selectedOldName !== name){
-            this.state.conceptTombstones[normConceptKey(selectedOldName)] = conceptNow;
+        if(!fusionCreate){
+            if(!this.state.conceptTombstones || typeof this.state.conceptTombstones !== 'object') this.state.conceptTombstones = {};
+            const normConceptKey = v => String(v || '').trim().toLowerCase();
+            if(selectedOldName && selectedOldName !== name){
+                this.state.conceptTombstones[normConceptKey(selectedOldName)] = conceptNow;
+            }
+            delete this.state.conceptTombstones[normConceptKey(name)];
         }
-        delete this.state.conceptTombstones[normConceptKey(name)];
 
         const newConcept = Object.assign({}, existingConcept || {}, { name, vars, lines, units, stockLinks, _ldhUpdatedAtMs: conceptNow });
         if(driveRef)newConcept.driveLocalV1=driveRef;
@@ -5236,6 +5367,16 @@ _uaPill(item){
         const assemblySource=sameDraft?JSON.parse(assemblyDraft):sameRecipe?existingConcept.assemblyPreviewV1:null;
         const assembly=window.LDHValidateAssemblyPreviewV1(assemblySource,newConcept.cutGeometryV1,newConcept.cutsV1);
         if(assembly)newConcept.assemblyPreviewV1=assembly;else delete newConcept.assemblyPreviewV1;
+        if(fusionCreate){
+            // R129: "Crear nuevo" nunca entra en la fusión genérica de guardado local.
+            const saved=await window.LDH_CFG_CATALOG_PROTECTED_R1.saveFusionDraftNew(newConcept);
+            this.refreshConceptSelects();
+            fusionSel.value=saved.name;
+            this.loadConfigFromSel();
+            try{window.dispatchEvent(new CustomEvent('ldh:concept-saved',{detail:{oldName:'',name:saved.name,concept:saved}}));}catch(e){}
+            alert('Concepto nuevo guardado y confirmado en la nube. '+(saved.assemblyPreviewV1?'Miniatura de montaje guardada. ':requiresCuts?'Sin miniatura de montaje válida. ':''));
+            return;
+        }
         if(existingIdx >= 0) this.state.concepts[existingIdx] = newConcept;
         else {
             this.state.concepts.push(newConcept);
@@ -10818,7 +10959,61 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }catch(e){alert('Consulta sin confirmar. '+e.message);}
     finally{checkDrive.disabled=false;}
   };
-  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next){
+  async function saveFusionDraftExisting(target,next){
+    await opsChain;
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    if(!same(C.pick(currentCatalog(),target.name),target))throw Error('El concepto cambió. Vuelve a seleccionarlo.');
+    const fields=['lines','units','stockLinks','cutsV1','cutGeometryV1','commercialBarMmV1','fusionCutsRequiredV1','assemblyPreviewV1','driveLocalV1'];
+    const confirmed=await runTransaction(FB.db,async tx=>{
+      const {raw,record}=await serverRecord(tx,target.name);
+      if(!same(record,target))throw Error('El concepto cambió en otro equipo. No se ha guardado.');
+      const value={...record,_ldhUpdatedAtMs:Math.max(Date.now(),C.time(record)+1)};
+      for(const k of fields){if(Object.hasOwn(next,k))value[k]=next[k];else if(k==='assemblyPreviewV1')delete value[k];}
+      tx.update(REF,{concepts:raw.concepts.map(c=>c===record?value:c),updatedAt:serverTimestamp(),source:'guardado_concepto_individual'});
+      return value;
+    });
+    const {raw,record}=await runTransaction(FB.db,tx=>serverRecord(tx,target.name));
+    if(!same(record,confirmed))throw Error('El concepto no coincide con lo confirmado. Revisa el catálogo antes de reenviar.');
+    try{await applyRemote(C.cat(raw));}catch(e){throw Error('Actualización confirmada en nube. Falló la copia local. No reenvíes. '+e.message);}
+  }
+  // R129: alta atómica del concepto desde Fusion; nunca sustituye un homónimo.
+  async function saveFusionDraftNew(draft){
+    await opsChain;
+    if(!active||!user)throw Error('Espera a que LDH verifique la nube.');
+    const key=C.norm(draft?.name);
+    if(!key)throw Error('Nombre requerido.');
+    const collision=()=>[...currentCatalog().concepts,...(App.state.variableConceptsV1||[])].some(c=>C.norm(c?.name)===key);
+    const duplicateError=()=>Error('Ya existe ese concepto. Elige Actualizar concepto existente o cambia el nombre. No se ha sobrescrito.');
+    if(collision())throw duplicateError();
+    const tombTime=raw=>Object.entries(raw?.conceptTombstones||{}).reduce((max,[k,t])=>C.norm(k)===key?Math.max(max,Number(t)||0):max,0);
+    const expectedTomb=tombTime(latest);
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    const confirmed=await runTransaction(FB.db,async tx=>{
+      if(!active||!user)throw Error('Sesión o catálogo sin verificar.');
+      const snap=await tx.get(REF);
+      if(!snap.exists())throw Error('Catálogo no disponible.');
+      const raw=snap.data();
+      if(!Array.isArray(raw.concepts))throw Error('El catálogo remoto no es válido.');
+      if(raw.concepts.some(c=>C.norm(c?.name)===key)||collision())throw duplicateError();
+      const deleted=tombTime(raw);
+      if(deleted!==expectedTomb)throw Error('El nombre ha cambiado en otro equipo. Revisa el catálogo antes de crear el concepto.');
+      const value={...C.copy(draft),_ldhUpdatedAtMs:Math.max(Date.now(),deleted+1)};
+      const tombstones={...(raw.conceptTombstones||{})};
+      for(const k of Object.keys(tombstones))if(C.norm(k)===key)delete tombstones[k];
+      tx.update(REF,{concepts:[...raw.concepts,value],conceptTombstones:tombstones,updatedAt:serverTimestamp(),source:'guardado_concepto_individual'});
+      return value;
+    });
+    let verified;
+    try{verified=await runTransaction(FB.db,tx=>serverRecord(tx,confirmed.name));}
+    catch(e){throw Error('Alta enviada a la nube, pero no se pudo releer. Comprueba el catálogo antes de reenviar. '+e.message);}
+    if(!same(verified.record,confirmed))throw Error('El concepto no coincide con lo confirmado. Revisa el catálogo antes de reenviar.');
+    try{
+      await applyRemote(C.cat(verified.raw));
+      if(!same(C.pick(currentCatalog(),confirmed.name),confirmed)||!same(C.pick(localDB(),confirmed.name),confirmed))throw Error('La ficha local no coincide.');
+    }catch(e){throw Error('Alta confirmada en nube. Falló la copia local. No reenvíes. '+e.message);}
+    return confirmed;
+  }
+  window.LDH_CFG_CATALOG_PROTECTED_R1={saveFusionDraftNew,saveFusionDraftExisting,async saveDocumentation(target,next){
     await opsChain;
     const same=window.LDHConceptEskalaR1.sameRecord;
     if(!same(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
@@ -10880,4 +11075,5 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
 
 <script type="module" src="ldh-concept-eskala.mjs?v=20261217-1"></script>
 </body></html>
+
 
