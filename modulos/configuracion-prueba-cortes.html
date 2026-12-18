@@ -67,10 +67,10 @@
  }
  // Actualizar concepto (3D + cortes): la perfilería vinculada de Fusion sustituye íntegramente la antigua.
  // J127 no envía unidades en esta operación; se conservan accesorios, variables e identidad.
- async function currentFusionStock(){
+ async function currentFusionStock(readOnly=false){
    const state=()=>window.LDH_CFG_REMOTE_STOCK;
    if(typeof window.LDH_cfgLoadRemoteStock!=='function')throw Error('Stock real no disponible. Repite el envío.');
-   if(!state()?.loading)await window.LDH_cfgLoadRemoteStock(true);
+   if(!state()?.loading)await window.LDH_cfgLoadRemoteStock(true,{readOnly});
    for(let i=0;i<100&&state()?.loading;i++)await new Promise(r=>setTimeout(r,200));
    const stock=state();
    if(stock?.loading||!stock?.loaded||!stock?.reconciled||!Array.isArray(stock.catalogAllRows))throw Error('No se pudo verificar el Stock real. No se ha guardado.');
@@ -119,7 +119,10 @@
    if(!/^[a-f0-9]{64}$/.test(t.source)||!Array.isArray(t.sent)||!t.sent.length||t.sent.some(k=>!['model','pdf','cuts'].includes(k))||t.sent.includes('cuts')&&(!t.sent.includes('model')||!payload.fusionCutUpdateV1))throw Error('Envío incompleto.');
    const matches=list(kind).filter(c=>{const d=describe(c,kind);return d.id===t.id&&d.name===t.name&&d.stamp===t.stamp;});
    if(matches.length!==1||variable&&!t.id)throw Error('El concepto cambió o no es único. Recarga el catálogo en Fusion.');
-   const c=matches[0],before=describe(c,kind),ref=window.LDHDriveLocalV1.normalize(payload.driveLocalV1);
+   let c=matches[0];
+   // Snapshot before asynchronous reads; never keep a mutable reference to the editor.
+   if(!variable&&t.sent.includes('cuts'))c=JSON.parse(JSON.stringify(c));
+   const before=describe(c,kind),ref=window.LDHDriveLocalV1.normalize(payload.driveLocalV1);
    const actions=[];
    for(const k of ['model','pdf']){
      const files=r=>(r?.assets||[]).filter(a=>a.kind===k).map(a=>[a.sha256,a.name]);
@@ -129,7 +132,16 @@
    }
    const updating=t.sent.includes('cuts');
    if(updating&&variable&&c.type!=='simple')throw Error('Los conceptos compuestos necesitan despieces por modelo. No se ha guardado.');
-   const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions,await currentFusionStock()):null;
+   let stock=null,verifiedStandard=false;
+   if(updating){
+     stock=await currentFusionStock(!variable);
+     if(!variable){
+       // Confirm against the actual cloud record, not a local auto-link cache.
+       c=await guard().prepareFusionUpdate(c);
+       verifiedStandard=true;
+     }
+   }
+   const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions,stock):null;
    if(updating&&variable)merged.fusionSimpleImportV1=true;
    if(!confirm('ACTUALIZACIÓN DESDE FUSION · Este cambio se guardará en el concepto seleccionado de LDH.\nVincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe sustituye toda la perfilería antigua, incluidos los perfiles no enviados. Se conservan accesorios, identidad y planos no enviados. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
    const now=Math.max(Date.now(),Number(before.stamp)+1);
@@ -146,7 +158,7 @@
      }catch(e){if(a[i]===next)a[i]=c;throw e;}
    }else{
      next.fusionConceptIdV1=t.id||crypto.randomUUID();
-     await guard().saveDocumentation(c,next,updating);
+     await guard().saveDocumentation(c,next,updating,verifiedStandard);
    }
    alert(variable?'Cambios guardados en este PC. Comprueba la sincronización de LDH.':updating?'Despiece y 3D confirmados. Vuelve a calcular el concepto en Cálculo.':'Vinculación confirmada en el catálogo de LDH.');
    return false;
@@ -9063,7 +9075,7 @@ window.ejecutarDevolucion = function(matId, maxQty){
     return snap.docs.map(d => ({id:d.id, ...d.data()})).filter(x => x && (x.name || x.material || x.matName));
   }
 
-  window.LDH_cfgLoadRemoteStock = async function(force=false){
+  window.LDH_cfgLoadRemoteStock = async function(force=false,{readOnly=false}={}){
     const state = window.LDH_CFG_REMOTE_STOCK;
     if(state.loading) return;
     if(state.loaded && !force) return;
@@ -9117,7 +9129,7 @@ window.ejecutarDevolucion = function(matId, maxQty){
       setInfo(state.source);
 
       try{
-        if(window.App && typeof App.autoLinkCfgRowsByExactName === 'function') App.autoLinkCfgRowsByExactName();
+        if(!readOnly && window.App && typeof App.autoLinkCfgRowsByExactName === 'function') App.autoLinkCfgRowsByExactName();
         if(window.App && typeof App.renderCfgStockResults === 'function') App.renderCfgStockResults();
       }catch(e){}
     }catch(e){
@@ -10913,10 +10925,57 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }catch(e){alert('Consulta sin confirmar. '+e.message);}
     finally{checkDrive.disabled=false;}
   };
-  window.LDH_CFG_CATALOG_PROTECTED_R1={async saveDocumentation(target,next,updating=false){
+  // Fusion cut updates only: compare records after the same automatic Stock
+  // link normalization as the local editor, on copies and without saving.
+  function comparableFusionRecord(record){
+    if(!record)return null;
+    const c=C.copy(record),links=c.stockLinks||{};
+    if(typeof links!=='object'||Array.isArray(links))return c;
+    const next={...links};
+    for(const kind of ['lines','units']){
+      const original=links[kind];
+      if(original!=null&&(typeof original!=='object'||Array.isArray(original)))return c;
+      const map={...original};
+      for(const formula of Array.isArray(c[kind])?c[kind]:[]){
+        const name=String(formula||'').split('=')[0].trim();
+        if(!name)continue;
+        const key=App._cfgExactNameKey(name);
+        const keys=Object.keys(map).filter(k=>App._cfgExactNameKey(k)===key);
+        // Ambiguous bindings are not an automatic normalization.
+        if(keys.length>1)return c;
+        const oldKey=keys[0],oldId=String(oldKey?map[oldKey]||'':'').trim();
+        const material=oldId?App._cfgFindStockMaterialById(oldId):App._cfgFindExactStockMaterial(name,kind==='lines'?'Hierro':'');
+        if(!material?.id)continue;
+        const id=String(material.id);
+        if(oldKey&&oldKey!==name)delete map[oldKey];
+        Object.defineProperty(map,name,{value:id,writable:true,enumerable:true,configurable:true});
+      }
+      next[kind]=map;
+    }
+    c.stockLinks=next;return c;
+  }
+  function sameFusionRecord(a,b){
+    const same=window.LDHConceptEskalaR1.sameRecord;
+    if(same(a,b))return true;
+    const stock=window.LDH_CFG_REMOTE_STOCK;
+    if(!a||!b||!stock?.loaded||!stock.reconciled||stock.loading)return false;
+    try{return same(comparableFusionRecord(a),comparableFusionRecord(b));}catch(_){return false;}
+  }
+  async function prepareFusionUpdate(selected){
+    await opsChain;
+    // All substantive fields, revision and historical bindings must agree.
+    // Only verified automatic link additions/aliases may differ locally.
+    const local=C.pick(currentCatalog(),selected.name);
+    if(!sameFusionRecord(local,selected))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
+    const {record}=await runTransaction(FB.db,tx=>serverRecord(tx,selected.name));
+    if(!sameFusionRecord(record,selected))throw Error('El concepto cambió realmente en la nube. Recarga el catálogo en Fusion.');
+    return C.copy(record);
+  }
+  window.LDH_CFG_CATALOG_PROTECTED_R1={prepareFusionUpdate,async saveDocumentation(target,next,updating=false,verifiedStandard=false){
     await opsChain;
     const same=window.LDHConceptEskalaR1.sameRecord;
-    if(!same(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
+    const sameLocal=updating&&verifiedStandard?sameFusionRecord:same;
+    if(!sameLocal(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
     const fields={driveLocalV1:window.LDHDriveLocalV1.normalize(next.driveLocalV1),fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1};
     if(updating)for(const k of ['lines','stockLinks','cutsV1','cutGeometryV1','commercialBarMmV1','fusionCutsRequiredV1','assemblyPreviewV1','fabricationMetricsV1'])if(Object.hasOwn(next,k))fields[k]=next[k];
     const matches=c=>Object.keys(fields).every(k=>same({v:c[k]},{v:fields[k]}))&&(!updating||!!fields.assemblyPreviewV1||!c.assemblyPreviewV1);
