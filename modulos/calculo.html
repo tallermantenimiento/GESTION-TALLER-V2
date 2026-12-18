@@ -332,7 +332,7 @@ window.LDHFabricationMetricsV1=(()=>{
  const retain=(previous,next)=>{const m=read(previous);return m&&signature(previous)===signature(next)?bind(m,next):null;};
  return {signature,validate,bind,read,retain};
 })();
-/* LDH ESTIMADOR FABRICACION E5 — comparación de corte y retales; preparación y montaje regulables, consulta local. */
+/* LDH ESTIMADOR FABRICACION E6 — piezas de despiece y evidencia geométrica Fusion separadas; consulta local. */
 window.LDHFabricationEstimateV1=(()=>{
  const api=window.LDHFabricationMetricsV1;
  const num=x=>Number.isFinite(Number(x))&&Number(x)>0?Number(x):0;
@@ -340,7 +340,7 @@ window.LDHFabricationEstimateV1=(()=>{
  const parse=x=>{if(typeof x==='string'){const [name,rhs]=x.split('=');const [q,k]=(rhs||'').split('*');return {name,qty:num(q?.replace(',','.')),key:k?.trim()||'cantidad'};}return {name:x?.name||x?.nombre||x?.material||'',qty:num(x?.qty??x?.cantidad??x?.mm??x?.total),key:x?.var||x?.variable||x?.multVar||'cantidad'};};
  const noFabrication=n=>/pintura|disolvente|solvente|ral\b/i.test(n);
  function estimate(parts,rows,opts={}){
-  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0};
+  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,approxJoints:0};
   let seriesWork=0,validParts=0;
   // Planned bars are counted exactly once, across matching materials and finishes.
   for(const row of rows||[]){
@@ -385,20 +385,36 @@ window.LDHFabricationEstimateV1=(()=>{
     const cs=r.cutsV1?.[x.name],exact=Array.isArray(cs)&&cs.length&&cs.every(a=>num(a.mm)&&Number.isSafeInteger(a.qty)&&a.qty>0)&&Math.abs(cs.reduce((s,a)=>s+a.mm*a.qty,0)-x.qty)<.01;
     const count=exact?cs.reduce((s,a)=>s+a.qty,0)*mult:Math.max(1,Math.ceil(x.qty/600))*mult;
     linePieces+=count;
+    if(exact)c.exactPieces+=count;else c.estimatedPieces+=count;
     if(!exact||/pletina/i.test(x.name)){missing+=count;missingMm+=x.qty*mult;}
    }
-   for(const raw of r.units||r.unidades||[]){const x=parse(raw);if(noFabrication(x.name)||x.key==='color')continue;other+=x.qty*num(v?.[x.key]??q);if(x.key!=='cantidad')compatible=false;}
+   for(const raw of r.units||r.unidades||[]){const x=parse(raw);if(noFabrication(x.name)||x.key==='color')continue;other+=x.qty*num(v?.[x.key]??q);}
+   // Accessories have their own handling, not automatic structural welds.
    const m=compatible?api.read(r):null;
-   const predicted=Math.max(linePieces+other,(m?.independentPiecesCount||0)*q);
-   if(!predicted)continue;validParts++;c.pieces+=predicted;
+   const bodyCount=(m?.independentPiecesCount||0)*q;
+   const predicted=linePieces||bodyCount;
+   const handling=linePieces?linePieces+other:Math.max(bodyCount,other);
+   if(!handling)continue;validParts++;c.pieces+=predicted;c.accessories+=other;
    const j=m?.jointsSummaryV1;
-   const contacts=j?(j.contactPairs+(j.fusedCandidates||0))*q:null;
-   const rough=Math.max(0,predicted-q);
-   const incomplete=!m||m.status!=='estimated'||j?.fusedCandidates===null||j?.unresolvedPairs>0;
-   // A zero contact count on multi-piece geometry is not proof of no welds.
-   const joints=contacts===null||incomplete||(!contacts&&predicted>q)?Math.max(contacts||0,rough):contacts;
+   let joints=0;
+   if(m&&j){
+    c.fusionParts++;c.fusionBodies+=bodyCount;
+    const contacts=j.contactPairs*q,candidates=(j.fusedCandidates||0)*q;
+    c.contactPairs+=contacts;c.fusedCandidates+=candidates;c.unresolvedPairs+=j.unresolvedPairs*q;
+    joints=contacts+candidates;
+    const incomplete=m.status!=='estimated'||j.fusedCandidates===null||j.unresolvedPairs>0;
+    if(incomplete)c.incompleteFusion++;
+    if(incomplete||(!joints&&predicted>q))c.unknown++;
+    // Use Fusion's measured contacts/candidates as received, never inflate them
+    // to pieces minus one. For no evidence only, retain an explicitly separate
+    // time approximation if a multi-piece structure may require assembly.
+    if(!joints&&predicted>q){const rough=Math.max(0,predicted-q);c.approxJoints+=rough;joints=rough;}
+   }else{
+    c.missingFusion++;c.unknown++;
+    // Legacy recipes: approximate from structural pieces, not accessory units.
+    joints=Math.max(0,linePieces-q);c.approxJoints+=joints;
+   }
    c.joints+=joints;
-   if(incomplete||!contacts&&predicted>q)c.unknown++;
    if(missing)c.unknown++;
    expectedCuts+=linePieces;
    // La repetición ahorra un poco de manipulación/posicionamiento, no cordones ni repasos.
@@ -410,7 +426,7 @@ window.LDHFabricationEstimateV1=(()=>{
     if(size&&quantity){sectionSum+=size*quantity;sectionQty+=quantity;}
    }
    const sizeFactor=sectionQty?Math.max(.65,Math.min(2.5,Math.sqrt(sectionSum/sectionQty/40))):1;
-   seriesWork+=predicted*1.6*handlingSeries+joints*7.5*sizeFactor;
+   seriesWork+=handling*1.6*handlingSeries+joints*7.5*sizeFactor;
   }
   if(!validParts)return null;
   const fallbackCuts=Math.max(0,expectedCuts-c.cuts);
@@ -535,7 +551,18 @@ window.LDHFabricationEstimateV1=(()=>{
    const headline=document.createElement('div');headline.style.cssText='font-size:28px;font-weight:800;color:#9bd5ff';headline.textContent=days(e.days)+' de trabajo';results.append(headline);
    const detail=document.createElement('p');detail.textContent=hours(e.hours)+' de mano de obra · intervalo orientativo: '+days(e.low)+' a '+days(e.high);results.append(detail);
    const blocks=document.createElement('p');blocks.style.cssText='font-weight:700;color:#dbeafe';blocks.textContent='Preparación: '+hours(e.preparationHours)+' · Montaje: '+hours(e.assemblyHours);results.append(blocks);
-   const metrics=document.createElement('p');metrics.textContent=[['piezas',e.counts.pieces],['uniones estimadas',e.counts.joints],['cortes',e.counts.cuts],['barras estimadas',e.counts.bars],['cambios de tope estimados',e.counts.stops],['cambios de ángulo detectados',e.counts.angles],['retales intermedios reutilizados',e.counts.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
+   const metrics=document.createElement('p');const c=e.counts;
+   metrics.textContent=[['piezas del despiece',c.pieces],['cortes',c.cuts],['barras estimadas',c.bars],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
+   const evidence=document.createElement('p');evidence.textContent=[
+    c.exactPieces?fmt(c.exactPieces)+' piezas con despiece exacto':'',
+    c.estimatedPieces?fmt(c.estimatedPieces)+' piezas estimadas por longitud':'',
+    c.accessories?fmt(c.accessories)+' unidades de receta aparte (sin asignarles soldaduras automáticamente)':'',
+    c.fusionParts?'Fusion: '+fmt(c.fusionBodies)+' cuerpos sólidos visibles · '+fmt(c.contactPairs)+' contactos detectados · '+fmt(c.fusedCandidates)+' candidatos de unión dentro de cuerpos':'',
+    c.unresolvedPairs?fmt(c.unresolvedPairs)+' pares pendientes de comprobar':'',
+    c.approxJoints?fmt(c.approxJoints)+' uniones aproximadas solo para estimar tiempo, sin evidencia geométrica suficiente':'',
+    c.incompleteFusion?'Análisis de contactos Fusion incompleto; posibles uniones no detectadas':'',
+    c.missingFusion?'Sin métricas Fusion válidas en '+fmt(c.missingFusion)+' receta(s); aproxima por despiece':''
+   ].filter(Boolean).join(' · ');results.append(evidence);
    if(e.counts.retals){const handling=document.createElement('p');handling.textContent='Manipulación de retales incluida en preparación: '+hours(e.retalHours);results.append(handling);}
    if(specs!==undefined&&panel.open){
     if(compared===undefined)compared=comparePlans(parts,rows,specs,selectedMode,allowance);
@@ -552,7 +579,7 @@ window.LDHFabricationEstimateV1=(()=>{
      const foot=document.createElement('p');foot.className='muted';foot.textContent='Mismos factores y cantidades; serie con margen '+allowance+'. Retal intermedio: 1 min 30 s por apartar y recuperar, ajustado por el factor de preparación. Empate si difieren menos de un minuto. No cambia el método seleccionado.';section.append(foot);
     }
    }
-   const note=document.createElement('p');note.className='muted';note.textContent=(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
+   const note=document.createElement('p');note.className='muted';note.textContent=(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Los contactos y candidatos no certifican soldaduras. Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
   }
   panel.ontoggle=()=>{if(panel.open&&!panel.hidden)refresh();};
   listeners.set(id,reset=>{if(reset)restore();refresh();});refresh();panel.open=wasOpen;
