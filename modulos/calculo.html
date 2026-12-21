@@ -3196,7 +3196,7 @@ window.LDHFabricationEstimateV1=(()=>{
 
     calculate(){
       const concept = this.concept;
-      const visualCuts=[],estimationInputs=[];
+      const visualCuts=[],estimationInputs=[],retalBuckets=new Map();
       const ref = document.getElementById("refInput").value.trim();
       const company = document.getElementById("companySelect").value.trim();
       const currentIdent = refIdentification(this.agendaHandoff,ref,this.agendaHandoff && (this.agendaHandoff.displayReference||this.agendaHandoff.display_ref));
@@ -3209,6 +3209,8 @@ window.LDHFabricationEstimateV1=(()=>{
         window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),[],"",false);
         try{window.LDHFabricationEstimateV1.mount(document.getElementById("ldhSimpleCutView"),[],[],false);}catch(_){}
         this.last = null;
+        this.lastRetalBuckets=null;
+        window.LDHMaterialListsR1?.refreshSimpleRetals();
         return;
       }
 
@@ -3277,8 +3279,10 @@ window.LDHFabricationEstimateV1=(()=>{
             visualCuts.push({name:row.name,buckets:plan&&!invalid?plan.buckets:[],unavailable:!plan||invalid});
             estimationInputs.push({name:row.name,cuts:recipeCuts,unavailable:!plan||invalid});
           }
-          return {...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
+          const entry={...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
             cutPlanInvalid:invalid,cutPlanMissing:missing,offcut_mm:plan&&!invalid?plan.remainder:null};
+          if(!row.pletina_mm&&plan&&!invalid)retalBuckets.set(entry,plan.buckets);
+          return entry;
         }));
       }
       (concept.units || concept.unidades || []).forEach(line=>{
@@ -3347,7 +3351,9 @@ window.LDHFabricationEstimateV1=(()=>{
         paintMaterialId:selectedPaintId,
         paintMaterialName:selectedPaint ? stockMaterialName(selectedPaint) : ""
       };
+      this.lastRetalBuckets=retalBuckets;
       this.renderResults(lineales, unidades, barras, accesorios);
+      window.LDHMaterialListsR1?.refreshSimpleRetals();
       window.LDHCutViewR1.mount(document.getElementById("ldhSimpleCutView"),visualCuts,[concept.name,inputs.cantidad+" unidades",ref,company].filter(Boolean).join(" · "),false,[{partId:"",concept}]);
       try{window.LDHFabricationEstimateV1.mount(document.getElementById("ldhSimpleCutView"),[{recipe:concept,variables:inputs,calibrationKey:window.LDHFabricationEstimateV1.standardKey(concept),calibrationName:concept.name}],visualCuts,!this.agendaHandoff,estimationInputs);}catch(e){console.warn("[LDH estimación]",e);}
     },
@@ -4168,12 +4174,41 @@ function rows(plan,kind){
   return {name:m.name,finish:m.ironType||'',amount,bars:kind==='units'?'':bars,remainder:linear?(known?fmt(rest)+' mm':'No calculable'):'',utilization:linear?(use||'—'):'',review:known&&lower<m.bars?'Mín. teórico: '+lower+' barras; encaje no garantizado':'',sources};
  });
 }
+function retalSummary(plan){
+ const groups=[];let totalCount=0,totalMm=0,unknown=0;
+ const num=v=>Number(v).toLocaleString('es-ES',{maximumFractionDigits:6});
+ for(const m of plan.materials){
+  if(m.kind==='unit'||m.pletina)continue;
+  const name=[m.name,m.ironType].filter(Boolean).join(' · ');
+  const buckets=m.buckets,kerf=Number(plan.kerf??2);
+  const known=!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&Array.isArray(buckets)&&buckets.length>0&&buckets.length===Number(m.bars)&&buckets.every(b=>Number.isFinite(b.used)&&b.used>=0&&b.used<=6000+1e-7&&Array.isArray(b.cuts)&&b.cuts.length>0&&Math.abs(b.cuts.reduce((sum,c)=>sum+Number(c.mm)+kerf,0)-b.used)<1e-5)&&m.remainder!=null&&Math.abs(buckets.reduce((sum,b)=>sum+Math.max(0,6000-b.used),0)-Number(m.remainder))<1e-5;
+  if(!known){unknown++;groups.push({name,detail:'No calculable (sin distribución verificada)',count:0,mm:0,known:false});continue;}
+  const lengths=new Map();let count=0,mm=0;
+  for(const b of buckets){
+   const rest=Math.max(0,6000-b.used);
+   if(rest<=1e-7)continue; // discard only floating-point zero, not short scraps
+   const k=Math.round(rest*1e8)/1e8;
+   lengths.set(k,(lengths.get(k)||0)+1);count++;mm+=rest;
+  }
+  const detail=[...lengths].sort(([a],[b])=>b-a).map(([length,qty])=>qty+' de '+num(length)+' mm').join(' · ')||'Sin sobrantes';
+  totalCount+=count;totalMm+=mm;groups.push({name,detail,count,mm,known:true,total:count+' '+(count===1?'retal':'retales')+' · '+num(mm)+' mm'});
+ }
+ return {groups,unknown,totalCount,totalMm,total:(unknown?'Total verificable: ':'Total sobrantes: ')+totalCount+' '+(totalCount===1?'retal':'retales')+' · '+num(totalMm)+' mm',note:unknown?'No incluye '+unknown+' '+(unknown===1?'perfil sin distribución verificada.':'perfiles sin distribución verificada.'):'Incluye todos los sobrantes finales positivos, también los pequeños. No implica que sean aprovechables.'};
+}
+function retalLines(summary){
+ if(!summary?.groups.length)return [];
+ return ['', 'RESUMEN DE RETALES FINALES', ...summary.groups.flatMap(x=>[x.name,'    '+x.detail,...(x.known?['    '+x.total]:[])]),summary.total,summary.note];
+}
+function retalTable(summary){
+ if(!summary?.groups.length)return '';
+ return '<h3>Resumen de retales finales</h3><table><thead><tr><th>Perfil / acabado</th><th>Cantidad por longitud</th><th>Total</th></tr></thead><tbody>'+summary.groups.map(x=>'<tr><td><strong>'+e(x.name)+'</strong></td><td>'+e(x.detail)+'</td><td>'+e(x.total||'—')+'</td></tr>').join('')+'</tbody></table><p><strong>'+e(summary.total)+'</strong></p><p class="muted">'+e(summary.note)+'</p>';
+}
 function report(plan,kind){
  const title=kind==='units'?'ACCESORIOS / UNIDADES':'MATERIAL / PERFILERÍA';
  const items=rows(plan,kind);
- return {title,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',foot:kind==='bars'?'Sobrante total = suma de retales después de cortar (no un único retal). Aprovechamiento = longitud de piezas / longitud de barras compradas. El mínimo teórico incluye el ancho de corte y no garantiza que las piezas encajen.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
+ return {title,retals:kind==='bars'?retalSummary(plan):null,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',foot:kind==='bars'?'Sobrante total = suma de retales después de cortar (no un único retal). Aprovechamiento = longitud de piezas / longitud de barras compradas. El mínimo teórico incluye el ancho de corte y no garantiza que las piezas encajen.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
 }
-function lines(r){if(r.customLines)return r.customLines;return ['LDH PLATFORM | '+r.title,r.meta,r.warning,'',...r.items.flatMap(x=>[[x.name,x.finish,x.amount,x.bars].filter(Boolean).join(' | '),...(x.remainder||x.utilization?['    '+[x.remainder&&'Sobrante total: '+x.remainder,x.utilization&&'Aprovechamiento: '+x.utilization].filter(Boolean).join(' | ')]:[]),...(x.review?['    '+x.review]:[]),...x.sources.map(s=>'    '+s.concept+' — '+s.quantity),'']),r.total,r.foot].filter(x=>x!==undefined);}
+function lines(r){if(r.customLines)return r.customLines;return ['LDH PLATFORM | '+r.title,r.meta,r.warning,'',...r.items.flatMap(x=>[[x.name,x.finish,x.amount,x.bars].filter(Boolean).join(' | '),...(x.remainder||x.utilization?['    '+[x.remainder&&'Sobrante total: '+x.remainder,x.utilization&&'Aprovechamiento: '+x.utilization].filter(Boolean).join(' | ')]:[]),...(x.review?['    '+x.review]:[]),...x.sources.map(s=>'    '+s.concept+' — '+s.quantity),'']),r.total,r.foot,...retalLines(r.retals)].filter(x=>x!==undefined);}
 function txt(r){return lines(r).join('\n');}
 function wrap(line,limit=90){let out=[];while(line.length>limit){let i=line.lastIndexOf(' ',limit);if(i<1)i=limit;out.push(line.slice(0,i));line=line.slice(i).trimStart()}out.push(line);return out;}
 function pdf(r){
@@ -4190,7 +4225,7 @@ function pdf(r){
  const start=data.length;data+='xref\n0 '+objs.length+'\n0000000000 65535 f \n'+offset.slice(1).map(x=>String(x).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+objs.length+' /Root 1 0 R >>\nstartxref\n'+start+'\n%%EOF\n';return new Blob([data],{type:'application/pdf'});
 }
 function download(file){const url=URL.createObjectURL(file),a=document.createElement('a');a.href=url;a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
-function table(r){const bars=r.title.includes('PERFILERÍA');return '<table><thead><tr><th>Material</th><th>Necesidad</th>'+(bars?'<th>Barras</th><th>Sobrante total</th><th>Aprovechamiento</th>':'')+'<th>Concepto / partida</th></tr></thead><tbody>'+r.items.map(x=>'<tr><td><strong>'+e(x.name)+'</strong>'+(x.finish?'<div class="muted">'+e(x.finish)+'</div>':'')+'</td><td>'+e(x.amount)+'</td>'+(bars?'<td>'+e(x.bars)+(x.review?'<div class="muted" style="font-size:0.85em">'+e(x.review)+'</div>':'')+'</td><td>'+e(x.remainder)+'</td><td>'+e(x.utilization)+'</td>':'')+'<td>'+x.sources.map(s=>'<div style="padding:3px 0">'+e(s.concept)+' <b>· '+e(s.quantity)+'</b></div>').join('')+'</td></tr>').join('')+'</tbody></table>'+(r.total?'<p><b>'+e(r.total)+'</b></p>':'')+(r.items.length?'':'<p class="muted">Sin partidas.</p>')+(r.foot?'<p class="muted">'+e(r.foot)+'</p>':'');}
+function table(r){const bars=r.title.includes('PERFILERÍA');return '<table><thead><tr><th>Material</th><th>Necesidad</th>'+(bars?'<th>Barras</th><th>Sobrante total</th><th>Aprovechamiento</th>':'')+'<th>Concepto / partida</th></tr></thead><tbody>'+r.items.map(x=>'<tr><td><strong>'+e(x.name)+'</strong>'+(x.finish?'<div class="muted">'+e(x.finish)+'</div>':'')+'</td><td>'+e(x.amount)+'</td>'+(bars?'<td>'+e(x.bars)+(x.review?'<div class="muted" style="font-size:0.85em">'+e(x.review)+'</div>':'')+'</td><td>'+e(x.remainder)+'</td><td>'+e(x.utilization)+'</td>':'')+'<td>'+x.sources.map(s=>'<div style="padding:3px 0">'+e(s.concept)+' <b>· '+e(s.quantity)+'</b></div>').join('')+'</td></tr>').join('')+'</tbody></table>'+(r.total?'<p><b>'+e(r.total)+'</b></p>':'')+(r.items.length?'':'<p class="muted">Sin partidas.</p>')+(r.foot?'<p class="muted">'+e(r.foot)+'</p>':'')+retalTable(r.retals);}
 function print(r){const w=window.open('','_blank');if(!w)return alert('Permite ventanas emergentes para imprimir.'); w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>'+e(r.title)+'</title><style>@page{size:A4;margin:13mm}body{font:12px Arial;color:#111}h1{font-size:20px;color:#143654}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #aaa;text-align:left;padding:7px;vertical-align:top}tr{break-inside:avoid}thead{display:table-header-group}.muted{color:#555}</style><h1>LDH PLATFORM · '+e(r.title)+'</h1><p>'+e(r.meta)+'</p><p>'+e(r.warning)+'</p>'+ (r.html??table(r))+'</html>');w.document.close();w.focus();w.print();}
 function reportActions(host,get,kind){
  host.replaceChildren();host.className='toolbar no-print';host.style.cssText='display:flex;flex-wrap:wrap;gap:7px;margin:12px 0';
@@ -4200,9 +4235,10 @@ function reportActions(host,get,kind){
 }
 function toolbar(host,get,kind){reportActions(host,()=>{const p=get();return p?report(p,kind):null;},kind);}
 function mount(host,plan){host.innerHTML='';for(const [kind,title] of [['bars','Perfilería / material lineal'],['units','Accesorios / unidades']]){const section=document.createElement('section');section.style.cssText='border:1px solid #38506a;border-radius:12px;padding:12px;margin:12px 0;overflow:auto';section.innerHTML='<h3>'+title+'</h3>'+table(report(plan,kind));const bar=document.createElement('div');section.append(bar);toolbar(bar,()=>plan,kind);host.append(section);}}
-function simplePlan(){const a=window.App?.last;if(!a)return null;const p={partId:'simple',concept:a.concept,reference:a.ref};const materials=(a.barras||[]).map(x=>({kind:'bar',name:x.name||x.mat,mm:x.total_mm,bars:x.barras_necesarias,pletina:x.pletina_mm,estimated:!x.cutPlanVerified,requiredMissing:x.cutPlanMissing,cutPlanInvalid:x.cutPlanInvalid,ironType:document.getElementById('ironType')?.value||'',remainder:x.offcut_mm,perPart:{simple:x.total_mm}}));const units=new Map();for(const x of a.accesorios||[]){if(!(x.qty>0))continue;const k=(x.stockMatId||x.name||x.mat)+'|'+(x.unit||'ud');if(!units.has(k))units.set(k,{kind:'unit',name:x.name||x.mat,unit:x.unit||'ud',qty:0,perPart:{simple:0}});const u=units.get(k);u.qty+=Number(x.qty);u.perPart.simple=u.qty;}return{parts:[p],materials:[...materials,...units.values()],masterReference:a.ref,masterConcept:a.concept,company:a.company,errors:[]};}
-window.LDHMaterialListsR1={mount,report,pdf,txt,rows,reportActions};
-for(const [id,kind] of [['barRows','bars'],['unitRows','units']]){const section=document.getElementById(id)?.closest('section');if(section){const h=document.createElement('div');section.querySelector('table').after(h);toolbar(h,simplePlan,kind);}}
+function simplePlan(){const a=window.App?.last;if(!a)return null;const p={partId:'simple',concept:a.concept,reference:a.ref};const materials=(a.barras||[]).map(x=>({kind:'bar',name:x.name||x.mat,mm:x.total_mm,bars:x.barras_necesarias,pletina:x.pletina_mm,estimated:!x.cutPlanVerified,requiredMissing:x.cutPlanMissing,cutPlanInvalid:x.cutPlanInvalid,ironType:document.getElementById('ironType')?.value||'',remainder:x.offcut_mm,buckets:window.App?.lastRetalBuckets?.get(x),perPart:{simple:x.total_mm}}));const units=new Map();for(const x of a.accesorios||[]){if(!(x.qty>0))continue;const k=(x.stockMatId||x.name||x.mat)+'|'+(x.unit||'ud');if(!units.has(k))units.set(k,{kind:'unit',name:x.name||x.mat,unit:x.unit||'ud',qty:0,perPart:{simple:0}});const u=units.get(k);u.qty+=Number(x.qty);u.perPart.simple=u.qty;}return{parts:[p],materials:[...materials,...units.values()],masterReference:a.ref,masterConcept:a.concept,company:a.company,errors:[]};}
+function refreshSimpleRetals(){const host=document.getElementById('ldhSimpleRetalSummary');if(!host)return;const p=simplePlan();host.innerHTML=p?retalTable(retalSummary(p)):'';}
+window.LDHMaterialListsR1={mount,report,pdf,txt,rows,reportActions,retalSummary,refreshSimpleRetals};
+for(const [id,kind] of [['barRows','bars'],['unitRows','units']]){const section=document.getElementById(id)?.closest('section');if(section){const h=document.createElement('div');section.querySelector('table').after(h);if(kind==='bars'){const retals=document.createElement('div');retals.id='ldhSimpleRetalSummary';h.before(retals);refreshSimpleRetals();}toolbar(h,simplePlan,kind);}}
 })();
 </script>
 
