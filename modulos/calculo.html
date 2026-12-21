@@ -326,16 +326,33 @@ window.LDHFabricationMetricsV1=(()=>{
      !(j.fusedCandidates===null||integer(j.fusedCandidates))||
      m.verifiedCutEnds!==m.squareEnds+m.angledEnds||m.verifiedCutEnds>2*m.cutPiecesCount||
      j.contactPairs>j.testedPairs)return null;
-  return {version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
+  let prefab;
+  if(Object.hasOwn(m,'prefabricatedV1')){
+   const p=m.prefabricatedV1;
+   if(!p||!integer(p.pieces)||p.pieces<1||!integer(p.bodies)||p.bodies<p.pieces||p.bodies>m.independentPiecesCount||!p.linkedUnits||typeof p.linkedUnits!=='object'||Array.isArray(p.linkedUnits))return null;
+   const entries=Object.entries(p.linkedUnits);
+   if(entries.length>250||entries.some(([name,n])=>!name||name.length>250||['__proto__','constructor','prototype'].includes(name)||!integer(n)||n<1)||entries.reduce((sum,[,n])=>sum+n,0)>p.pieces)return null;
+   prefab={pieces:p.pieces,bodies:p.bodies,linkedUnits:Object.fromEntries(entries)};
+  }
+  return {...(prefab?{prefabricatedV1:prefab}:{}),version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
  };
- const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);return v&&v.cutPiecesCount===count?{...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)}:null;};
+ const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);if(!v||v.cutPiecesCount!==count)return null;
+  if(v.prefabricatedV1){
+   const units=new Map();
+   for(const row of r?.units||r?.unidades||[]){
+    const match=typeof row==='string'&&/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad\s*$/i.exec(row);
+    if(match){const n=match[1].trim();units.set(n,(units.get(n)||0)+Number(match[2].replace(',','.')));}
+   }
+   if(Object.entries(v.prefabricatedV1.linkedUnits).some(([n,q])=>(units.get(n)||0)<q))return null;
+  }
+  return {...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)};};
  const read=r=>{const m=r?.fabricationMetricsV1;return m&&(m.recipeSignature===signature(r)||m.geometrySignature===geometrySignature(r))?bind(m,r):null;};
  const retain=(previous,next)=>{const m=read(previous);return m&&geometrySignature(previous)===geometrySignature(next)?bind(m,next):null;};
- const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
+ const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos'+(v.prefabricatedV1?' · '+v.prefabricatedV1.pieces+' prefabricados sin fabricación interna':'')+' · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
  const diagnose=r=>{const m=r?.fabricationMetricsV1;if(!m)return 'no se recibieron métricas';if(!validate(m))return 'métricas inválidas o incompletas en origen';if(!bind(m,r))return 'recuento Fusion no coincide con despiece';if(!read(r))return 'métricas de otra revisión de la receta';return 'métricas válidas';};
  return {signature,geometrySignature,validate,bind,read,retain,diagnose,describeIncoming};
 })();
-/* LDH ESTIMADOR FABRICACION E10 — calibración opcional por concepto; conserva E9. */
+/* LDH ESTIMADOR FABRICACION E11 — prefabricados explícitos; conserva calibración E10. */
 window.LDHFabricationEstimateV1=(()=>{
  const api=window.LDHFabricationMetricsV1;
  const num=x=>Number.isFinite(Number(x))&&Number(x)>0?Number(x):0;
@@ -343,7 +360,7 @@ window.LDHFabricationEstimateV1=(()=>{
  const parse=x=>{if(typeof x==='string'){const [name,rhs]=x.split('=');const [q,k]=(rhs||'').split('*');return {name:name.trim(),qty:num(q?.replace(',','.')),key:k?.trim()||'cantidad'};}return {name:x?.name||x?.nombre||x?.material||'',qty:num(x?.qty??x?.cantidad??x?.mm??x?.total),key:x?.var||x?.variable||x?.multVar||'cantidad'};};
  const noFabrication=n=>/pintura|disolvente|solvente|ral\b/i.test(n);
  function estimate(parts,rows,opts={}){
-  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,approxJoints:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
+  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
   let validParts=0;
   const prepFactor=num(opts.preparationFactor)||num(opts.factor)||1,assemblyFactor=num(opts.assemblyFactor)||num(opts.factor)||1;
   const cutFactor=num(opts.cutFactor)||prepFactor;
@@ -400,12 +417,23 @@ window.LDHFabricationEstimateV1=(()=>{
     if(exact)c.exactPieces+=count;else c.estimatedPieces+=count;
     if(!exact){missing+=count;if(!plate)missingMm+=x.qty*mult;}
    }
-   for(const raw of r.units||r.unidades||[]){const x=parse(raw);if(noFabrication(x.name)||x.key==='color')continue;const count=x.qty*num(v?.[x.key]??q);other+=count;if(/pletina/i.test(x.name))c.plates+=count;}
-   // Accessories have their own handling, not automatic structural welds.
-   const m=compatible?api.read(r):null;
+   // Explicit prefab quantities are already finished units, even if named pletina.
+   const m=compatible?api.read(r):null,prefab=m?.prefabricatedV1;
+   const linked=new Map(Object.entries(prefab?.linkedUnits||{}));
+   for(const raw of r.units||r.unidades||[]){
+    const x=parse(raw),mult=num(v?.[x.key]??q);
+    const taken=x.key==='cantidad'?Math.min(x.qty,linked.get(x.name)||0):0;
+    if(taken)linked.set(x.name,linked.get(x.name)-taken);
+    if(noFabrication(x.name)||x.key==='color')continue;
+    const count=Math.max(0,x.qty-taken)*mult;other+=count;
+    if(/pletina/i.test(x.name))c.plates+=count;
+   }
+   const prefabPieces=(prefab?.pieces||0)*q,prefabBodies=(prefab?.bodies||0)*q;
+   c.prefabs+=prefabPieces;c.prefabBodies+=prefabBodies;
    const bodyCount=(m?.independentPiecesCount||0)*q;
-   const predicted=linePieces||bodyCount;
-   const handling=linePieces?linePieces+other:Math.max(bodyCount,other);
+   const ordinaryBodies=Math.max(0,bodyCount-prefabBodies);
+   const predicted=linePieces||ordinaryBodies;
+   const handling=(linePieces?linePieces+other:Math.max(ordinaryBodies,other))+prefabPieces;
    if(!handling)continue;validParts++;c.pieces+=predicted;c.accessories+=other;
    const j=m?.jointsSummaryV1;
    let joints=0;
@@ -420,7 +448,7 @@ window.LDHFabricationEstimateV1=(()=>{
     // Use Fusion's measured contacts/candidates as received, never inflate them
     // to pieces minus one. For no evidence only, retain an explicitly separate
     // time approximation if a multi-piece structure may require assembly.
-    if(!joints&&predicted>q){const rough=Math.max(0,predicted-q);c.approxJoints+=rough;joints=rough;}
+    if(!prefab&&!joints&&predicted>q){const rough=Math.max(0,predicted-q);c.approxJoints+=rough;joints=rough;}
    }else{
     c.missingFusion++;c.unknown++;const reason=compatible?api.diagnose(r):'variables de geometría no proporcionales';c.metricIssues[reason]=(c.metricIssues[reason]||0)+1;
     // Legacy recipes: approximate from structural pieces, not accessory units.
@@ -651,6 +679,7 @@ window.LDHFabricationEstimateV1=(()=>{
    metrics.textContent=[['piezas del despiece',c.pieces],['cortes',c.cuts],['barras estimadas',c.bars],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
    const evidence=document.createElement('p');evidence.textContent=[
     c.exactPieces?fmt(c.exactPieces)+' piezas con despiece exacto':'',
+    c.prefabs?fmt(c.prefabs)+' prefabricados ('+fmt(c.prefabBodies)+' cuerpos) · sin corte, taladro ni soldadura interna; se tienen en cuenta sus contactos exteriores':'',
     c.estimatedPieces?fmt(c.estimatedPieces)+' piezas estimadas por longitud':'',
     c.accessories?fmt(c.accessories)+' unidades de receta aparte (sin asignarles soldaduras automáticamente)':'',
     c.fusionParts?'Fusion: '+fmt(c.fusionBodies)+' cuerpos sólidos visibles · '+fmt(c.contactPairs)+' contactos detectados · '+fmt(c.fusedCandidates)+' candidatos de unión dentro de cuerpos':'',

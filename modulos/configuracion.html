@@ -118,6 +118,7 @@
      actions.push(o.name+' · '+arr.reduce((s,a)=>s+a.qty,0)+' cortes · '+fmt(o.mm)+' → '+fmt(n.mm)+' mm'+(delta?' ('+(delta>0?'+':'')+fmt(delta)+' mm)':''));
    }
    const missing=existing.filter((o,i)=>!seen.has(i));
+   if(inc.fabricationMetricsV1?.prefabricatedV1&&missing.length)throw Error('Hay perfiles antiguos no incluidos en Fusion. Para sustituirlos por prefabricados, usa Actualizar concepto en el apartado 01 de Fusion. No se han guardado cambios.');
    const unresolved=missing.filter(o=>!/pletina/i.test(o.name)&&!valid(cuts[o.name],o.mm));
    if(unresolved.length)throw Error('El concepto todavía tiene perfiles sin despiece verificable: '+unresolved.map(o=>o.name).join(', ')+'. Inclúyelos en Fusion o conserva la receta anterior. No se ha guardado ningún cambio.');
    if(missing.length)actions.push('Sin cambios: '+missing.map(o=>o.name).join(', '));
@@ -173,7 +174,10 @@
  }
  window.LDHMergeFusionDraftExisting=(old,incoming,drive,actions)=>{
    const next=mergeDraftUnits(old,mergeFusionCuts(old,incoming,actions),incoming,actions);
-   if(next.fabricationMetricsV1)next.fabricationMetricsV1=window.LDHFabricationMetricsV1.bind(next.fabricationMetricsV1,next);
+   if(incoming.fabricationMetricsV1?.prefabricatedV1){
+     next.fabricationMetricsV1=window.LDHFabricationMetricsV1.bind(incoming.fabricationMetricsV1,next);
+     if(!next.fabricationMetricsV1)throw Error('No se pueden verificar los prefabricados con la receta. No se ha guardado.');
+   }else if(next.fabricationMetricsV1)next.fabricationMetricsV1=window.LDHFabricationMetricsV1.bind(next.fabricationMetricsV1,next);
    const ref=mergeDraftDrive(old,drive,actions);if(ref)next.driveLocalV1=ref;
    // Preserve the saved name, variables, identifiers, old external links and accessories not sent.
    return next;
@@ -255,12 +259,29 @@ window.LDHFabricationMetricsV1=(()=>{
      !(j.fusedCandidates===null||integer(j.fusedCandidates))||
      m.verifiedCutEnds!==m.squareEnds+m.angledEnds||m.verifiedCutEnds>2*m.cutPiecesCount||
      j.contactPairs>j.testedPairs)return null;
-  return {version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
+  let prefab;
+  if(Object.hasOwn(m,'prefabricatedV1')){
+   const p=m.prefabricatedV1;
+   if(!p||!integer(p.pieces)||p.pieces<1||!integer(p.bodies)||p.bodies<p.pieces||p.bodies>m.independentPiecesCount||!p.linkedUnits||typeof p.linkedUnits!=='object'||Array.isArray(p.linkedUnits))return null;
+   const entries=Object.entries(p.linkedUnits);
+   if(entries.length>250||entries.some(([name,n])=>!name||name.length>250||['__proto__','constructor','prototype'].includes(name)||!integer(n)||n<1)||entries.reduce((sum,[,n])=>sum+n,0)>p.pieces)return null;
+   prefab={pieces:p.pieces,bodies:p.bodies,linkedUnits:Object.fromEntries(entries)};
+  }
+  return {...(prefab?{prefabricatedV1:prefab}:{}),version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
  };
- const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);return v&&v.cutPiecesCount===count?{...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)}:null;};
+ const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);if(!v||v.cutPiecesCount!==count)return null;
+  if(v.prefabricatedV1){
+   const units=new Map();
+   for(const row of r?.units||r?.unidades||[]){
+    const match=typeof row==='string'&&/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad\s*$/i.exec(row);
+    if(match){const n=match[1].trim();units.set(n,(units.get(n)||0)+Number(match[2].replace(',','.')));}
+   }
+   if(Object.entries(v.prefabricatedV1.linkedUnits).some(([n,q])=>(units.get(n)||0)<q))return null;
+  }
+  return {...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)};};
  const read=r=>{const m=r?.fabricationMetricsV1;return m&&(m.recipeSignature===signature(r)||m.geometrySignature===geometrySignature(r))?bind(m,r):null;};
  const retain=(previous,next)=>{const m=read(previous);return m&&geometrySignature(previous)===geometrySignature(next)?bind(m,next):null;};
- const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
+ const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos'+(v.prefabricatedV1?' · '+v.prefabricatedV1.pieces+' prefabricados sin fabricación interna':'')+' · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
  const diagnose=r=>{const m=r?.fabricationMetricsV1;if(!m)return 'no se recibieron métricas';if(!validate(m))return 'métricas inválidas o incompletas en origen';if(!bind(m,r))return 'recuento Fusion no coincide con despiece';if(!read(r))return 'métricas de otra revisión de la receta';return 'métricas válidas';};
  return {signature,geometrySignature,validate,bind,read,retain,diagnose,describeIncoming};
 })();

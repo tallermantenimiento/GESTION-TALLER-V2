@@ -110,7 +110,35 @@
    const preview=inc.assemblyPreviewV1?window.LDHValidateAssemblyPreviewV1(inc.assemblyPreviewV1,geo,cuts):null;
    if(preview)next.assemblyPreviewV1=preview;
    else {if(old.assemblyPreviewV1)actions.push('La vista anterior se retirará al no poder verificarla.');delete next.assemblyPreviewV1;}
-   next.fabricationMetricsV1=window.LDHFabricationMetricsV1.bind(inc.fabricationMetricsV1,next);
+   const fmAPI=window.LDHFabricationMetricsV1,raw=inc.fabricationMetricsV1,metrics=fmAPI.validate(raw);
+   if(raw?.prefabricatedV1&&!metrics)throw Error('Métricas de prefabricados no válidas. No se ha guardado.');
+   const marked=metrics?.prefabricatedV1?.linkedUnits||{};
+   if(Object.keys(marked).length){
+     const units=Array.isArray(old.units)?old.units.slice():[],unitLinks={...(old.stockLinks?.units||{})};
+     const unitName=row=>String(row||'').split('=')[0].trim();
+     const unitKey=s=>String(s||'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+     const used=new Set();
+     for(const [name,qty] of Object.entries(marked)){
+       const id=Object.hasOwn(inc.stockLinks?.units||{},name)?inc.stockLinks.units[name]:null;
+       if(typeof id!=='string'||!id||used.has(id))throw Error('Vínculo de prefabricado no válido: '+name);
+       used.add(id);
+       const match=stock.filter(m=>String(m.id||m.materialId||'')===id);
+       const validUnit=m=>/^(u|ud|uds|und|unds|unidad|unidades|pieza|piezas)$/.test(unitKey(m.unit).replace(/[^a-z0-9]/g,''));
+       if(!match.length||match.some(m=>String(m.name||'').trim()!==name||!validUnit(m)))throw Error('La ficha por unidades de «'+name+'» no coincide con Stock.');
+       if(!Array.isArray(inc.units)||!inc.units.includes(name+'='+qty+'*cantidad'))throw Error('Unidades de prefabricado no coinciden: '+name);
+       const hits=units.map((row,i)=>unitKey(unitName(row))===unitKey(name)||String(unitLinks[unitName(row)]||'')===id?i:-1).filter(i=>i>=0);
+       if(hits.length>1)throw Error('Accesorio no único: '+name);
+       if(hits.length){
+        const i=hits[0],prior=unitName(units[i]),priorId=unitLinks[prior];
+        if(priorId&&String(priorId)!==id||!/^([^=]+)=\s*\d+(?:[.,]\d+)?\s*\*\s*cantidad\s*$/i.test(units[i]))throw Error('No se puede sustituir automáticamente el accesorio '+prior);
+        delete unitLinks[prior];units[i]=name+'='+qty+'*cantidad';
+       }else units.push(name+'='+qty+'*cantidad');
+       unitLinks[name]=id;actions.push('Prefabricado por unidades: '+name+' · '+qty+' (sin fabricación interna)');
+     }
+     next.units=units;next.stockLinks.units=unitLinks;
+   }
+   next.fabricationMetricsV1=fmAPI.bind(raw,next);
+   if(raw?.prefabricatedV1&&!next.fabricationMetricsV1)throw Error('No se pueden verificar los prefabricados con la receta. No se ha guardado.');
    actions.unshift('Sustituir los '+old.lines.length+' materiales lineales anteriores por '+lines.length+' materiales de Fusion.');
    return next;
  }
@@ -145,7 +173,7 @@
    const merged=updating?mergeFusionCuts(variable?c.recipe:c,payload.fusionCutUpdateV1,actions,stock):null;
    if(updating&&variable)merged.fusionSimpleImportV1=true;
    if(updating)actions.push(window.LDHFabricationMetricsV1.describeIncoming(payload.fusionCutUpdateV1?.fabricationMetricsV1,merged));
-   if(!confirm('ACTUALIZACIÓN DESDE FUSION · Este cambio se guardará en el concepto seleccionado de LDH.\nVincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe sustituye toda la perfilería antigua, incluidos los perfiles no enviados. Se conservan accesorios, identidad y planos no enviados. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
+   if(!confirm('ACTUALIZACIÓN DESDE FUSION · Este cambio se guardará en el concepto seleccionado de LDH.\nVincular a «'+c.name+'» ('+(variable?'variable':'estándar')+')\n'+actions.join('\n')+(updating?'\nSe sustituye toda la perfilería antigua, incluidos los perfiles no enviados. Se conservan accesorios no enviados, identidad y planos no enviados. Los prefabricados vinculados indicados se actualizan por unidades. ¿Guardar estos cambios?':'\nSe mantienen los materiales y despieces.')))return false;
    const now=Math.max(Date.now(),Number(before.stamp)+1);
    const next={...(updating?(variable?{...c,recipe:merged}:merged):c),driveLocalV1:ref,fusionDocumentHashV1:t.source,_ldhUpdatedAtMs:now};
    if(variable){
@@ -187,12 +215,29 @@ window.LDHFabricationMetricsV1=(()=>{
      !(j.fusedCandidates===null||integer(j.fusedCandidates))||
      m.verifiedCutEnds!==m.squareEnds+m.angledEnds||m.verifiedCutEnds>2*m.cutPiecesCount||
      j.contactPairs>j.testedPairs)return null;
-  return {version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
+  let prefab;
+  if(Object.hasOwn(m,'prefabricatedV1')){
+   const p=m.prefabricatedV1;
+   if(!p||!integer(p.pieces)||p.pieces<1||!integer(p.bodies)||p.bodies<p.pieces||p.bodies>m.independentPiecesCount||!p.linkedUnits||typeof p.linkedUnits!=='object'||Array.isArray(p.linkedUnits))return null;
+   const entries=Object.entries(p.linkedUnits);
+   if(entries.length>250||entries.some(([name,n])=>!name||name.length>250||['__proto__','constructor','prototype'].includes(name)||!integer(n)||n<1)||entries.reduce((sum,[,n])=>sum+n,0)>p.pieces)return null;
+   prefab={pieces:p.pieces,bodies:p.bodies,linkedUnits:Object.fromEntries(entries)};
+  }
+  return {...(prefab?{prefabricatedV1:prefab}:{}),version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
  };
- const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);return v&&v.cutPiecesCount===count?{...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)}:null;};
+ const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);if(!v||v.cutPiecesCount!==count)return null;
+  if(v.prefabricatedV1){
+   const units=new Map();
+   for(const row of r?.units||r?.unidades||[]){
+    const match=typeof row==='string'&&/^([^=]+)=\s*(\d+(?:[.,]\d+)?)\s*\*\s*cantidad\s*$/i.exec(row);
+    if(match){const n=match[1].trim();units.set(n,(units.get(n)||0)+Number(match[2].replace(',','.')));}
+   }
+   if(Object.entries(v.prefabricatedV1.linkedUnits).some(([n,q])=>(units.get(n)||0)<q))return null;
+  }
+  return {...v,recipeSignature:signature(r),geometrySignature:geometrySignature(r)};};
  const read=r=>{const m=r?.fabricationMetricsV1;return m&&(m.recipeSignature===signature(r)||m.geometrySignature===geometrySignature(r))?bind(m,r):null;};
  const retain=(previous,next)=>{const m=read(previous);return m&&geometrySignature(previous)===geometrySignature(next)?bind(m,next):null;};
- const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
+ const describeIncoming=(incoming,recipe)=>{const v=read(recipe);if(v){const j=v.jointsSummaryV1;return 'Fusion: '+v.independentPiecesCount+' cuerpos'+(v.prefabricatedV1?' · '+v.prefabricatedV1.pieces+' prefabricados sin fabricación interna':'')+' · '+j.contactPairs+' contactos detectados · '+(j.fusedCandidates===null?'uniones internas sin comprobar':j.fusedCandidates+' candidatos internos')+(v.status==='incomplete'||j.unresolvedPairs?' · análisis parcial':'');}if(!incoming)return 'Fusion: no envió métricas geométricas; se conservará el despiece, no se inventarán contactos.';if(!validate(incoming))return 'Fusion: métricas de origen inválidas o incompletas; se conserva el despiece.';return 'Fusion: métricas no verificables con el despiece guardado; se conserva el despiece.';};
  const diagnose=r=>{const m=r?.fabricationMetricsV1;if(!m)return 'no se recibieron métricas';if(!validate(m))return 'métricas inválidas o incompletas en origen';if(!bind(m,r))return 'recuento Fusion no coincide con despiece';if(!read(r))return 'métricas de otra revisión de la receta';return 'métricas válidas';};
  return {signature,geometrySignature,validate,bind,read,retain,diagnose,describeIncoming};
 })();
@@ -10998,7 +11043,7 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     const sameLocal=updating&&verifiedStandard?sameFusionRecord:same;
     if(!sameLocal(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
     const fields={driveLocalV1:window.LDHDriveLocalV1.normalize(next.driveLocalV1),fusionConceptIdV1:next.fusionConceptIdV1,fusionDocumentHashV1:next.fusionDocumentHashV1};
-    if(updating)for(const k of ['lines','stockLinks','cutsV1','cutGeometryV1','commercialBarMmV1','fusionCutsRequiredV1','assemblyPreviewV1','fabricationMetricsV1'])if(Object.hasOwn(next,k))fields[k]=next[k];
+    if(updating)for(const k of ['lines','units','stockLinks','cutsV1','cutGeometryV1','commercialBarMmV1','fusionCutsRequiredV1','assemblyPreviewV1','fabricationMetricsV1'])if(Object.hasOwn(next,k))fields[k]=next[k];
     const matches=c=>Object.keys(fields).every(k=>same({v:c[k]},{v:fields[k]}))&&(!updating||!!fields.assemblyPreviewV1||!c.assemblyPreviewV1);
     try{
       const expected=await runTransaction(FB.db,async tx=>{
