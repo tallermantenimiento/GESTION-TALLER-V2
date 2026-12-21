@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 
-<html lang="es"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><title>NESTRA · Smart Sheet Optimization · Gestión Taller · V9.8.2</title><meta name="ldh-ai-module" content="chapas">
+<html lang="es"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><title>NESTRA · Smart Sheet Optimization · Gestión Taller · V9.8.3</title><meta name="ldh-ai-module" content="chapas">
 <style>
 :root{color-scheme:dark;--bg:#07111f;--panel:#10243a;--soft:#162e48;--stroke:#2b4c68;--fg:#eaf4fa;--muted:#9cb9ce;--accent:#31bca9;--gold:#e5b05c;--blue:#82bcf2}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,Segoe UI,Arial,sans-serif}button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.4;cursor:not-allowed}header{height:66px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--stroke);background:#091728;gap:10px}.brand{font-weight:760;font-size:19px}.sub{font-size:11px;color:var(--muted);margin-top:3px}header .headactions{display:flex;gap:8px;flex-wrap:wrap}
@@ -268,7 +268,7 @@ body.ldh-nesting-comparing #engineStatus{display:none}
 <script>
 'use strict';
 // LDH_NESTING_V98_FINAL_COMPARE_20261116
-window.__chapasBuild='V9.8.1-20261117-progreso';
+window.__chapasBuild='V9.8.3-20261221-multichapa';
 window.__chapasComparing=false;
 const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
 function area(poly){let s=0;for(let i=0;i<poly.length;i++){const a=poly[i],b=poly[(i+1)%poly.length];s+=a[0]*b[1]-b[0]*a[1]}return Math.abs(s)/2}
@@ -1366,7 +1366,7 @@ async function runNest(forceOne=false){
   await nestingProgress.paint();
   if(JSON.stringify(state.parts)!==entry)throw Error('Las piezas han cambiado durante el calculo');
   if(!finalists.length)throw Error(errors.join(' | ')||'No hay distribuciones completas validas');
-  finalists.sort((a,b)=>a.area-b.area||a.plan.length-b.plan.length);
+  finalists.sort((a,b)=>compareValidatedWorkshopPlans(a.plan,b.plan));
   const winner=finalists[0];window.__chapasResetEditor?.();
   nestingProgress.phase(6,{current:variants.length,total:variants.length,formats:winner.plan,detail:'Preparando el visor y el resumen de la solución seleccionada.'});
   await nestingProgress.paint();
@@ -1378,7 +1378,7 @@ async function runNest(forceOne=false){
   const comp=el('sheetComparison');comp.hidden=false;
   comp.innerHTML='<h3>Comparativa de resultados finales</h3><p><b>Seleccion final: '+final.length+' chapa(s), '+formatM2(total)+' m\u00b2.</b> Piezas: '+expected+'. Superficie de piezas: '+formatM2(partArea)+' m\u00b2. Cada alternativa se compara DESPUES de recolocar y excluir chapas vacias; el ajuste puede aprovechar cualquier formato activado.</p><table><thead><tr><th>Inicio de busqueda</th><th>Chapas finales</th><th>m\u00b2 finales</th><th>Formatos finales</th></tr></thead><tbody>'+rows+'</tbody></table><p>'+errors.length+' alternativa(s) descartada(s). Se conserva un plano anterior solo si sigue siendo valido y es mejor. No se garantiza el optimo absoluto.</p>';
   sayEngine('Calculo final verificado: '+expected+'/'+expected+' piezas en '+final.length+' chapa(s), '+formatM2(total)+' m\u00b2. Visor e impresion usan la misma distribucion.');
-  window.__chapasLastComparison={build:'V9.8',selected:{sheets:final.length,pieces:expected,area:total},candidates:finalists.map(f=>({label:f.label,area:f.area/1e6,sheets:f.plan.length})),errors};
+  window.__chapasLastComparison={build:'V9.8.3',selected:{sheets:final.length,pieces:expected,area:total},candidates:finalists.map(f=>({label:f.label,area:f.area/1e6,sheets:f.plan.length})),errors};
   nestingProgress.work('',final);
   nestingProgress.finish(true,expected+' piezas en '+final.length+' chapa(s) · '+formatM2(total)+' m².');
  }catch(e){nestingProgress.finish(false,e.message);sayEngine('No se pudo validar el calculo: '+e.message,true);el('exportActions').hidden=true;console.error('[Nesting V9.8]',e)}
@@ -2062,6 +2062,53 @@ window.__chapasCheckOutput=(action)=>{
 
 // Refinamiento conservador posterior a motor de cálculo. No sustituye una secuencia guillotinada.
 // Nunca modifica el resultado original sin obtener una colocación totalmente válida y mejor.
+// Calidad de taller para rectangulos en cizalla: a igual material,
+// preferir familias completas, misma orientacion y sobrantes rectangulares enteros.
+// El retal evaluado es una banda realmente libre a lo largo de un borde.
+function isPackingRectangle(poly){
+ const b=box(poly),bb=b.w*b.h;
+ return bb>0&&Math.abs(area(poly)-bb)<=Math.max(1e-6,bb*1e-8);
+}
+function rectangleWorkshopQuality(sheets){
+ const used=sheets.filter(sh=>sh.pieces.length);
+ if(!used.length||!used.every(sh=>sh.pieces.every(p=>isPackingRectangle(p.poly))))return null;
+ const families=new Map();let value=0;
+ for(const sh of used){
+  const bb=box(sh.pieces.flatMap(p=>p.poly));
+  const strip=Math.max(bb.minX*sh.h,(sh.w-bb.maxX)*sh.h,bb.minY*sh.w,(sh.h-bb.maxY)*sh.w,0);
+  value-=strip;
+  const local=new Map(),xs=new Set(),ys=new Set();
+  for(const p of sh.pieces){
+   const b=box(p.poly),key=cutGeometrySignature(p.poly);
+   const item=local.get(key)||{n:0,horizontal:0,vertical:0,area:area(p.poly)};
+   item.n++;
+   if(b.w>b.h+.02)item.horizontal++;else if(b.h>b.w+.02)item.vertical++;
+   local.set(key,item);
+   for(const x of [b.minX,b.maxX])xs.add(Math.round(x*10));
+   for(const y of [b.minY,b.maxY])ys.add(Math.round(y*10));
+  }
+  for(const [key,item] of local){
+   const f=families.get(key)||{n:0,largest:0,area:item.area};
+   f.n+=item.n;f.largest=Math.max(f.largest,item.n);families.set(key,f);
+   value+=Math.min(item.horizontal,item.vertical)*item.area*.30;
+  }
+  // Proxy de alineacion, no una secuencia guillotinada.
+  value+=(xs.size+ys.size)*3000;
+ }
+ for(const f of families.values())value+=(f.n-f.largest)*f.area*1.25;
+ return value;
+}
+function comparePackingPlans(a,b,shear){
+ const x=a.filter(sh=>sh.pieces.length),y=b.filter(sh=>sh.pieces.length);
+ const diff=x.reduce((t,sh)=>t+sh.w*sh.h,0)-y.reduce((t,sh)=>t+sh.w*sh.h,0);
+ if(Math.abs(diff)>0.01)return diff;
+ if(x.length!==y.length)return x.length-y.length;
+ if(shear){
+  const dx=rectangleWorkshopQuality(x),dy=rectangleWorkshopQuality(y);
+  if(dx!==null&&dy!==null&&Math.abs(dx-dy)>1)return dx-dy;
+ }
+ return packingScore(x)-packingScore(y);
+}
 function packingScore(sheets){
  const used=sheets.filter(sh=>sh.pieces.length);
  const totalArea=used.reduce((t,s)=>t+s.w*s.h,0);
@@ -2250,6 +2297,56 @@ function parallelRectangleTrials(target,pieces){
  }
  return results;
 }
+// Ensayar filas y columnas completas en TODAS las chapas, no solo en chapa unica.
+// Deja libre una banda de borde y conserva la geometria/ID de cada pieza.
+// No se aplica a piezas oblicuas: mantienen su algoritmo geometrico anterior.
+function multiRectangleTrials(source,pieces){
+ if(!pieces.length||pieces.length>150||!pieces.every(p=>isPackingRectangle(p.poly)))return [];
+ const gap=nestGap(),eps=1e-7,out=[],keys=new Set();
+ for(const vertical of [true,false]){
+  const oriented=pieces.map(p=>{
+   const b=box(p.poly),turn=vertical?b.w>b.h+eps:b.h>b.w+eps;
+   const poly=turn?rotate(p.poly,90):p.poly.map(v=>v.slice()),r=box(poly);
+   return {p,poly:move(poly,-r.minX,-r.minY),w:r.w,h:r.h};
+  });
+  for(const columns of [true,false])for(const mode of [0,1,2]){
+   const len=x=>columns?x.h:x.w,depth=x=>columns?x.w:x.h;
+   const ordered=oriented.slice().sort((a,b)=>{
+    if(mode===0)return len(b)-len(a)||depth(b)-depth(a);
+    if(mode===1)return depth(b)-depth(a)||len(b)-len(a);
+    return b.w*b.h-a.w*a.h||len(b)-len(a)||depth(b)-depth(a);
+   });
+   const sheets=source.map(sh=>({w:sh.w,h:sh.h,pieces:[],lanes:[]}));
+   let ok=true;
+   for(const item of ordered){
+    let placed=false;
+    for(const sh of sheets){
+     const maxRun=columns?sh.h:sh.w,maxDepth=columns?sh.w:sh.h;
+     // Usar primero una calle ya abierta de anchura/altura compatible.
+     for(const lane of sh.lanes){
+      const run=lane.run+gap;
+      if(depth(item)>lane.depth+eps||run+len(item)>maxRun+eps)continue;
+      const poly=move(item.poly,columns?lane.level:run,columns?run:lane.level);
+      if(!valid(sh,item.p,poly).ok)continue;
+      sh.pieces.push({...item.p,poly});lane.run=run+len(item);placed=true;break;
+     }
+     if(placed)break;
+     const last=sh.lanes.at(-1),level=last?last.level+last.depth+gap:0;
+     if(len(item)>maxRun+eps||level+depth(item)>maxDepth+eps)continue;
+     const poly=move(item.poly,columns?level:0,columns?0:level);
+     if(!valid(sh,item.p,poly).ok)continue;
+     sh.pieces.push({...item.p,poly});sh.lanes.push({level,depth:depth(item),run:len(item)});placed=true;break;
+    }
+    if(!placed){ok=false;break;}
+   }
+   if(!ok||sheets.reduce((n,sh)=>n+sh.pieces.length,0)!==pieces.length)continue;
+   const plan=sheets.map(({w,h,pieces})=>({w,h,pieces}));
+   const key=JSON.stringify(plan.map(sh=>sh.pieces.map(p=>[p.id,box(p.poly)])));
+   if(!keys.has(key)){keys.add(key);out.push(plan);}
+  }
+ }
+ return out;
+}
 function oneSheetTrial(target,order){
  const single={w:target.w,h:target.h,pieces:[]};
  for(const p of order){
@@ -2290,7 +2387,9 @@ async function autoImprove(){
  btn.disabled=true;btn.textContent='Buscando chapa única…';
  const base=ed.sheets.map(sh=>({w:sh.w,h:sh.h,pieces:sh.pieces.map(p=>({...p,poly:p.poly.map(v=>v.slice())}))}));
  const baseValid=everyPieceValid().ok;
- let best=base,bestScore=baseValid?packingScore(base):Infinity,tested=0,validTrials=0;
+ let best=base,hasValid=baseValid,tested=0,validTrials=0;
+ const shear=byId('process').value==='shear';
+ const consider=trial=>{if(!hasValid||comparePackingPlans(trial,best,shear)<0){best=trial;hasValid=true;}};
  const orders=packingOrderVariants(all),initialArea=base.filter(sh=>sh.pieces.length).reduce((a,sh)=>a+sh.w*sh.h,0);
  const totalPartArea=all.reduce((a,p)=>a+area(p.poly),0);
  // Incluir TODOS los formatos seleccionados, aunque el motor inicial no los usara.
@@ -2304,6 +2403,8 @@ async function autoImprove(){
   .filter((sh,i,arr)=>arr.findIndex(t=>t.w===sh.w&&t.h===sh.h)===i);
  let singleTested=0,singleFound=0;
  try{
+  // Ensayar repartos ordenados antes de variantes mas costosas.
+  if(shear)for(const trial of multiRectangleTrials(base,all)){tested++;validTrials++;consider(trial);}
   // PASO 1: comprobar una chapa única ANTES de seguir compactando dos chapas.
   const targetOrders=oneSheetOrders(all);
   const deadline=Date.now()+18000;
@@ -2318,8 +2419,7 @@ async function autoImprove(){
     const trial=base.map(sh=>({w:sh.w,h:sh.h,pieces:[]}));
     if(target.index>=0)trial[target.index].pieces=packed.pieces;
     else trial.push({w:target.w,h:target.h,pieces:packed.pieces,virtual:true});
-    const score=packingScore(trial);
-    if(score<bestScore-1){best=trial;bestScore=score;}
+    consider(trial);
    }
    // Targets are sorted by area. A valid rectangular layout on a smaller
    // single sheet meets the purchase objective; no repeated random trials
@@ -2337,8 +2437,7 @@ async function autoImprove(){
     const trial=base.map(sh=>({w:sh.w,h:sh.h,pieces:[]}));
     if(target.index>=0)trial[target.index].pieces=packed.pieces;
     else trial.push({w:target.w,h:target.h,pieces:packed.pieces,virtual:true});
-    const score=packingScore(trial);
-    if(score<bestScore-1){best=trial;bestScore=score;}
+    consider(trial);
     // Con una chapa en lugar de dos se ha logrado la prioridad principal;
     // continuar unas pocas variantes puede mejorar la compacidad, con límite.
     if(initialArea>target.w*target.h&&singleFound>=5)break outer;
@@ -2351,8 +2450,7 @@ async function autoImprove(){
     if(k%2===0){nestingProgress.work('Comparando reparto '+(k+1)+' de '+orders.length+' entre chapas.',ed.sheets);status('Chapa única no encontrada; comparando reparto '+(k+1)+'/'+orders.length+'.');await new Promise(resolve=>setTimeout(resolve,0));}
     const trial=packingTrial(ed.sheets,orders[k]);tested++;
     if(!trial)continue;validTrials++;
-    const score=packingScore(trial);
-    if(score<bestScore-1){best=trial;bestScore=score;}
+    consider(trial);
    }
   }
   if(best===base){status('Búsqueda terminada: '+singleTested+' intentos de chapa única ('+singleFound+' encajes completos) y '+tested+' repartos, '+validTrials+' válidos. No se encontró una distribución mejor con la búsqueda actual. Esto NO demuestra que una sola chapa sea imposible; puedes seguir editando manualmente.',false);return}
@@ -2474,11 +2572,18 @@ function sheetPlanCost(plan){
  const used=plan.filter(sh=>sh.items?.length);
  return {area:used.reduce((sum,sh)=>sum+sh.w*sh.h,0),sheets:used.length};
 }
-function betterMaterialPlan(a,b){
+function compareValidatedWorkshopPlans(a,b){
  const x=sheetPlanCost(a),y=sheetPlanCost(b);
- if(Math.abs(x.area-y.area)>1)return x.area<y.area;
- return x.sheets<y.sheets;
+ if(Math.abs(x.area-y.area)>.01)return x.area-y.area;
+ if(x.sheets!==y.sheets)return x.sheets-y.sheets;
+ if(byId('process').value==='shear'){
+  const convert=plan=>plan.filter(sh=>sh.items?.length).map(sh=>({w:sh.w,h:sh.h,pieces:sh.items}));
+  const q=rectangleWorkshopQuality(convert(a)),r=rectangleWorkshopQuality(convert(b));
+  if(q!==null&&r!==null)return q-r;
+ }
+ return 0;
 }
+function betterMaterialPlan(a,b){return compareValidatedWorkshopPlans(a,b)<-0.01;}
 
 function expectedPlanPieces(){return state.parts.flatMap(p=>Array.from({length:Number(p.qty)},(_,i)=>({id:String(p.id)+'#'+i,sourceId:String(p.id),poly:p.poly})))}
 function samePlanGeometry(a,b){
