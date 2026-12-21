@@ -335,7 +335,7 @@ window.LDHFabricationMetricsV1=(()=>{
  const diagnose=r=>{const m=r?.fabricationMetricsV1;if(!m)return 'no se recibieron métricas';if(!validate(m))return 'métricas inválidas o incompletas en origen';if(!bind(m,r))return 'recuento Fusion no coincide con despiece';if(!read(r))return 'métricas de otra revisión de la receta';return 'métricas válidas';};
  return {signature,geometrySignature,validate,bind,read,retain,diagnose,describeIncoming};
 })();
-/* LDH ESTIMADOR FABRICACION E7 — sierra exclusiva, preparación paralelizable y taladros previstos. */
+/* LDH ESTIMADOR FABRICACION E9 — tres factores independientes, sierra exclusiva, taladros previstos. */
 window.LDHFabricationEstimateV1=(()=>{
  const api=window.LDHFabricationMetricsV1;
  const num=x=>Number.isFinite(Number(x))&&Number(x)>0?Number(x):0;
@@ -451,7 +451,8 @@ window.LDHFabricationEstimateV1=(()=>{
   // Preserve the two existing calibration factors. Sierra is one-person,
   // both marking/drilling and mounting can share labor with diminishing returns.
   const prepFactor=num(opts.preparationFactor)||num(opts.factor)||1,assemblyFactor=num(opts.assemblyFactor)||num(opts.factor)||1;
-  const sawing=cut*prepFactor;
+  const cutFactor=num(opts.cutFactor)||prepFactor;
+  const sawing=cut*cutFactor;
   const preparation=(Math.max(8,validParts*3)+c.plates*2+c.holes*2.5)*prepFactor;
   const mounting=assembly*assemblyFactor;
   const minutes=sawing+preparation+mounting;
@@ -460,7 +461,7 @@ window.LDHFabricationEstimateV1=(()=>{
   // Conservative successive stages; no assumed overlap and no acceleration of the saw.
   const elapsed=sawing+(preparation+mounting)/parallel;
   const uncertainty=c.unknown ? .35 : .20;
-  return {counts:c,hours:minutes/60,elapsedHours:elapsed/60,days:elapsed/60/day,low:elapsed/60/day*(1-uncertainty),high:elapsed/60/day*(1+uncertainty),preparationHours:preparation/60,retalHours:c.retals*1.5*prepFactor/60,cutHours:sawing/60,assemblyHours:mounting/60,parallel,holesPerPlate,uncertain:!!c.unknown};
+  return {counts:c,hours:minutes/60,elapsedHours:elapsed/60,days:elapsed/60/day,low:elapsed/60/day*(1-uncertainty),high:elapsed/60/day*(1+uncertainty),preparationHours:preparation/60,retalHours:c.retals*1.5*cutFactor/60,cutHours:sawing/60,assemblyHours:mounting/60,parallel,holesPerPlate,uncertain:!!c.unknown};
 
  }
  // Compare exactly the same cut inputs, without changing the selected planner.
@@ -485,17 +486,18 @@ window.LDHFabricationEstimateV1=(()=>{
   }catch(e){console.warn('[LDH comparación cortes]',e);return null;}
   finally{window.LDHSeriesMode=previousMode;window.LDHSeriesExtra=previousExtra;}
  }
- // E4: los dos factores confirmados son independientes de los ajustes temporales.
+ // E4: los tres factores confirmados son independientes de los ajustes temporales.
  const PREF='LDH_FAB_ESTIMATE_SETTINGS_V1',CACHE='LDH_FAB_CONFIRMED_FACTOR_V1';
- let settings={workers:1,day:7},confirmed={preparationFactor:1,assemblyFactor:1,revision:0},ready=false,busy=false,adapter=null,message='Conectando calibración compartida…';
+ let settings={workers:1,day:7},confirmed={cutFactor:1,preparationFactor:1,assemblyFactor:1,revision:0},ready=false,busy=false,adapter=null,message='Conectando calibración compartida…';
  const validFactor=x=>typeof x==='number'&&Number.isFinite(x)&&x>=.25&&x<=4&&Math.abs(x*20-Math.round(x*20))<1e-7;
- const factors=['preparationFactor','assemblyFactor'];
+ const factors=['cutFactor','preparationFactor','assemblyFactor'];
  function normalizeState(x){
   if(!x||!Number.isSafeInteger(x.revision)||x.revision<0)return null;
   const both=Object.hasOwn(x,'preparationFactor')||Object.hasOwn(x,'assemblyFactor');
   // No escribir al migrar: repartir el factor E3 a ambos hasta guardar explícitamente.
   const p=both?x.preparationFactor:x.factor,m=both?x.assemblyFactor:x.factor;
-  return validFactor(p)&&validFactor(m)?{preparationFactor:p,assemblyFactor:m,revision:x.revision}:null;
+  const c=Object.hasOwn(x,'cutFactor')?x.cutFactor:p;
+  return validFactor(c)&&validFactor(p)&&validFactor(m)?{cutFactor:c,preparationFactor:p,assemblyFactor:m,revision:x.revision}:null;
  }
  try{const x=JSON.parse(localStorage.getItem(PREF)||'null');if(x&&Number.isInteger(x.workers)&&x.workers>=1&&x.workers<=20&&x.day>=1&&x.day<=12)settings={workers:x.workers,day:x.day};const c=normalizeState(JSON.parse(localStorage.getItem(CACHE)||'null'));if(c)confirmed=c;}catch(_){}
  const listeners=new Map(),drafts=new Map();
@@ -506,7 +508,7 @@ window.LDHFabricationEstimateV1=(()=>{
   // Una confirmación anterior no puede sustituir una revisión más reciente recibida en directo.
   if(ready&&state.revision<confirmed.revision)return;
   const changed=state.revision!==confirmed.revision||factors.some(k=>state[k]!==confirmed[k]);
-  confirmed=state;ready=true;message='Base guardada · Preparación ×'+fmt(confirmed.preparationFactor)+' · Montaje ×'+fmt(confirmed.assemblyFactor);
+  confirmed=state;ready=true;message='Base guardada · Corte ×'+fmt(confirmed.cutFactor)+' · Preparación ×'+fmt(confirmed.preparationFactor)+' · Montaje ×'+fmt(confirmed.assemblyFactor);
   try{localStorage.setItem(CACHE,JSON.stringify(confirmed));}catch(_){}
   notify(changed);
  }
@@ -530,7 +532,7 @@ window.LDHFabricationEstimateV1=(()=>{
   const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin:12px 0';body.append(controls);
   const results=document.createElement('div');body.append(results);
   const fields={};
-  for(const [key,label,min,max,step] of [['workers','Operarios',1,20,1],['day','Horas efectivas/día',1,12,.5],['preparationFactor','Factor preparación',.25,4,.05],['assemblyFactor','Factor montaje',.25,4,.05]]){
+  for(const [key,label,min,max,step] of [['workers','Operarios',1,20,1],['day','Horas efectivas/día',1,12,.5],['cutFactor','Factor corte',.25,4,.05],['preparationFactor','Factor preparación',.25,4,.05],['assemblyFactor','Factor montaje',.25,4,.05]]){
    const wrap=document.createElement('label');wrap.textContent=label;wrap.style.cssText='display:grid;gap:4px;min-width:130px';const input=document.createElement('input');input.type='number';input.min=min;input.max=max;input.step=step;input.value=factors.includes(key)?(drafts.get(id)?.[key]??confirmed[key]):settings[key];input.style.width='130px';fields[key]=input;
    if(factors.includes(key)){
     const row=document.createElement('div');row.style.cssText='display:flex;gap:5px;align-items:center';wrap.append(row);
@@ -546,7 +548,7 @@ window.LDHFabricationEstimateV1=(()=>{
   const save=button('Guardar como factores base',async()=>{
    const candidate=Object.fromEntries(factors.map(k=>[k,Number(fields[k].value)])),revision=confirmed.revision;
    if(!ready||busy||!adapter||!factors.every(k=>validFactor(candidate[k]))||!factors.some(k=>candidate[k]!==confirmed[k]))return;
-   if(!window.confirm('¿Guardar como base compartida?\nPreparación ×'+fmt(candidate.preparationFactor)+'\nMontaje ×'+fmt(candidate.assemblyFactor)+'\nSe aplicarán a las futuras consultas.'))return;
+   if(!window.confirm('¿Guardar como base compartida?\nCorte ×'+fmt(candidate.cutFactor)+'\nPreparación ×'+fmt(candidate.preparationFactor)+'\nMontaje ×'+fmt(candidate.assemblyFactor)+'\nSe aplicarán a las futuras consultas.'))return;
    busy=true;notify();
    try{const state=await adapter.save(candidate,revision);receive(state);}
    catch(e){restore();unavailable('No se guardó el cambio. '+(e?.message||'Comprueba conexión y permisos.')+' Vuelve a abrir Cálculo para consultar la base confirmada.');}
@@ -582,20 +584,20 @@ window.LDHFabricationEstimateV1=(()=>{
     c.missingFusion?'Fusion: '+Object.entries(c.metricIssues).map(([reason,n])=>fmt(n)+' × '+reason).join('; ')+'; aproxima por despiece':''
    ].filter(Boolean).join(' · ');results.append(evidence);
    if(c.plates){const drilling=document.createElement('p');drilling.textContent=fmt(c.plates)+' pletinas · '+fmt(c.holes)+' agujeros previstos de media ('+fmt(e.holesPerPlate)+'/pletina), marcado y taladrado incluidos en preparación.'+(c.estimatedPlates?' '+fmt(c.estimatedPlates)+' pletinas aproximadas por longitud (150 mm/pieza).':'');results.append(drilling);}
-   if(e.counts.retals){const handling=document.createElement('p');handling.textContent='Manipulación de retales incluida en preparación: '+hours(e.retalHours);results.append(handling);}
+   if(e.counts.retals){const handling=document.createElement('p');handling.textContent='Manipulación de retales incluida en corte: '+hours(e.retalHours);results.append(handling);}
    if(specs!==undefined&&panel.open){
     if(compared===undefined)compared=comparePlans(parts,rows,specs,selectedMode,allowance);
     const section=document.createElement('div');section.style.cssText='border-top:1px solid #47749b;margin-top:12px;padding-top:10px';results.append(section);
     const heading=document.createElement('p');heading.style.cssText='font-weight:800;color:#9bd5ff';section.append(heading);
     if(!compared)heading.textContent='Comparación no disponible: se necesita un despiece completo de perfiles.';
     else{
-     const ranked=compared.map(x=>({...x,cut:x.base.cutHours*current.preparationFactor,total:x.base.cutHours*current.preparationFactor+(e.preparationHours+e.assemblyHours)/e.parallel}));
+     const ranked=compared.map(x=>({...x,cut:x.base.cutHours*current.cutFactor,total:x.base.cutHours*current.cutFactor+(e.preparationHours+e.assemblyHours)/e.parallel}));
      const best=Math.min(...ranked.map(x=>x.total)),winners=ranked.filter(x=>(x.total-best)*60<1-1e-8);
      heading.textContent=(winners.length>1?'Empate estimado: ':'Método más rápido estimado: ')+winners.map(x=>x.label).join(' / ');
      for(const x of ranked){
       const p=document.createElement('p');p.textContent=x.label+(x.mode===selectedMode?' (seleccionado)':'')+' · Corte '+hours(x.cut)+' · Plazo '+hours(x.total)+' · '+fmt(x.base.counts.bars)+' barras · '+fmt(x.base.counts.stops)+' cambios de tope · '+fmt(x.base.counts.retals)+' retales reutilizados';section.append(p);
      }
-     const foot=document.createElement('p');foot.className='muted';foot.textContent='Mismos factores y cantidades; serie con margen '+allowance+'. Retal intermedio: 1 min 30 s por apartar y recuperar, ajustado por el factor de preparación. Empate si difieren menos de un minuto. No cambia el método seleccionado.';section.append(foot);
+     const foot=document.createElement('p');foot.className='muted';foot.textContent='Mismos factores y cantidades; serie con margen '+allowance+'. Retal intermedio: 1 min 30 s por apartar y recuperar, ajustado por el factor de corte. Empate si difieren menos de un minuto. No cambia el método seleccionado.';section.append(foot);
     }
    }
    const note=document.createElement('p');note.className='muted';note.textContent=(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Una sierra: corte no se reparte. Preparación y montaje se reparten con rendimiento reducido; fases sucesivas, sin solapes supuestos. Los contactos y candidatos no certifican soldaduras. Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
@@ -3263,7 +3265,7 @@ window.LDHFabricationEstimateV1=(()=>{
           if(previous.revision!==revision)throw Error("Otro equipo cambió los factores.");
           const state=api.normalizeState({...factors,revision:revision+1});
           if(!state)throw Error("Factores no válidos.");
-          tx.set(ref,{...state,version:2,updatedAt:serverTimestamp()});
+          tx.set(ref,{...state,version:3,updatedAt:serverTimestamp()});
           return state;
         });
       }});
