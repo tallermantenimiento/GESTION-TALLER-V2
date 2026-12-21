@@ -359,6 +359,40 @@ window.LDHFabricationEstimateV1=(()=>{
  const round=(n,d=1)=>Number(n.toFixed(d));
  const parse=x=>{if(typeof x==='string'){const [name,rhs]=x.split('=');const [q,k]=(rhs||'').split('*');return {name:name.trim(),qty:num(q?.replace(',','.')),key:k?.trim()||'cantidad'};}return {name:x?.name||x?.nombre||x?.material||'',qty:num(x?.qty??x?.cantidad??x?.mm??x?.total),key:x?.var||x?.variable||x?.multVar||'cantidad'};};
  const noFabrication=n=>/pintura|disolvente|solvente|ral\b/i.test(n);
+ // E14: release of the first complete kit from the actual planned cut sequence.
+ // No assumed partial assembly for individual, variable or mixed recipes.
+ function firstKitFraction(parts,rows,c){
+  if(parts.length!==1||c.unknown||c.plates||!c.cuts)return 1;
+  const item=parts[0],q=num(item.variables?.cantidad),r=item.recipe;
+  if(!r||!Number.isSafeInteger(q)||q<2||![...(r.lines||r.lineales||[]),...(r.units||r.unidades||[])].every(x=>['cantidad','color'].includes(parse(x).key)))return 1;
+  let offset=0,release=0;
+  for(const row of rows||[]){
+   if(!row.buckets?.length)continue;
+   let seq;try{seq=window.LDHCutViewR1?.estimateSchedule?.(row)?.cuts;}catch(_){return 1;}
+   if(!seq?.length)return 1;
+   const key=x=>window.LDHCutViewR1?.patternKey?.(x)||JSON.stringify([x.mm,x.geometry||null]);
+   const totals=new Map(),seen=new Map();
+   for(const x of seq){const k=key(x);totals.set(k,(totals.get(k)||0)+1);}
+   if([...totals.values()].some(n=>n%q))return 1;
+   let pending=totals.size;
+   for(let i=0;i<seq.length;i++){const k=key(seq[i]),n=(seen.get(k)||0)+1;seen.set(k,n);if(n===totals.get(k)/q&&!--pending){release=offset+i+1;break;}}
+   if(pending)return 1;
+   offset+=seq.length;
+  }
+  if(offset!==c.cuts)return 1;
+  // Reserve 20% of the remaining saw time for uneven handling/setup distribution.
+  return Math.min(1,release/offset+.2*(1-release/offset));
+ }
+ function overlapElapsed(cut,prep,mount,parallel,release){
+  const sequential=cut+(prep+mount)/parallel;
+  if(parallel<=1||release>=1||!cut)return sequential;
+  const remainingCapacity=parallel-.7;
+  // During cutting, one worker is unavailable. Reserve the first kit's preparation
+  // before assembly; never save more than available downstream work or saw time.
+  const available=Math.max(0,cut*(1-release)-prep/remainingCapacity);
+  const saving=Math.min(mount/parallel,available*remainingCapacity/parallel, sequential-cut);
+  return sequential-Math.max(0,saving);
+ }
  function estimate(parts,rows,opts={}){
   const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
   let validParts=0;
@@ -495,10 +529,11 @@ window.LDHFabricationEstimateV1=(()=>{
   const minutes=sawing+preparation+mounting;
   const workers=num(opts.workers)||1,day=num(opts.day)||7;
   const parallel=1+(workers-1)*.70;
-  // Conservative successive stages; no assumed overlap and no acceleration of the saw.
-  const elapsed=sawing+(preparation+mounting)/parallel;
+  const release=firstKitFraction(parts,rows,c);
+  const sequential=sawing+(preparation+mounting)/parallel;
+  const elapsed=overlapElapsed(sawing,preparation,mounting,parallel,release);
   const uncertainty=c.unknown ? .35 : .20;
-  return {counts:c,hours:minutes/60,elapsedHours:elapsed/60,days:elapsed/60/day,low:elapsed/60/day*(1-uncertainty),high:elapsed/60/day*(1+uncertainty),preparationHours:preparation/60,retalHours:c.retals*1.5*effectiveCut/60,cutHours:sawing/60,assemblyHours:mounting/60,parallel,holesPerPlate,effectiveCutFactor:effectiveCut,uncertain:!!c.unknown};
+  return {counts:c,hours:minutes/60,elapsedHours:elapsed/60,days:elapsed/60/day,low:elapsed/60/day*(1-uncertainty),high:elapsed/60/day*(1+uncertainty),preparationHours:preparation/60,retalHours:c.retals*1.5*effectiveCut/60,cutHours:sawing/60,assemblyHours:mounting/60,parallel,release,overlapHours:(sequential-elapsed)/60,holesPerPlate,effectiveCutFactor:effectiveCut,uncertain:!!c.unknown};
 
  }
  // Compare exactly the same cut inputs, without changing the selected planner.
@@ -676,6 +711,7 @@ window.LDHFabricationEstimateV1=(()=>{
    const headline=document.createElement('div');headline.style.cssText='font-size:28px;font-weight:800;color:#9bd5ff';headline.textContent=days(e.days,settings.day)+' de trabajo';results.append(headline);
    const detail=document.createElement('p');detail.textContent=hours(e.elapsedHours)+' de plazo de taller · '+hours(e.hours)+' de mano de obra · intervalo orientativo: '+days(e.low,settings.day)+' a '+days(e.high,settings.day);results.append(detail);
    const blocks=document.createElement('p');blocks.style.cssText='font-weight:700;color:#dbeafe';blocks.textContent='Corte (1 operario): '+hours(e.cutHours)+' · Preparación: '+hours(e.preparationHours/e.parallel)+' · Montaje: '+hours(e.assemblyHours/e.parallel)+' (plazo por fase)';results.append(blocks);
+   if(e.overlapHours>0){const overlap=document.createElement('p');overlap.textContent='Solapamiento estimado de corte y montaje: '+hours(e.overlapHours)+' de reducción de plazo (primer lote completo disponible).';results.append(overlap);}
    const metrics=document.createElement('p');const c=e.counts;
    metrics.textContent=[['piezas del despiece',c.pieces],['cortes',c.cuts],['barras estimadas',c.bars],['ajustes iniciales de tope',c.setups],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
    const evidence=document.createElement('p');evidence.textContent=[
@@ -697,7 +733,7 @@ window.LDHFabricationEstimateV1=(()=>{
     const heading=document.createElement('p');heading.style.cssText='font-weight:800;color:#9bd5ff';section.append(heading);
     if(!compared)heading.textContent='Comparación no disponible: se necesita un despiece completo de perfiles.';
     else{
-     const ranked=compared.map(x=>({...x,cut:x.base.cutHours*e.effectiveCutFactor,total:x.base.cutHours*e.effectiveCutFactor+(e.preparationHours+e.assemblyHours)/e.parallel}));
+     const ranked=compared.map(x=>({...x,cut:x.base.cutHours*e.effectiveCutFactor,total:overlapElapsed(x.base.cutHours*e.effectiveCutFactor,e.preparationHours,e.assemblyHours,e.parallel,x.base.release)}));
      const best=Math.min(...ranked.map(x=>x.total)),winners=ranked.filter(x=>(x.total-best)*60<1-1e-8);
      heading.textContent=(winners.length>1?'Empate estimado: ':'Método más rápido estimado: ')+winners.map(x=>x.label).join(' / ');
      for(const x of ranked){
@@ -707,7 +743,7 @@ window.LDHFabricationEstimateV1=(()=>{
      
     }
    }
-   const note=document.createElement('p');note.className='muted';note.textContent=(!single&&fixedNames.length?'Corte común repartido proporcionalmente a las piezas de corte de cada concepto; preparación y montaje según sus factores. ':'')+(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Una sierra: corte no se reparte. Preparación y montaje se reparten con rendimiento reducido; fases sucesivas, sin solapes supuestos. Los contactos y candidatos no certifican soldaduras. Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
+   const note=document.createElement('p');note.className='muted';note.textContent=(!single&&fixedNames.length?'Corte común repartido proporcionalmente a las piezas de corte de cada concepto; preparación y montaje según sus factores. ':'')+(e.uncertain?'Datos incompletos: se aplican aproximaciones. ':'Contactos geométricos, no soldaduras verificadas. ')+'Una sierra: corte no se reparte. Preparación y montaje se reparten con rendimiento reducido; solapamiento conservador solo en series con despiece completo y primer lote identificable; en los demás casos, fases sucesivas. Los contactos y candidatos no certifican soldaduras. Estimación orientativa, no fecha garantizada. Incluye corte, montaje, soldadura y amolado; no pintura, esperas ni agenda.';results.append(note);
   }
   panel.ontoggle=()=>{if(panel.open&&!panel.hidden)refresh();};
   listeners.set(id,reset=>{if(reset)restore();refresh();});refresh();panel.open=wasOpen;
