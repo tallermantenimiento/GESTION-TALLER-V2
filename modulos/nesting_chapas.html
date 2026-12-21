@@ -2214,6 +2214,42 @@ function packingOrderVariants(pieces){
 }
 // Búsqueda dirigida: intentar cerrar una segunda chapa, conservando el formato original.
 // Se utiliza la misma comprobación de colisión/margen del editor; nunca se simula un encaje.
+// Deterministic rows/columns for rectangular pieces. Greedy mixed-angle
+// scoring can prefer a compact first strip horizontally and block later strips.
+// Try both uniform orientations before any free-angle placement.
+function parallelRectangleTrials(target,pieces){
+ if(!pieces.length||pieces.length>150)return [];
+ const gap=nestGap(),eps=1e-7,rect=p=>{
+  const b=box(p.poly),a=area(p.poly),bb=b.w*b.h;
+  return bb>0&&Math.abs(a-bb)<=Math.max(1e-6,bb*1e-8);
+ };
+ if(!pieces.every(rect))return [];
+ const results=[];
+ for(const vertical of [true,false]){
+  const oriented=pieces.map(p=>{
+   const b=box(p.poly),turn=vertical?b.w>b.h+eps:b.h>b.w+eps;
+   const poly=turn?rotate(p.poly,90):p.poly.map(v=>v.slice()),r=box(poly);
+   return {p,poly:move(poly,-r.minX,-r.minY),w:r.w,h:r.h};
+  });
+  for(const columns of [false,true]){
+   const ordered=oriented.slice().sort((a,b)=>columns?b.w-a.w||b.h-a.h:b.h-a.h||b.w-a.w);
+   const sh={w:target.w,h:target.h,pieces:[]};
+   let run=0,level=0,shelf=0,ok=true;
+   const maxRun=columns?sh.h:sh.w,maxLevel=columns?sh.w:sh.h;
+   for(const item of ordered){
+    const len=columns?item.h:item.w,depth=columns?item.w:item.h;
+    if(len>maxRun+eps||depth>maxLevel+eps){ok=false;break;}
+    if(run>eps&&run+len>maxRun+eps){run=0;level+=shelf+gap;shelf=0;}
+    if(level+depth>maxLevel+eps){ok=false;break;}
+    const poly=move(item.poly,columns?level:run,columns?run:level);
+    if(!valid(sh,item.p,poly).ok){ok=false;break;}
+    sh.pieces.push({...item.p,poly});run+=len+gap;shelf=Math.max(shelf,depth);
+   }
+   if(ok&&sh.pieces.length===pieces.length)results.push(sh);
+  }
+ }
+ return results;
+}
 function oneSheetTrial(target,order){
  const single={w:target.w,h:target.h,pieces:[]};
  for(const p of order){
@@ -2275,6 +2311,20 @@ async function autoImprove(){
    // Presupuesto por formato: una chapa pequeña imposible no puede consumir
    // todo el tiempo e impedir probar la grande que sí podría alojar el lote.
    const targetDeadline=Math.min(deadline,Date.now()+Math.max(2500,Math.floor(16000/singleTargets.length)));
+   const parallel=parallelRectangleTrials(target,all);
+   // Compare all feasible parallel layouts before the random mixed-angle search.
+   for(const packed of parallel){
+    singleTested++;singleFound++;
+    const trial=base.map(sh=>({w:sh.w,h:sh.h,pieces:[]}));
+    if(target.index>=0)trial[target.index].pieces=packed.pieces;
+    else trial.push({w:target.w,h:target.h,pieces:packed.pieces,virtual:true});
+    const score=packingScore(trial);
+    if(score<bestScore-1){best=trial;bestScore=score;}
+   }
+   // Targets are sorted by area. A valid rectangular layout on a smaller
+   // single sheet meets the purchase objective; no repeated random trials
+   // needed for that target.
+   if(parallel.length&&target.w*target.h<initialArea&&best.filter(sh=>sh.pieces.length).length===1)break outer;
    for(let k=0;k<targetOrders.length;k++){
     if(k>=6 && (Date.now()>deadline||Date.now()>targetDeadline))break;
     if(k%3===0){btn.textContent='Una chapa '+target.w+'×'+target.h+' · '+(k+1)+'/'+targetOrders.length;
