@@ -2279,7 +2279,7 @@ function LDH_lineBaseNameForLink(line){
   return normName((line && (line.mat || line.material || line.name || line.title)) || "");
 }
 function LDH_unitCompatibleForLink(line, mat){
-  const lu = normName(line && line.unit);
+  const lu = normName(line && (line.unit || line.unidad));
   const mu = normName(mat && (mat.unit || mat.unidad));
   if(!lu || !mu) return true;
   if(lu === mu) return true;
@@ -2370,7 +2370,104 @@ function LDH_collectionRowsV45(value, depth=0){
   });
 }
 
+
+/* R195: authoritative hardware catalog and idempotent physical receipt. */
+function LDH_receiptNameR195(v){
+  return String(v ?? '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/×/g,'x').replace(/(\d),(?=\d)/g,'$1.').replace(/(\d)\s*x\s*(?=\d)/g,'$1x').replace(/\s+/g,' ');
+}
+function LDH_receiptUnitR195(v){
+  const u=LDH_receiptNameR195(v).replace(/[.\s_-]/g,'');
+  if(['ud','uds','und','unds','unidad','unidades','unit','units'].includes(u)) return 'ud';
+  if(['barra','barras'].includes(u)) return 'barra';
+  return u;
+}
+function LDH_receiptMaterialR195(db,line){
+  const rows=Array.isArray(db?.materials)?db.materials:[];
+  const deleted=new Set((db?.tombstones?.materials||[]).map(String));
+  const id=m=>String(m?.id??m?.materialId??m?.matId??'').trim();
+  const name=m=>LDH_receiptNameR195(m?.name??m?.nombre??m?.material??m?.mat);
+  const target=LDH_receiptNameR195(line?.mat??line?.material??line?.name??line?.title);
+  const unit=LDH_receiptUnitR195(line?.unit??line?.unidad??'ud');
+  const live=rows.filter(m=>id(m)&&!deleted.has(id(m))&&m.deleted!==true);
+  const compatible=m=>LDH_receiptUnitR195(m.unit??m.unidad??'ud')===unit;
+  const manual=String(line?.manual_link_matId??line?.manualLinkMatId??'').trim();
+  if(manual && line?.linked_manually){
+    const hits=live.filter(m=>id(m)===manual);
+    if(hits.length>1) throw Error('Identificador de material duplicado. Revisa el vínculo.');
+    if(hits.length===1){
+      if(!compatible(hits[0])) throw Error('La unidad del vínculo manual no coincide.');
+      return hits[0];
+    }
+  }
+  if(line?.linkSource==='configuracion_concepto_actual'){
+    const configuredId=String(line.linked_matId??line.stockMatId??line.matId??'');
+    const configuredLabel=LDH_receiptNameR195(line.linked_matName??line.stockLinkLabel??'');
+    const hit=live.filter(m=>id(m)===configuredId&&compatible(m)&&configuredLabel&&name(m)===configuredLabel);
+    if(hit.length===1)return hit[0];
+    if(hit.length>1)throw Error('Identificador de material duplicado. Revisa el vínculo.');
+  }
+  const exact=live.filter(m=>target&&name(m)===target);
+  const valid=exact.filter(compatible);
+  if(valid.length>1) throw Error('Varias fichas coinciden con el material. Vincula la correcta antes de recibir.');
+  if(valid.length===1) return valid[0];
+  if(exact.length) throw Error('Existe una ficha con ese nombre y otra unidad. Revisa el vínculo antes de recibir.');
+  return null;
+}
+function LDH_ferAcceptR195(db){
+  window.__LDH_PREP_FER_CLOUD_DB_R195=db;
+  window.__LDH_PREP_HW_CATALOG_CACHE_V86=null;
+  window.__LDH_PREP_FER_READ_AT_R195=Date.now();
+}
+let LDH_ferConnectionR195=null, LDH_ferReadR195=null;
+async function LDH_ferDocR195(){
+  if(!LDH_ferConnectionR195) LDH_ferConnectionR195=(async()=>{
+    if(!window.firebase?.firestore||!firebase.auth) throw Error('Ferretería: Firebase no disponible.');
+    const config={apiKey:'AIzaSyDGIfICSG_KE6QzmKHj3CzgvYeHaUcgARo',authDomain:'gestion-taller-2a439.firebaseapp.com',projectId:'gestion-taller-2a439',storageBucket:'gestion-taller-2a439.firebasestorage.app',messagingSenderId:'498579673950',appId:'1:498579673950:web:eb626781a5b509957db5cf'};
+    const app=firebase.apps.find(a=>a.options.projectId===config.projectId)||firebase.initializeApp(config,'prep-fer-r195');
+    const auth=app.auth();
+    if(!auth.currentUser) await auth.signInAnonymously();
+    const fs=app.firestore();
+    return {fs,ref:fs.collection('taller_ferreteria_v2').doc('main')};
+  })().catch(e=>{LDH_ferConnectionR195=null;throw e;});
+  return LDH_ferConnectionR195;
+}
+function LDH_ferPayloadR195(snap){
+  const data=snap.exists?snap.data():null;
+  const db=data?.payload??data;
+  if(!db||!Array.isArray(db.materials)) throw Error('No se pudo leer el catálogo actual de Ferretería. No se ha registrado stock.');
+  return db;
+}
+async function LDH_fetchFerreteriaCloudR195(force=false){
+  if(!force&&window.__LDH_PREP_FER_CLOUD_DB_R195&&Date.now()-window.__LDH_PREP_FER_READ_AT_R195<15000) return window.__LDH_PREP_FER_CLOUD_DB_R195;
+  if(!LDH_ferReadR195) LDH_ferReadR195=(async()=>{
+    const {ref}=await LDH_ferDocR195();
+    const db=LDH_ferPayloadR195(await ref.get({source:'server'}));
+    LDH_ferAcceptR195(db);
+    return db;
+  })().finally(()=>{LDH_ferReadR195=null;});
+  return LDH_ferReadR195;
+}
+async function LDH_withFerTransactionR195(mutator){
+  const {fs,ref}=await LDH_ferDocR195();
+  const result=await fs.runTransaction(async tx=>{
+    const db=JSON.parse(JSON.stringify(LDH_ferPayloadR195(await tx.get(ref))));
+    const before=JSON.stringify(db);
+    const result=mutator(db);
+    if(JSON.stringify(db)!==before){
+      db.updatedAt=new Date().toISOString();
+      tx.set(ref,{payload:db,updatedAt:firebase.firestore.FieldValue.serverTimestamp(),updatedAtIso:db.updatedAt,
+        revision:Date.now().toString(36)+'_prep_r195',clientId:'prep_r195',build:'PREP-R195',
+        materialsCount:db.materials.length,movementsCount:db.movements.length,
+        assignmentsCount:db.assignments.length,reservationsCount:db.reservations.length},{merge:true});
+    }
+    return result;
+  });
+  LDH_ferAcceptR195(result.remoteDB);
+  return result;
+}
+
 function LDH_readFerreteriaDBV45(){
+  if(window.__LDH_PREP_FER_CLOUD_DB_R195) return window.__LDH_PREP_FER_CLOUD_DB_R195;
   const memoryCandidates = [
     window.__LDH_FERRETERIA_MEMORY_DB,
     window.__LDH_HARDWARE_MEMORY_DB,
@@ -2496,7 +2593,7 @@ function LDH_buildFerreteriaCatalogV45(){
   // pero evitar reconstrucciones repetidas dentro del mismo ciclo de pantalla.
   try{
     const cached = window.__LDH_PREP_HW_CATALOG_CACHE_V86;
-    if(cached && Array.isArray(cached.items) && (Date.now() - Number(cached.at||0)) < 1200){
+    if(cached && Array.isArray(cached.items) && (window.__LDH_PREP_FER_CLOUD_DB_R195 || (Date.now() - Number(cached.at||0)) < 1200)){
       return cached.items;
     }
   }catch(_){ }
@@ -2531,15 +2628,21 @@ function LDH_buildFerreteriaCatalogV45(){
   const rawMaterials = catalogSources.flatMap(source =>
     LDH_collectionRowsV45(source)
   );
+  const keysFor=row=>[LDH_idV45(row),String(LDH_firstV45(row?.materialId,row?.matId,row?.material_id,row?.idMaterial)||'').trim()].filter(Boolean).map(x=>'i:'+x).concat(normName(LDH_nameV45(row))?['n:'+normName(LDH_nameV45(row))]:[]);
+  const materialKeys=new Set(rawMaterials.flatMap(keysFor));
   stockRows.forEach(row => {
-    if(!rawMaterials.some(material => LDH_rowMatchesMaterialV45(row,material))){
+    if(!keysFor(row).some(k=>materialKeys.has(k))){
       const materialId = String(LDH_firstV45(
         row.materialId,row.matId,row.material_id,row.idMaterial,row.id
       ) || "").trim();
-      rawMaterials.push(materialId ? {...row,id:materialId} : row);
+      const extra=materialId ? {...row,id:materialId} : row;
+      rawMaterials.push(extra);keysFor(extra).forEach(k=>materialKeys.add(k));
     }
   });
 
+  const indexRows=rows=>{const map=new Map();for(const row of rows)for(const k of new Set(keysFor(row))){if(!map.has(k))map.set(k,[]);map.get(k).push(row);}return map;};
+  const indices=[stockRows,movementRows,reservationRows,assignmentRows].map(indexRows);
+  const matching=(index,raw)=>[...new Set(keysFor(raw).flatMap(k=>index.get(k)||[]))].filter(row=>LDH_rowMatchesMaterialV45(row,raw));
   const byIdentity = new Map();
   rawMaterials.forEach((raw,index)=>{
     const name = LDH_nameV45(raw);
@@ -2549,10 +2652,7 @@ function LDH_buildFerreteriaCatalogV45(){
     const identity = originalId ? `id:${originalId}` : `name:${normName(name)}`;
     if(byIdentity.has(identity)) return;
 
-    const matchingStock = stockRows.filter(row => LDH_rowMatchesMaterialV45(row,raw));
-    const matchingMovements = movementRows.filter(row => LDH_rowMatchesMaterialV45(row,raw));
-    const matchingReservations = reservationRows.filter(row => LDH_rowMatchesMaterialV45(row,raw));
-    const matchingAssignments = assignmentRows.filter(row => LDH_rowMatchesMaterialV45(row,raw));
+    const [matchingStock,matchingMovements,matchingReservations,matchingAssignments]=indices.map(index=>matching(index,raw));
 
     const explicitPhysicalRows = matchingStock
       .map(row => LDH_quantityFieldV45(row,"physical"))
@@ -2829,11 +2929,14 @@ function LDH_findExactLegacyMaterialForLine(line){
   if(!target) return null;
   return (stockMaterials || []).find(m => normName(m && m.name) === target && LDH_unitCompatibleForLink(line,m)) || null;
 }
+let LDH_stockPackR195=null;
 function LDH_getFirebaseStockPackForLink(){
   try{
     const db = window.__LDH_PREP_STOCK_CLOUD_DB;
     if(!db || typeof db !== "object") return null;
-    return {
+    if(LDH_stockPackR195?.db===db && Date.now()-LDH_stockPackR195.at<1000) return LDH_stockPackR195;
+    return LDH_stockPackR195 = {
+      at:Date.now(),
       key:"firebase:gestion-taller-stock/taller_data/stock",
       db,
       companies:Array.isArray(db.companies) ? db.companies : [],
@@ -2863,7 +2966,7 @@ function LDH_findExactV2MaterialForLine(line){
     const materials = pack.materials || (pack.db && pack.db.materials) || [];
     let candidates = materials.filter(m => {
       const label = (typeof _v2Norm === "function") ? _v2Norm(labelOf(m)) : normName(labelOf(m));
-      return label === target;
+      return label === target && LDH_unitCompatibleForLink(line,m);
     });
     if(!candidates.length){
       /*
@@ -2890,7 +2993,7 @@ function LDH_findExactV2MaterialForLine(line){
       }
     }catch(e){}
 
-    const m = candidates[0];
+    const m = candidates.length===1?candidates[0]:null;
     if(!m) return null;
     return Object.assign({}, m, {
       id: idOf(m),
@@ -2906,8 +3009,7 @@ function LDH_findExactV2MaterialForLine(line){
 }
 function LDH_getV2MaterialById(id){
   try{
-    const pack = LDH_getFirebaseStockPackForLink();
-    const materials = pack && (pack.materials || (pack.db && pack.db.materials) || []);
+    const materials = window.__LDH_PREP_STOCK_CLOUD_DB?.materials;
     const m = (materials || []).find(x => String(x.id || x.materialId || "") === String(id||""));
     if(!m){
       return LDH_getCurrentHardwareByIdV45(id);
@@ -2927,7 +3029,7 @@ function getLinkedMatForLine(line){
   const id = getLinkedMatIdForLine(line);
   if(!id) return null;
   // Prioridad absoluta al Stock real v2.
-  const foundV2 = LDH_getV2MaterialById(id);
+  const foundV2 = LDH_receiptNameR195(line?.stockSource||line?.stockLinkEmpresa).includes('ferreter') ? LDH_getCurrentHardwareByIdV45(id) : LDH_getV2MaterialById(id);
   if(foundV2) return foundV2;
   /*
    * V41: un enlace recuperado del concepto es autoritativo. Si el catálogo
@@ -4788,11 +4890,11 @@ function getLinkedMatIdForLine(line){
   // controlada; hasta entonces la UI debe mostrar que no hay vínculo actual.
   return null;
 }
-function setLinkForLine(index, matId){
+function setLinkForLine(index, matId, choice){
   const line = estadoMateriales[index];
   if(!line) return false;
   // El modal trabaja contra Stock real v2/Ferretería actual.
-  const mat = (typeof LDH_getV2MaterialById === "function" ? LDH_getV2MaterialById(matId) : null) || getMatById(matId);
+  const mat = (choice?.__ferreteriaActualV45 ? window.__LDH_PREP_FER_CLOUD_DB_R195?.materials : window.__LDH_PREP_STOCK_CLOUD_DB?.materials)?.find(m=>String(m.id??m.materialId)===String(matId));
   if(!mat){
     alert("No se ha podido validar este material contra el Stock actual de Firebase. Actualiza y vuelve a intentarlo.");
     return false;
@@ -4804,7 +4906,14 @@ function setLinkForLine(index, matId){
 
   const id = String(matId || "").trim();
   const name = mat.name || mat.nombre || mat.material || "";
-
+  const previous=String(line.linked_matId||line.stockMatId||line.matId||'');
+  if(previous && previous!==id && (Number(line.aplicado_qty||0)>0||Number(line.qty_recibida||0)>0)){
+    alert('Esta línea ya tiene recepción o adjudicación. No se puede cambiar de ficha sin revisar su trazabilidad.');
+    return false;
+  }
+  line.stockSource=choice?.__ferreteriaActualV45?'Ferretería':'Stock';
+  line.stockLinkEmpresa=choice?.__ferreteriaActualV45?'Ferretería':(_v2GetPedidoEmpresa()||'');
+ 
   // V51: guardar la selección manual en todos los campos de compatibilidad.
   // Así ninguna búsqueda automática posterior puede sustituirla.
   line.linked_matId = id;
@@ -4828,10 +4937,11 @@ function setLinkForLine(index, matId){
   linkMap[k] = {
     matId: id,
     name,
-    cat: mat.cat || mat.categoria || mat.tipo || mat.type || "Stock v2",
+    cat: choice?.__ferreteriaActualV45?'Ferretería':(mat.cat || mat.categoria || mat.tipo || mat.type || "Stock v2"),
     grp: mat.grp || mat.grupo || mat.familia || mat.family || "",
     unit: mat.unit || mat.unidad || "",
     source: "preparacion_manual",
+    stockSource:line.stockSource,
     updatedAt: Date.now(),
     v2: !!mat.__v2
   };
@@ -4857,7 +4967,7 @@ function clearLinkForLine(index){
     "stockLinkId","stockId","stockMaterialId","v2MaterialId","matId",
     "manual_link_matId","manualLinkMatId"
   ].forEach(field=>{ try{ delete line[field]; }catch(_){ line[field] = null; } });
-  ["linked_matName","stockLinkLabel","linkSource","linkedManualAt"].forEach(field=>{
+  ["linked_matName","stockLinkLabel","linkSource","linkedManualAt","stockSource","stockLinkEmpresa"].forEach(field=>{
     try{ delete line[field]; }catch(_){ line[field] = ""; }
   });
   try{ delete line.linked_manually; }catch(_){ line.linked_manually = false; }
@@ -4882,7 +4992,10 @@ function abrirModalVincular(index){
    */
   input.value = String(line.mat || line.material || line.name || "").trim();
   input.oninput = () => renderLinkResults();
-
+  const ctx=linkModalCtx;
+  ctx.loading=true;
+  LDH_fetchFerreteriaCloudR195().then(()=>{ctx.loading=false;ctx.catalog=null;if(linkModalCtx===ctx)renderLinkResults();})
+    .catch(e=>{ctx.loading=false;ctx.error=e.message;if(linkModalCtx===ctx)renderLinkResults();});
   renderLinkResults();
   LDH_cls("modalVincular").add("active");
 }
@@ -4900,329 +5013,76 @@ function confirmarVinculo(){
     alert("Selecciona un material del listado.");
     return;
   }
-  if(setLinkForLine(linkModalCtx.lineIndex, linkModalCtx.chosenMatId)){
+  if(setLinkForLine(linkModalCtx.lineIndex, linkModalCtx.chosenMatId,linkModalCtx.chosenMaterial)){
     cerrarModalVincular();
   }
 }
 function renderLinkResults(){
-  const host = document.getElementById("linkResults");
-  host.innerHTML = "";
-
-  const q = normName(document.getElementById("linkSearch").value || "");
-
-  function first(){
-    for(let i=0;i<arguments.length;i++){
-      const v = arguments[i];
-      if(v !== undefined && v !== null && String(v).trim() !== "") return v;
+  const ctx=linkModalCtx;
+  if(!ctx)return;
+  const host=document.getElementById('linkResults');
+  const input=document.getElementById('linkSearch');
+  const line=estadoMateriales[ctx.lineIndex];
+  host.replaceChildren();
+  const label=m=>String(m.name??m.nombre??m.material??'');
+  if(!ctx.catalog){
+    const db=window.__LDH_PREP_STOCK_CLOUD_DB;
+    const pack=LDH_getFirebaseStockPackForLink();
+    const company=pack&&_v2FindCompany(pack,_v2GetPedidoEmpresa());
+    const cid=String(company?(_v2IdOfCompany(company)||''):'');
+    const onHand=new Map(),withMovement=new Set();
+    if(cid){
+      for(const row of pack.lots||[]){
+        if(String(row.companyId??row.empresaId??row.empresa??'')!==cid)continue;
+        const id=String(row.materialId??row.matId??row.material??'');
+        const q=Number(row.qty??row.cantidad??row.stock??0)||0;
+        onHand.set(id,(onHand.get(id)||0)+q);
+      }
+      for(const row of pack.movements||[]){
+        if(String(row.companyId??row.empresaId??row.empresa??'')!==cid)continue;
+        const id=String(row.materialId??row.matId??row.material??'');
+        if(!withMovement.has(id)){withMovement.add(id);onHand.set(id,0);}
+        onHand.set(id,(onHand.get(id)||0)+LDH_movementSignV45(row)*(Number(row.qty??row.cantidad??row.amount??0)||0));
+      }
     }
-    return "";
-  }
-  function n(v){
-    const x = parseFloat(String(v ?? 0).replace(",", "."));
-    return isNaN(x) ? 0 : x;
-  }
-  function labelCompany(c){
-    try{ if(typeof _v2CompanyLabel === "function") return _v2CompanyLabel(c); }catch(e){}
-    return String(first(c && c.name, c && c.nombre, c && c.empresa, c && c.company, c && c.code, c && c.id));
-  }
-  function labelMaterial(m){
-    try{ if(typeof _v2MaterialLabel === "function") return _v2MaterialLabel(m); }catch(e){}
-    return String(first(m && m.name, m && m.nombre, m && m.material, m && m.mat, m && m.label, m && m.id, m && m.materialId));
-  }
-  function idCompany(c){ return String(first(c && c.id, c && c.companyId, c && c.empresaId, labelCompany(c))); }
-  function idMaterial(m){ return String(first(m && m.id, m && m.materialId, m && m.matId, m && m.material_id, labelMaterial(m))); }
-  function moveSign(type){
-    const t = normName(type || "entrada");
-    if(["salida","out","ajuste neg","ajuste_neg","consumo","consumo terminal","consumo_terminal","prestamo"].includes(t)) return -1;
-    return 1;
-  }
-  function normalizeLots(db){
-    const rows = [];
-    const pushRow = (row, companyId, materialId) => {
-      if(!row) return;
-      if(typeof row !== "object"){
-        rows.push({ companyId, materialId, qty: n(row), cantidad: n(row) });
-        return;
-      }
-      rows.push({
-        ...row,
-        companyId: first(row.companyId,row.empresaId,row.empresa,row.company,companyId),
-        materialId: first(row.materialId,row.matId,row.material_id,row.material,row.mat,materialId),
-        qty: first(row.qty,row.cantidad,row.stock,row.cantidadActual,row.real,row.fisico,row.libre)
-      });
-    };
-
-    ["stockLots","stocks","stock"].forEach(k=>{
-      const v = db && db[k];
-      if(Array.isArray(v)){
-        v.forEach(x=>pushRow(x));
-      }else if(v && typeof v === "object"){
-        Object.keys(v).forEach(cid=>{
-          const bucket = v[cid];
-          if(Array.isArray(bucket)){
-            bucket.forEach(x=>pushRow(x,cid));
-          }else if(bucket && typeof bucket === "object"){
-            if(Array.isArray(bucket.materials)) bucket.materials.forEach(x=>pushRow(x,cid));
-            else Object.keys(bucket).forEach(mid=>pushRow(bucket[mid],cid,mid));
-          }else{
-            pushRow(bucket,cid);
-          }
-        });
-      }
-    });
-    return rows.filter(r => String(first(r.materialId,r.matId,r.material_id,r.material,r.mat,"")).trim());
-  }
-  function loadV2Pack(){
-    /*
-     * V33: el vinculador usa exclusivamente la última copia autoritativa
-     * recibida de Firebase. Nunca consulta bases locales antiguas ni claves de
-     * compatibilidad, aunque todavía existan en el navegador.
-     */
-    try{
-      const db = window.__LDH_PREP_STOCK_CLOUD_DB;
-      if(!db || typeof db !== "object") return null;
-      return {
-        key:"firebase:gestion-taller-stock/taller_data/stock",
-        db,
-        companies:Array.isArray(db.companies) ? db.companies : [],
-        materials:Array.isArray(db.materials) ? db.materials : [],
-        lots:normalizeLots(db),
-        movements:Array.isArray(db.movements) ? db.movements : []
-      };
-    }catch(e){
-      console.warn("El vinculador no puede leer todavía el Stock Firebase actual",e);
-      return null;
+    const rows=(db?.materials||[]).filter(m=>m.id&&label(m)&&LDH_unitCompatibleForLink(line,m))
+      .map(m=>({...m,id:String(m.id),name:label(m),cat:'Stock',grp:m.family||m.grp||m.type||'',qty:cid?(onHand.get(String(m.id))||0):null,__v2:true}));
+    if(window.__LDH_PREP_FER_CLOUD_DB_R195){
+      const db=window.__LDH_PREP_FER_CLOUD_DB_R195;
+      const removed=new Set((db.tombstones?.materials||[]).map(String));
+      const availability=new Map(LDH_buildFerreteriaCatalogV45().map(m=>[String(m.id),m.free]));
+      (db.materials||[]).filter(m=>m.id&&!removed.has(String(m.id))&&!m.deleted&&label(m)&&LDH_unitCompatibleForLink(line,m)).forEach(m=>
+        rows.push({...m,id:String(m.id),name:label(m),cat:'Ferretería',grp:m.family||m.grp||'Ferretería',qty:availability.get(String(m.id))??null,__ferreteriaActualV45:true}));
     }
+    ctx.catalog=rows.sort((a,b)=>a.cat.localeCompare(b.cat)||a.grp.localeCompare(b.grp)||a.name.localeCompare(b.name));
   }
-  function qtyFor(pack, companyId, materialId){
-    const movs = (pack.movements || []).filter(m =>
-      String(first(m.companyId,m.empresaId,m.empresa,m.company)) === String(companyId) &&
-      String(first(m.materialId,m.matId,m.material_id,m.material,m.mat)) === String(materialId)
-    );
-    if(movs.length){
-      return movs.reduce((a,m)=>a + moveSign(first(m.type,m.tipo,"entrada")) * n(first(m.qty,m.cantidad,m.amount)),0);
-    }
-    return (pack.lots || [])
-      .filter(r => String(first(r.companyId,r.empresaId,r.empresa,r.company)) === String(companyId))
-      .filter(r => String(first(r.materialId,r.matId,r.material_id,r.material,r.mat)) === String(materialId))
-      .reduce((a,r)=>a+n(first(r.qty,r.cantidad,r.stock,r.cantidadActual,r.real,r.fisico,r.libre)),0);
+  const controls=document.createElement('div');
+  controls.style.cssText='display:flex;gap:8px;align-items:center;margin:8px 0';
+  const select=document.createElement('select');
+  const families=['Todas',...new Set(ctx.catalog.map(m=>m.cat)),...new Set(ctx.catalog.map(m=>m.cat+' › '+m.grp))];
+  for(const name of families){const o=document.createElement('option');o.value=o.textContent=name;select.append(o);}
+  select.value=ctx.family||'Todas';
+  select.onchange=()=>{ctx.family=select.value;renderLinkResults();};
+  const clear=document.createElement('button');clear.type='button';clear.textContent='Ver todos';clear.onclick=()=>{input.value='';ctx.family='Todas';renderLinkResults();};
+  controls.append(select,clear);host.append(controls);
+  const q=LDH_receiptNameR195(input.value);
+  const family=ctx.family||'Todas';
+  const rows=ctx.catalog.filter(m=>(family==='Todas'||family===m.cat||family===m.cat+' › '+m.grp)&&
+    (!q||LDH_receiptNameR195(m.name+' '+m.cat+' '+m.grp).includes(q)));
+  const note=document.createElement('div');note.style.padding='8px';
+  note.textContent=(ctx.loading?'Cargando Ferretería… ':ctx.error?'Ferretería no disponible: '+ctx.error+' ':'')+
+    (rows.length?rows.length+' fichas compatibles'+(rows.length>200?' · afina la búsqueda (primeras 200)':''):'Sin coincidencias. Pulsa Ver todos o cambia de familia.');
+  host.append(note);
+  const fragment=document.createDocumentFragment();
+  for(const m of rows.slice(0,200)){
+    const el=document.createElement('div');el.className='link-item'+(ctx.chosenMaterial===m?' active':'');
+    const t=document.createElement('div');t.className='t';t.textContent=m.name;
+    const sub=document.createElement('div');sub.className='s';sub.textContent=m.cat+' › '+m.grp+' · '+(m.qty==null?'':(m.__ferreteriaActualV45?'Libre: ':'Físico empresa: ')+m.qty+' ')+(m.unit||m.unidad||'');
+    el.append(t,sub);
+    el.onclick=()=>{ctx.chosenMatId=m.id;ctx.chosenMaterial=m;renderLinkResults();};
+    fragment.append(el);
   }
-
-  const pack = loadV2Pack();
-  if(!pack){
-    host.innerHTML = `<div style="padding:12px; opacity:.8;">Esperando el Stock actual de Firebase. Cierra esta ventana y vuelve a pulsar VINCULAR cuando la conexión haya terminado.</div>`;
-    return;
-  }
-
-  const empresaPedido = (typeof _v2GetPedidoEmpresa === "function") ? _v2GetPedidoEmpresa() : (metaActual && (metaActual.empresa || metaActual.company) || "");
-  const empresaNorm = normName(empresaPedido);
-  const company = (pack.companies || []).find(c=>{
-    const vals = [idCompany(c), labelCompany(c), c && c.code, c && c.codigo].map(normName).filter(Boolean);
-    return empresaNorm && vals.some(v => v === empresaNorm || v.includes(empresaNorm) || empresaNorm.includes(v));
-  }) || null;
-  const companyId = company ? idCompany(company) : "";
-  if(!companyId){
-    host.innerHTML = `<div style="padding:12px; opacity:.8;">No se encuentra la empresa «${String(empresaPedido||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}» en el Stock actual de Firebase.</div>`;
-    return;
-  }
-
-  const matsById = new Map();
-  (pack.materials || []).forEach(m => {
-    const id = idMaterial(m);
-    if(id) matsById.set(String(id), m);
-  });
-
-  // Mostrar solo materiales reales v2. Si hay empresa, se prioriza su stock/lotes; si no, todos los materiales v2.
-  const ids = new Set();
-  const currentLine = linkModalCtx && estadoMateriales[linkModalCtx.lineIndex];
-  const currentUnit = normName(currentLine && (currentLine.unit || currentLine.unidad || ""));
-  const currentIsBar = currentUnit.includes("barra");
-  if(companyId){
-    (pack.lots || []).forEach(r=>{
-      if(String(first(r.companyId,r.empresaId,r.empresa,r.company)) === String(companyId) || normName(first(r.companyId,r.empresaId,r.empresa,r.company,r.companyName,r.empresaNombre)) === normName(companyId) || (company && [idCompany(company), labelCompany(company), company && company.code, company && company.codigo].map(normName).includes(normName(first(r.companyId,r.empresaId,r.empresa,r.company,r.companyName,r.empresaNombre))))){
-        const id = String(first(r.materialId,r.matId,r.material_id,r.material,r.mat));
-        if(id) ids.add(id);
-      }
-    });
-    (pack.movements || []).forEach(m=>{
-      if(String(first(m.companyId,m.empresaId,m.empresa,m.company)) === String(companyId) || normName(first(m.companyId,m.empresaId,m.empresa,m.company,m.companyName,m.empresaNombre)) === normName(companyId) || (company && [idCompany(company), labelCompany(company), company && company.code, company && company.codigo].map(normName).includes(normName(first(m.companyId,m.empresaId,m.empresa,m.company,m.companyName,m.empresaNombre))))){
-        const id = String(first(m.materialId,m.matId,m.material_id,m.material,m.mat));
-        if(id) ids.add(id);
-      }
-    });
-  }
-
-  /*
-   * V37: los accesorios proceden del almacén común de Ferretería y no del
-   * stock particular de hierro de la empresa del pedido. Para unidades,
-   * incorporamos también los materiales presentes en cualquier fila/movimiento
-   * de Firebase; las barras siguen limitadas a la empresa del trabajo.
-   */
-  if(!currentIsBar){
-    (pack.lots || []).forEach(r=>{
-      const id = String(first(r.materialId,r.matId,r.material_id,r.material,r.mat));
-      if(id) ids.add(id);
-    });
-    (pack.movements || []).forEach(m=>{
-      const id = String(first(m.materialId,m.matId,m.material_id,m.material,m.mat));
-      if(id) ids.add(id);
-    });
-  }
-
-  let arr = Array.from(ids)
-    .map(id => {
-      /*
-       * V38: algunos accesorios existen en db.stock con cantidad física, pero
-       * no tienen una entrada completa en db.materials. En ese caso se
-       * reconstruyen nombre, unidad y familia desde la propia fila de Stock.
-       */
-      const sourceRow = (pack.lots || []).find(r =>
-        String(first(r.materialId,r.matId,r.material_id,r.material,r.mat)) === String(id)
-      ) || (pack.movements || []).find(mv =>
-        String(first(mv.materialId,mv.matId,mv.material_id,mv.material,mv.mat)) === String(id)
-      ) || null;
-      const catalogMat = matsById.get(String(id)) || null;
-      const rowName = String(first(
-        sourceRow && sourceRow.materialName,
-        sourceRow && sourceRow.material_nombre,
-        sourceRow && sourceRow.nombreMaterial,
-        sourceRow && sourceRow.name,
-        sourceRow && sourceRow.nombre,
-        sourceRow && sourceRow.label,
-        sourceRow && sourceRow.material,
-        sourceRow && sourceRow.mat
-      )).trim();
-      const m = catalogMat || {
-        id,
-        materialId:id,
-        name:rowName || id,
-        nombre:rowName || id
-      };
-      let name = labelMaterial(m);
-      if((!name || String(name) === String(id)) && rowName) name = rowName;
-      const cat = first(
-        m.cat,m.categoria,m.category,m.tipo,m.type,
-        sourceRow && sourceRow.cat,sourceRow && sourceRow.categoria,
-        sourceRow && sourceRow.tipo,sourceRow && sourceRow.type,
-        "Stock v2"
-      );
-      const grp = first(
-        m.grp,m.grupo,m.familia,m.family,
-        sourceRow && sourceRow.grp,sourceRow && sourceRow.grupo,
-        sourceRow && sourceRow.familia,sourceRow && sourceRow.family,
-        ""
-      );
-      const unit = first(
-        m.unit,m.unidad,
-        sourceRow && sourceRow.unit,sourceRow && sourceRow.unidad,
-        currentIsBar ? "barra" : "ud"
-      );
-      let qty = companyId ? qtyFor(pack, companyId, id) : 0;
-      if(!currentIsBar){
-        const sourceCompanies = new Set();
-        (pack.lots || []).forEach(r=>{
-          if(String(first(r.materialId,r.matId,r.material_id,r.material,r.mat)) === String(id)){
-            const cid = String(first(r.companyId,r.empresaId,r.empresa,r.company));
-            if(cid) sourceCompanies.add(cid);
-          }
-        });
-        (pack.movements || []).forEach(mv=>{
-          if(String(first(mv.materialId,mv.matId,mv.material_id,mv.material,mv.mat)) === String(id)){
-            const cid = String(first(mv.companyId,mv.empresaId,mv.empresa,mv.company));
-            if(cid) sourceCompanies.add(cid);
-          }
-        });
-        const preferred = Array.from(sourceCompanies).find(cid=>{
-          const ncid = normName(cid);
-          return ncid.includes("ferreteria comun") || ncid.includes("stock comun");
-        });
-        if(preferred) qty = qtyFor(pack, preferred, id);
-        else if(sourceCompanies.size === 1) qty = qtyFor(pack, Array.from(sourceCompanies)[0], id);
-      }
-      return {id:String(id), name, cat, grp, unit, qty, __v2:true};
-    })
-    .filter(m => m.id && m.name)
-    .filter(m => LDH_unitCompatibleForLink(currentLine,m));
-
-  /*
-   * V177: para accesorios/unidades, no mezclar residuos del antiguo Stock por empresa
-   * con el catálogo vigente de Ferretería. Las barras siguen leyendo Stock v2 por empresa.
-   * Los accesorios se reconstruyen exclusivamente desde LDH_buildFerreteriaCatalogV45(),
-   * que es la misma fuente actual que usa Configuración/Terminal Ferretería.
-   */
-  if(!currentIsBar){
-    arr = [];
-  }
-
-  /*
-   * V45: incorporar el catálogo ACTUAL de Ferretería. Es la misma fuente que
-   * utiliza Configuración para vincular accesorios. No se consulta aquí el
-   * antiguo taller_stock_v3_data.
-   */
-  if(!currentIsBar){
-    const existingResultIds = new Set(arr.map(m=>String(m.id)));
-    LDH_buildFerreteriaCatalogV45().forEach(m=>{
-      const id = String(m && m.id || "").trim();
-      if(!id || existingResultIds.has(id)) return;
-      if(!LDH_unitCompatibleForLink(currentLine,m)) return;
-      const unit = first(m.unit,m.unidad,"ud");
-      if(normName(unit).includes("barra")) return;
-      arr.push({
-        id,
-        name:String(first(m.name,m.nombre,m.material,id)),
-        cat:String(first(m.cat,m.categoria,m.tipo,"Ferretería")),
-        grp:String(first(m.grp,m.grupo,m.familia,"accesorios")),
-        unit,
-        qty:Number(first(m.free,m.qty,0)) || 0,
-        physical:Number(first(m.physical,m.qty,0)) || 0,
-        reserved:Number(m.reserved || 0),
-        assigned:Number(m.assigned || 0),
-        __commonHardware:true,
-        __ferreteriaActualV45:true
-      });
-      existingResultIds.add(id);
-    });
-  }
-
-  if(q){
-    arr = arr.filter(m => {
-      const t = normName(`${m.name} ${m.cat} ${m.grp}`);
-      return t.includes(q);
-    });
-  }
-
-  arr.sort((a,b) => {
-    const exactA = q && normName(a.name) === q ? -1 : 0;
-    const exactB = q && normName(b.name) === q ? -1 : 0;
-    if(exactA !== exactB) return exactA - exactB;
-    const ac = normName(a.cat).localeCompare(normName(b.cat));
-    if(ac!==0) return ac;
-    const ag = normName(a.grp).localeCompare(normName(b.grp));
-    if(ag!==0) return ag;
-    return normName(a.name).localeCompare(normName(b.name));
-  });
-
-  if(arr.length===0){
-    host.innerHTML = `<div style="padding:12px; opacity:.7;">Sin resultados en Stock real v2.</div>`;
-    return;
-  }
-
-  arr.forEach(m => {
-    const el = document.createElement("div");
-    el.className = "link-item" + (linkModalCtx && linkModalCtx.chosenMatId===m.id ? " active" : "");
-    el.innerHTML = `
-      <div class="t">${m.name}</div>
-      <div class="s">
-        <span>${m.cat}${m.grp ? " › " + m.grp : ""}</span>
-        <span><b>${m.qty}</b> ${m.unit || ""}</span>
-      </div>
-    `;
-    el.onclick = () => {
-      linkModalCtx.chosenMatId = m.id;
-      renderLinkResults();
-    };
-    host.appendChild(el);
-  });
+  host.append(fragment);
 }
 
 
@@ -22340,7 +22200,7 @@ function LDH_prepIsPrepCreatedStockRowV98(row) {
 }
 function LDH_prepResolveCompanyMaterialV98(remoteDB, line, companyId, sharedStockReceipt) {
   const generic = LDH_prepResolveMaterialV66(remoteDB, line);
-  const isPaint = !sharedStockReceipt && LDH_prepIsPaintReceiptV98(line, generic);
+  const isPaint = !sharedStockReceipt && LDH_prepIsPaintReceiptV98(line, null);
   const companyRows = (remoteDB.stock || []).filter((row) =>
     LDH_prepRowCompanyIdV66(row) === String(companyId)
   );
@@ -22351,9 +22211,10 @@ function LDH_prepResolveCompanyMaterialV98(remoteDB, line, companyId, sharedStoc
   });
 
   if (!isPaint) {
-    const materialId = LDH_prepMaterialIdV98(generic);
+    const safeMaterial=LDH_receiptMaterialR195(remoteDB,line);
+    const materialId = LDH_prepMaterialIdV98(safeMaterial);
     return {
-      material: generic || null,
+      material: safeMaterial || null,
       stockRow: materialId ? (rowByMaterialId.get(materialId) || null) : null,
       isPaint: false,
       reconciled: false
@@ -22872,6 +22733,16 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
   const sharedStockReceipt = LDH_prepLineUsesSharedStockV96(line);
   const companyName = sharedStockReceipt ? "STOCK COMÚN" : orderCompanyName;
   if (!companyName) throw new Error("El pedido no tiene empresa receptora.");
+  let newFamilyR195=null;
+  const snapshotR195=window.__LDH_PREP_STOCK_CLOUD_DB;
+  const unitR195=LDH_receiptUnitR195(LDH_prepLineUnitV66(line));
+  if(snapshotR195&&!sharedStockReceipt&&!LDH_prepIsPaintReceiptV98(line,null)&&['barra','ud'].includes(unitR195)
+     && !LDH_receiptMaterialR195(snapshotR195,line)){
+    if(appliedBefore>0||Number(line.qty_recibida||0)>0) throw Error('La ficha anterior tiene cantidades registradas. Revisa la trazabilidad antes de crear otra.');
+    newFamilyR195=prompt('No existe «'+LDH_prepLineNameV66(line)+'» en Stock de '+companyName+'. Indica la familia para crear la ficha y recibir. Cancelar no modifica stock.',line.grp||line.family||(unitR195==='barra'?'Perfilería':'Accesorios'));
+    if(newFamilyR195===null||!newFamilyR195.trim()) throw Error('Recepción cancelada; no se ha modificado stock.');
+    newFamilyR195=newFamilyR195.trim();
+  }
 
   const result = await runTransaction(
     LDH_PREP_STOCK_DB_V28,
@@ -22907,6 +22778,13 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
       );
       let material = resolvedMaterialV98.material;
       let legacyMigrationV116 = null;
+      if (!material && newFamilyR195 && !resolvedMaterialV98.isPaint && !sharedStockReceipt) {
+        material={id:'mat_prep_'+crypto.randomUUID(),name:LDH_prepLineNameV66(line),type:'hierro',family:newFamilyR195,
+          unit:LDH_prepLineUnitV66(line),createdFrom:'preparacion_r195',createdAt:new Date().toISOString()};
+        remoteDB.materials.push(material);
+        resolvedMaterialV98.material=material;
+        resolvedMaterialV98.reconciled=true;
+      }
       if (!material && !resolvedMaterialV98.isPaint && !sharedStockReceipt) {
         legacyMigrationV116 = LDH_prepCreateLegacyAccessoryMaterialV116(remoteDB, line);
         if (legacyMigrationV116?.material) {
@@ -22951,6 +22829,11 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
         + LDH_prepSafeIdV66(materialId) + "_"
         + String(index) + "_" + receiptCycleV74;
 
+      if(!resolvedMaterialV98.isPaint && remoteDB.movements.some(row=>{
+        const oldId=LDH_prepRowMaterialIdV66(row);
+        const oldOp="mov_prep_received_v74_"+LDH_prepSafeIdV66(reference)+"_"+LDH_prepSafeIdV66(companyId)+"_"+LDH_prepSafeIdV66(oldId)+"_"+String(index)+"_"+receiptCycleV74;
+        return oldId && oldId!==materialId && String(row.idempotencyKey??row.id??'')===oldOp;
+      })) throw Error('Existe una recepción de esta línea en otra ficha. No se ha duplicado la entrada; revisa la trazabilidad.');
       const priorMovements = remoteDB.movements.filter((row) =>
         LDH_prepIsPhysicalReceiptMovementV66(
           row, aliases, companyId, materialId, index, operationId
@@ -23244,9 +23127,8 @@ window.LDH_marcarRecibidoCompleto = async function LDH_marcarRecibidoCompletoV66
     );
     if (!current) throw new Error("La línea ya no está disponible en Preparación.");
 
-    current.linked_matId = result.materialId;
-    current.stockMatId = result.materialId;
-    current.matId = result.materialId;
+    ['linked_matId','linkedMatId','stockMatId','stock_matId','matId','stockLinkId','stockId','stockMaterialId','v2MaterialId'].forEach(k=>current[k]=result.materialId);
+    if(current.linked_manually){current.manual_link_matId=result.materialId;current.manualLinkMatId=result.materialId;}
     current.linked_matName = result.materialName;
     current.stockLinkLabel = result.materialName;
     if (result.materialCreatedFromLegacyV116) {
@@ -26205,26 +26087,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   }
 
   function resolveFerMaterial(db, line){
-    const ids = [
-      line?.linked_matId,line?.stockMatId,line?.matId,line?.stockLinkId,line?.stockId
-    ].map(value => String(value ?? '').trim()).filter(Boolean);
-    let material = db.materials.find(row => {
-      const id = String(row?.id ?? row?.materialId ?? row?.matId ?? '').trim();
-      return id && ids.includes(id);
-    });
-    if(material) return material;
-
-    const wanted = norm(lineName(line) || line?.stockLinkLabel || line?.linked_matName);
-    if(!wanted) return null;
-    const wantedUnit = norm(lineUnit(line));
-    return db.materials.find(row => {
-      const name = norm(row?.name ?? row?.nombre ?? row?.material);
-      const unit = norm(row?.unit ?? row?.unidad ?? 'ud');
-      const unitCompatible = !wantedUnit || !unit || wantedUnit === unit
-        || (['ud','uds','und','unds','unidad','unidades'].includes(wantedUnit)
-          && ['ud','uds','und','unds','unidad','unidades'].includes(unit));
-      return name === wanted && unitCompatible;
-    }) || null;
+    return LDH_receiptMaterialR195(db,line);
   }
 
   function isFerreteriaLine(line){
@@ -26316,35 +26179,39 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       ? purchaseReceiptTargetV180
       : Math.max(0, requested - appliedBefore);
 
-    let sourceDb = null;
-    try{
-      if(typeof window.LDH_readFerreteriaDBV45 === 'function'){
-        sourceDb = window.LDH_readFerreteriaDBV45();
-      }
-    }catch(_){ }
-    if(!sourceDb){
-      try{ sourceDb = JSON.parse(sessionStorage.getItem(FER_KEY) || 'null'); }catch(_){ }
+    const sourceDb=await LDH_fetchFerreteriaCloudR195(true);
+    let family=null;
+    if(!resolveFerMaterial(sourceDb,line)){
+      if(appliedBefore>0||num(line.qty_recibida??line.recibida)>0) throw Error('La ficha anterior tiene recepción o adjudicación. Revisa su trazabilidad antes de crear otra.');
+      family=prompt('No existe «'+lineName(line)+'» en Ferretería. Indica la familia para crear la ficha y recibir '+targetPhysicalReceipt+' '+lineUnit(line)+'. Cancelar no modifica stock.',line.grp||line.family||'Ferretería');
+      if(family===null||!family.trim()) throw Error('Recepción cancelada; no se ha modificado stock.');
+      family=family.trim();
     }
-    if(!sourceDb){
-      try{ sourceDb = JSON.parse(localStorage.getItem(FER_KEY) || 'null'); }catch(_){ }
-    }
-    if(!sourceDb) throw new Error('No se encuentra la base actual de Ferreteria.');
-
-    const db = normalizeFerDb(deepClone(sourceDb));
-    const material = resolveFerMaterial(db, line);
+    return LDH_withFerTransactionR195(raw=>{
+    const db=normalizeFerDb(raw);
+    let material=resolveFerMaterial(db,line);
     if(!material){
-      throw new Error(`No se encuentra ${lineName(line)} en Ferreteria.`);
+      if(!family) throw Error('La ficha cambió durante la recepción. Vuelve a intentarlo.');
+      const id='mat_prep_'+crypto.randomUUID();
+      material={id,name:lineName(line),type:'ferreteria',family,unit:lineUnit(line),createdAt:new Date().toISOString()};
+      db.materials.push(material);
+      db.stock.push({id:'st_'+id,companyId:'fer_common',materialId:id,min:0,location:'Ferretería'});
     }
 
     const materialId = String(material.id ?? material.materialId ?? material.matId ?? '').trim();
     if(!materialId) throw new Error('El material de Ferreteria no tiene identificador.');
     const materialName = String(material.name ?? material.nombre ?? lineName(line));
-    const aliases = referenceAliases(reference);
+    const aliases = new Set([norm(reference)]);
     const operationCycleV180 = purchaseReceiptOverrideV180
       ? safeId(line?.compra_qty_pedido_id_v180 || line?.pedido_compras_id || 'compra_v180')
       : 'base';
     const operationId = 'mov_prep_received_fer_v69_'
       + safeId(reference) + '_' + safeId(materialId) + '_' + String(index) + '_' + operationCycleV180;
+    if(db.movements.some(row=>{
+      const oldId=String(row.materialId??row.matId??'');
+      return oldId && oldId!==materialId && String(row.idempotencyKey??row.id??'')===
+        'mov_prep_received_fer_v69_'+safeId(reference)+'_'+safeId(oldId)+'_'+String(index)+'_'+operationCycleV180;
+    })) throw Error('Esta recepción ya está vinculada a otra ficha. No se ha duplicado la entrada.');
     const now = new Date().toISOString();
 
     const priorMovements = db.movements.filter(row => {
@@ -26354,16 +26221,24 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
         || norm(row?.material ?? row?.materialName ?? row?.name) === norm(materialName);
       const sameReference = rowReferenceMatches(row, aliases);
       const source = norm(`${row?.source ?? ''} ${row?.reason ?? ''} ${row?.origen ?? ''}`);
-      const sameLine = Number(row?.lineIndex ?? index) === Number(index);
+      const sameLine = row?.lineIndex!=null && Number(row.lineIndex) === Number(index);
       return rowId === operationId
-        || (!purchaseReceiptOverrideV180 && sameMaterial && sameReference && sameLine
+        || (!purchaseReceiptOverrideV180 && sameReference && sameLine
           && (source.includes('recibidofisicoferreteria') || source.includes('preparacionrecepcionferreteria')));
     });
+    if(priorMovements.some(row=>String(row.materialId??row.matId??'')!==materialId)){
+      throw Error('Hay una recepción anterior vinculada a otra ficha. No se ha duplicado la entrada; revisa la trazabilidad.');
+    }
     const alreadyReceived = priorMovements.reduce((sum,row) => sum + rowQty(row), 0);
     const qtyToAdd = Math.max(0, targetPhysicalReceipt - alreadyReceived);
 
     if(qtyToAdd > 0){
-      db.movements.push({
+      const sameOperation=priorMovements.find(row=>String(row.idempotencyKey??row.id??'')===operationId);
+      if(sameOperation){
+        const newQty=rowQty(sameOperation)+qtyToAdd;
+        sameOperation.qty=sameOperation.cantidad=sameOperation.amount=newQty;
+        sameOperation.updatedAt=now;
+      }else db.movements.push({
         id:operationId,
         movementId:operationId,
         idempotencyKey:operationId,
@@ -26402,7 +26277,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       const rowMaterial = String(row?.materialId ?? row?.matId ?? '').trim();
       const sameMaterial = rowMaterial === materialId
         || norm(row?.material ?? row?.materialName ?? row?.name) === norm(materialName);
-      return sameMaterial && rowReferenceMatches(row, aliases);
+      return sameMaterial && rowReferenceMatches(row, aliases) && (row.lineIndex==null||Number(row.lineIndex)===Number(index));
     });
     const receiptRows = matchingAssignments.filter(row => {
       const id = String(row?.id ?? row?.assignmentId ?? '');
@@ -26418,7 +26293,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       : missingAssignmentV180;
     let assignment = receiptRows[0] || null;
 
-    if(targetReceiptAssignment > 0){
+    if(targetReceiptAssignment > 0 && (!assignment || rowQty(assignment)!==targetReceiptAssignment)){
       if(!assignment){
         assignment = {
           id:receiptAssignmentId,
@@ -26461,7 +26336,6 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       row.updatedAt = now;
     });
 
-    await persistFerDb(db);
     return {
       remoteDB:db,
       materialId,
@@ -26476,6 +26350,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       sourceKind:'ferreteria',
       excessPriorReceipt:Math.max(0, alreadyReceived - targetPhysicalReceipt)
     };
+    });
   }
 
   function compatFirebaseDb(){
@@ -26537,9 +26412,8 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   }
 
   function finalizeLine(current, requested, result){
-    current.linked_matId = result.materialId;
-    current.stockMatId = result.materialId;
-    current.matId = result.materialId;
+    ['linked_matId','linkedMatId','stockMatId','stock_matId','matId','stockLinkId','stockId','stockMaterialId','v2MaterialId'].forEach(k=>current[k]=result.materialId);
+    if(current.linked_manually){current.manual_link_matId=result.materialId;current.manualLinkMatId=result.materialId;}
     current.linked_matName = result.materialName;
     current.stockLinkLabel = result.materialName;
     const purchaseTargetV180 = Math.max(0, Number(result?.purchaseReceiptTargetV180 || 0) || 0);
@@ -26562,6 +26436,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
     current._ldh_received_confirmed_v69_at = new Date().toISOString();
     if(result.sourceKind === 'ferreteria'){
       current.stockLinkEmpresa = 'Ferreteria';
+      current.stockSource = 'Ferretería';
       current.linkSource = 'ferreteria_v69';
     }
     if(!Array.isArray(current.trace)) current.trace = [];
@@ -26617,11 +26492,22 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
       // Pintura + RECIBIR COMPRA = recepción física. Nunca consume pintura:
       // registra una ENTRADA en Stock y el consumo queda diferido a Cabina.
       const cabinaReceiptV123 = isPaintReceiptLine(line) || /disolvente|diluyente|thinner/i.test(String(line?.mat||line?.material||line?.name||line?.linked_matName||line?.stockLinkLabel||''));
-      const result = isPaintReceiptLine(line)
-        ? await window.LDH_prepReceivePhysicalCloudV66(line, index)
-        : (isFerreteriaLine(line)
-          ? await receiveFerreteria(line, index)
-          : await window.LDH_prepReceivePhysicalCloudV66(line, index));
+      const remembered=typeof linkMap!=='undefined'?linkMap[linkKeyFor(line)]:null;
+      const source=LDH_receiptNameR195(line.stockSource||line.stockLinkEmpresa||remembered?.stockSource||'');
+      let toFer=false;
+      if(!cabinaReceiptV123 && LDH_receiptUnitR195(lineUnit(line))==='ud' && !/stock com[uú]n/.test(source)&&!line.sharedStock&&!line.sharedPool&&!line.isSharedStock){
+        const stockDB=window.__LDH_PREP_STOCK_CLOUD_DB;
+        const companyMaterial=stockDB&&!source.includes('ferreter')?LDH_receiptMaterialR195(stockDB,line):null;
+        if(source==='stock') toFer=false;
+        else{
+          if(!stockDB && !source.includes('ferreter')) throw Error('Esperando el catálogo actual de Stock. Vuelve a intentar cuando se haya conectado.');
+          const ferDB=await LDH_fetchFerreteriaCloudR195();
+          const ferMaterial=resolveFerMaterial(ferDB,line);
+          toFer=source.includes('ferreter')||(!companyMaterial&&!!ferMaterial)||(!companyMaterial&&!ferMaterial);
+          if(companyMaterial&&ferMaterial&&!source) throw Error('Existe una ficha en Stock y otra en Ferretería. Selecciona el almacén correcto antes de recibir.');
+        }
+      }else if(!cabinaReceiptV123 && LDH_receiptUnitR195(lineUnit(line))!=='barra' && source.includes('ferreter')) toFer=true;
+      const result=toFer?await receiveFerreteria(line,index):await window.LDH_prepReceivePhysicalCloudV66(line,index);
       result.sourceKind = result.sourceKind || 'stock';
 
       // Si no se añadió nada y tampoco existe una recepción física anterior exacta,
