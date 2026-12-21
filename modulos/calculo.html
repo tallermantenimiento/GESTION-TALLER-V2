@@ -881,7 +881,7 @@ window.LDHFabricationEstimateV1=(()=>{
       <h2 style="margin-top:0">Optimización de Barras (estándar 6.000 mm)</h2>
       <div class="muted" style="margin:-6px 0 12px">Las PLETINAS se mantienen en mm reales; la barra a comprar se decidirá en Preparación según el stock disponible. Los perfiles con despiece se optimizan con 2 mm por corte, reduciendo patrones y cambios de tope.</div>
       <table>
-        <thead><tr><th>Perfil</th><th class="right">Total m</th><th class="right">Barras necesarias</th><th class="right">Sobrante (mm)</th></tr></thead>
+        <thead><tr><th>Perfil</th><th class="right">Total m</th><th class="right">Barras necesarias</th><th class="right">Sobrante total (mm)</th><th class="right">Aprovechamiento</th></tr></thead>
         <tbody id="barRows"></tbody>
       </table>
       <div id="ldhSimpleCutView" class="no-print" hidden></div>
@@ -1675,6 +1675,57 @@ window.LDHFabricationEstimateV1=(()=>{
     const patterns=p=>new Set(p.buckets.map(b=>JSON.stringify(b.cuts.map(identify).sort()))).size;
     return best.buckets.length<first.buckets.length||(best.buckets.length===first.buckets.length&&patterns(best)<patterns(first))?best:first;
   }
+  // An extra bounded feasibility search: only replace a plan by a verified
+  // plan using strictly fewer bars. No cut, geometry or kerf is modified.
+  function reduceBarCount(cuts,cap,kerf,base,identity){
+    if(base.rejected.length||cuts.length>100||base.buckets.length>50||base.buckets.length<2)return base;
+    const items=cuts.slice().sort((a,b)=>b.mm-a.mm);
+    const sizes=items.map(c=>c.mm+kerf);
+    if(sizes.some(n=>!Number.isFinite(n)||n<=0||n>cap+1e-8))return base;
+    let lower=Math.ceil((sizes.reduce((a,b)=>a+b,0)-1e-8)/cap);
+    // At most k pieces greater than cap/(k+1) fit in one bar.
+    for(let k=1;k<=8;k++)lower=Math.max(lower,Math.ceil(sizes.filter(n=>n>cap/(k+1)+1e-8).length/k));
+    if(lower>=base.buckets.length)return base;
+    let budget=120000;
+    const tryTarget=target=>{
+      const bs=Array.from({length:target},()=>({used:0,cuts:[]}));
+      function visit(i){
+        if(i===items.length)return true;
+        if(--budget<0)return false;
+        const size=sizes[i],seen=new Set();
+        const order=bs.slice().sort((a,b)=>b.used-a.used);
+        for(const b of order){
+          if(--budget<0)return false;
+          if(seen.has(b.used)||b.used+size>cap+1e-8)continue;
+          seen.add(b.used);
+          const old=b.used;b.used=old+size;b.cuts.push(items[i]);
+          if(visit(i+1))return true;
+          b.cuts.pop();b.used=old;
+          if(old===0)break;
+        }
+        return false;
+      }
+      if(!visit(0))return null;
+      const result=bs.filter(b=>b.cuts.length);
+      const all=result.flatMap(b=>b.cuts),counts=new Map();
+      for(const c of items)counts.set(c,(counts.get(c)||0)+1);
+      for(const c of all)counts.set(c,(counts.get(c)||0)-1);
+      if(all.length!==items.length||[...counts.values()].some(n=>n!==0)||result.some(b=>b.cuts.reduce((n,c)=>n+c.mm+kerf,0)>cap+1e-8))return null;
+      return result;
+    };
+    // First attempt the strongest lower bound, then one less than the current
+    // plan if there is another target and the search budget permits.
+    for(const target of [...new Set([lower,base.buckets.length-1])]){
+      if(budget<=0)break;
+      const bs=tryTarget(target);
+      if(bs&&bs.length<base.buckets.length){
+        const id=identity||((c)=>String(c.mm));
+        for(const b of bs)b.cuts.sort((a,b)=>b.mm-a.mm||id(a).localeCompare(id(b)));
+        return {...base,buckets:bs,remainder:bs.reduce((s,b)=>s+Math.max(0,cap-b.used),0)};
+      }
+    }
+    return base;
+  }
   function packBarCuts(cuts,barMm,kerf,identity,geometryOf,rawIdentity,internal=false) {
     if(!internal){
       if(window.LDHSeriesMode==='descending')return descendingPlan(cuts,barMm,kerf,identity);
@@ -1682,7 +1733,7 @@ window.LDHFabricationEstimateV1=(()=>{
       if(base.rejected.length||!base.buckets.length)return base;
       const identify=identity||window.LDHCutViewR1?.patternKey;
       const series=window.LDHSeriesMode==='series';
-      const material=repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length);
+      const material=reduceBarCount(cuts,barMm,kerf,repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length),identify);
       if(!series)return material;
       const improved=seriesPlan(cuts,barMm,kerf,material,identify);
       return repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,seriesBarLimit(material.buckets.length));
@@ -3319,13 +3370,16 @@ window.LDHFabricationEstimateV1=(()=>{
         const mm = n(lineales[k]);
         const info = lineInfo.get(norm(k)) || null;
         if(info && info.pletina_mm){
-          return `<tr><td>${esc(k)} <span class="pill">PLETINA · MM</span></td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">Se decide en Preparación</span></td><td class="right">—</td></tr>`;
+          return `<tr><td>${esc(k)} <span class="pill">PLETINA · MM</span></td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">Se decide en Preparación</span></td><td class="right">—</td><td class="right">—</td></tr>`;
         }
-        if(info?.cutPlanInvalid) return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right">${info.cutPlanMissing?'Despiece Fusion ausente o incompatible':'Revisar corte y merma: superan 6.000 mm'}</td><td class="right">—</td></tr>`;
+        if(info?.cutPlanInvalid) return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right">${info.cutPlanMissing?'Despiece Fusion ausente o incompatible':'Revisar corte y merma: superan 6.000 mm'}</td><td class="right">—</td><td class="right">—</td></tr>`;
         const bars = info?.barras_necesarias ?? Math.ceil(mm / BAR_MM);
-        const merma = info?.offcut_mm ?? Math.max(0, (bars * BAR_MM) - mm);
-        return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span> ${info?.cutPlanVerified?'por despiece':'mín. teórico'}</td><td class="right">${fmt(merma,0)}</td></tr>`;
-      }).join("") : `<tr><td colspan="4"><div class="empty">Sin barras para optimizar.</div></td></tr>`;
+        const known=info?.cutPlanVerified&&bars>0&&info.offcut_mm!=null;
+        const merma=known?fmt(info.offcut_mm,2):'—';
+        const utilization=known?fmt(100*mm/(bars*BAR_MM),2)+' %':'—';
+        const lower=known?Math.ceil((bars*BAR_MM-info.offcut_mm-1e-8)/BAR_MM):0;
+        return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span> ${info?.cutPlanVerified?'por despiece':'mín. teórico'}${known&&lower<bars?'<div class="muted">Mín. teórico: '+lower+' · encaje no garantizado</div>':''}</td><td class="right">${merma}</td><td class="right">${utilization}</td></tr>`;
+      }).join("") : `<tr><td colspan="5"><div class="empty">Sin barras para optimizar.</div></td></tr>`;
     },
 
     printReport(){
@@ -4105,16 +4159,21 @@ function rows(plan,kind){
  return plan.materials.filter(m=>kind==='units'?m.kind==='unit':m.kind!=='unit').map(m=>{
   const sources=Object.entries(m.perPart||{}).map(([id,q])=>{const p=parts.get(id);return {concept:[p?.concept,p?.reference&&p.reference!==p.concept?p.reference:''].filter(Boolean).join(' · ')||id,quantity:fmt(q)+' '+(m.kind==='unit'?(m.unit||'ud'):'mm')};});
   const amount=m.kind==='unit'?fmt(m.qty)+' '+(m.unit||'ud'):fmt(m.mm)+' mm';
-  const bars=m.pletina?'mm reales':m.requiredMissing?'Despiece pendiente':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+' barras';
-  return {name:m.name,finish:m.ironType||'',amount,bars:kind==='units'?'':bars,remainder:kind==='units'||m.pletina?'':m.estimated?'No calculable':fmt(m.remainder)+' mm',sources};
+  const bars=m.pletina?'mm reales':m.requiredMissing?'Despiece pendiente':m.cutPlanInvalid?'Revisar despiece':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+(m.bars===1?' barra':' barras');
+  const linear=kind!=='units'&&!m.pletina;
+  const capacity=Number(m.bars)*6000,mm=Number(m.mm),rest=Number(m.remainder);
+  const known=linear&&!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&capacity>0&&m.remainder!=null&&Number.isFinite(rest)&&rest>=0&&Number.isFinite(mm)&&mm>=0&&mm<=capacity-rest+.01;
+  const use=known?(100*mm/capacity).toLocaleString('es-ES',{minimumFractionDigits:2,maximumFractionDigits:2})+' %':'';
+  const lower=known?Math.ceil((capacity-rest-1e-8)/6000):0;
+  return {name:m.name,finish:m.ironType||'',amount,bars:kind==='units'?'':bars,remainder:linear?(known?fmt(rest)+' mm':'No calculable'):'',utilization:linear?(use||'—'):'',review:known&&lower<m.bars?'Mín. teórico: '+lower+' barras; encaje no garantizado':'',sources};
  });
 }
 function report(plan,kind){
  const title=kind==='units'?'ACCESORIOS / UNIDADES':'MATERIAL / PERFILERÍA';
  const items=rows(plan,kind);
- return {title,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
+ return {title,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',foot:kind==='bars'?'Sobrante total = suma de retales después de cortar (no un único retal). Aprovechamiento = longitud de piezas / longitud de barras compradas. El mínimo teórico incluye el ancho de corte y no garantiza que las piezas encajen.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
 }
-function lines(r){if(r.customLines)return r.customLines;return ['LDH PLATFORM | '+r.title,r.meta,r.warning,'',...r.items.flatMap(x=>[[x.name,x.finish,x.amount,x.bars,x.remainder].filter(Boolean).join(' | '),...x.sources.map(s=>'    '+s.concept+' — '+s.quantity),'']),r.total].filter(x=>x!==undefined);}
+function lines(r){if(r.customLines)return r.customLines;return ['LDH PLATFORM | '+r.title,r.meta,r.warning,'',...r.items.flatMap(x=>[[x.name,x.finish,x.amount,x.bars].filter(Boolean).join(' | '),...(x.remainder||x.utilization?['    '+[x.remainder&&'Sobrante total: '+x.remainder,x.utilization&&'Aprovechamiento: '+x.utilization].filter(Boolean).join(' | ')]:[]),...(x.review?['    '+x.review]:[]),...x.sources.map(s=>'    '+s.concept+' — '+s.quantity),'']),r.total,r.foot].filter(x=>x!==undefined);}
 function txt(r){return lines(r).join('\n');}
 function wrap(line,limit=90){let out=[];while(line.length>limit){let i=line.lastIndexOf(' ',limit);if(i<1)i=limit;out.push(line.slice(0,i));line=line.slice(i).trimStart()}out.push(line);return out;}
 function pdf(r){
@@ -4131,7 +4190,7 @@ function pdf(r){
  const start=data.length;data+='xref\n0 '+objs.length+'\n0000000000 65535 f \n'+offset.slice(1).map(x=>String(x).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+objs.length+' /Root 1 0 R >>\nstartxref\n'+start+'\n%%EOF\n';return new Blob([data],{type:'application/pdf'});
 }
 function download(file){const url=URL.createObjectURL(file),a=document.createElement('a');a.href=url;a.download=file.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
-function table(r){const bars=r.title.includes('PERFILERÍA');return '<table><thead><tr><th>Material</th><th>Necesidad</th>'+(bars?'<th>Barras</th><th>Resto</th>':'')+'<th>Concepto / partida</th></tr></thead><tbody>'+r.items.map(x=>'<tr><td><strong>'+e(x.name)+'</strong>'+(x.finish?'<div class="muted">'+e(x.finish)+'</div>':'')+'</td><td>'+e(x.amount)+'</td>'+(bars?'<td>'+e(x.bars)+'</td><td>'+e(x.remainder)+'</td>':'')+'<td>'+x.sources.map(s=>'<div style="padding:3px 0">'+e(s.concept)+' <b>· '+e(s.quantity)+'</b></div>').join('')+'</td></tr>').join('')+'</tbody></table>'+(r.total?'<p><b>'+e(r.total)+'</b></p>':'')+(r.items.length?'':'<p class="muted">Sin partidas.</p>');}
+function table(r){const bars=r.title.includes('PERFILERÍA');return '<table><thead><tr><th>Material</th><th>Necesidad</th>'+(bars?'<th>Barras</th><th>Sobrante total</th><th>Aprovechamiento</th>':'')+'<th>Concepto / partida</th></tr></thead><tbody>'+r.items.map(x=>'<tr><td><strong>'+e(x.name)+'</strong>'+(x.finish?'<div class="muted">'+e(x.finish)+'</div>':'')+'</td><td>'+e(x.amount)+'</td>'+(bars?'<td>'+e(x.bars)+(x.review?'<div class="muted" style="font-size:0.85em">'+e(x.review)+'</div>':'')+'</td><td>'+e(x.remainder)+'</td><td>'+e(x.utilization)+'</td>':'')+'<td>'+x.sources.map(s=>'<div style="padding:3px 0">'+e(s.concept)+' <b>· '+e(s.quantity)+'</b></div>').join('')+'</td></tr>').join('')+'</tbody></table>'+(r.total?'<p><b>'+e(r.total)+'</b></p>':'')+(r.items.length?'':'<p class="muted">Sin partidas.</p>')+(r.foot?'<p class="muted">'+e(r.foot)+'</p>':'');}
 function print(r){const w=window.open('','_blank');if(!w)return alert('Permite ventanas emergentes para imprimir.'); w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>'+e(r.title)+'</title><style>@page{size:A4;margin:13mm}body{font:12px Arial;color:#111}h1{font-size:20px;color:#143654}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #aaa;text-align:left;padding:7px;vertical-align:top}tr{break-inside:avoid}thead{display:table-header-group}.muted{color:#555}</style><h1>LDH PLATFORM · '+e(r.title)+'</h1><p>'+e(r.meta)+'</p><p>'+e(r.warning)+'</p>'+ (r.html??table(r))+'</html>');w.document.close();w.focus();w.print();}
 function reportActions(host,get,kind){
  host.replaceChildren();host.className='toolbar no-print';host.style.cssText='display:flex;flex-wrap:wrap;gap:7px;margin:12px 0';
@@ -4141,7 +4200,7 @@ function reportActions(host,get,kind){
 }
 function toolbar(host,get,kind){reportActions(host,()=>{const p=get();return p?report(p,kind):null;},kind);}
 function mount(host,plan){host.innerHTML='';for(const [kind,title] of [['bars','Perfilería / material lineal'],['units','Accesorios / unidades']]){const section=document.createElement('section');section.style.cssText='border:1px solid #38506a;border-radius:12px;padding:12px;margin:12px 0;overflow:auto';section.innerHTML='<h3>'+title+'</h3>'+table(report(plan,kind));const bar=document.createElement('div');section.append(bar);toolbar(bar,()=>plan,kind);host.append(section);}}
-function simplePlan(){const a=window.App?.last;if(!a)return null;const p={partId:'simple',concept:a.concept,reference:a.ref};const materials=(a.barras||[]).map(x=>({kind:'bar',name:x.name||x.mat,mm:x.total_mm,bars:x.barras_necesarias,pletina:x.pletina_mm,estimated:!x.cutPlanVerified,requiredMissing:x.cutPlanInvalid,ironType:document.getElementById('ironType')?.value||'',remainder:x.offcut_mm,perPart:{simple:x.total_mm}}));const units=new Map();for(const x of a.accesorios||[]){if(!(x.qty>0))continue;const k=(x.stockMatId||x.name||x.mat)+'|'+(x.unit||'ud');if(!units.has(k))units.set(k,{kind:'unit',name:x.name||x.mat,unit:x.unit||'ud',qty:0,perPart:{simple:0}});const u=units.get(k);u.qty+=Number(x.qty);u.perPart.simple=u.qty;}return{parts:[p],materials:[...materials,...units.values()],masterReference:a.ref,masterConcept:a.concept,company:a.company,errors:[]};}
+function simplePlan(){const a=window.App?.last;if(!a)return null;const p={partId:'simple',concept:a.concept,reference:a.ref};const materials=(a.barras||[]).map(x=>({kind:'bar',name:x.name||x.mat,mm:x.total_mm,bars:x.barras_necesarias,pletina:x.pletina_mm,estimated:!x.cutPlanVerified,requiredMissing:x.cutPlanMissing,cutPlanInvalid:x.cutPlanInvalid,ironType:document.getElementById('ironType')?.value||'',remainder:x.offcut_mm,perPart:{simple:x.total_mm}}));const units=new Map();for(const x of a.accesorios||[]){if(!(x.qty>0))continue;const k=(x.stockMatId||x.name||x.mat)+'|'+(x.unit||'ud');if(!units.has(k))units.set(k,{kind:'unit',name:x.name||x.mat,unit:x.unit||'ud',qty:0,perPart:{simple:0}});const u=units.get(k);u.qty+=Number(x.qty);u.perPart.simple=u.qty;}return{parts:[p],materials:[...materials,...units.values()],masterReference:a.ref,masterConcept:a.concept,company:a.company,errors:[]};}
 window.LDHMaterialListsR1={mount,report,pdf,txt,rows,reportActions};
 for(const [id,kind] of [['barRows','bars'],['unitRows','units']]){const section=document.getElementById(id)?.closest('section');if(section){const h=document.createElement('div');section.querySelector('table').after(h);toolbar(h,simplePlan,kind);}}
 })();
@@ -4385,10 +4444,10 @@ function calculate(){
    }
    const result=window.LDHPackBarCuts(item.cuts,6000,kerf,cut=>window.LDHCutViewR1.patternKey({...cut,...visualMeta.get(cut)}),cut=>visualMeta.get(cut)?.geometry,cut=>window.LDHCutViewR1.rawPatternKey({...cut,...visualMeta.get(cut)}));
    for(const mm of result.rejected) errors.push(`${item.name}: corte ${mm} mm + merma ${kerf} mm supera una barra de 6.000 mm.`);
-   item.bars=result.buckets.length;item.buckets=result.buckets;
+   item.bars=result.buckets.length;item.buckets=result.buckets;item.cutPlanInvalid=!!result.rejected.length;
    item.remainder=result.remainder;
  }
- plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',unit:m.unit||'',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
+ plan={version:3,source:'calculo_compuestas_v8_5',groupId:t(payload.compositeGroupId),masterReference:t(payload.masterReference),masterOrderId:t(payload.masterOrderId||payload.orderId),masterIdentification:t(payload.masterIdentification||payload.masterClarification),masterConcept:t(payload.masterConcept),company:t(payload.companyName),createdAt:new Date().toISOString(),kerf,partCount:detail.length,parts:detail,materials:material.map(m=>({key:m.key,name:m.name,linked:m.linked,ironType:m.ironType,kind:m.kind||'bar',unit:m.unit||'',qty:m.qty||0,pletina:m.pletina,mm:m.mm,bars:m.bars,remainder:m.remainder,estimated:!!m.estimated,requiredMissing:!!m.requiredMissing,cutPlanInvalid:!!m.cutPlanInvalid,perPart:m.perPart,cuts:m.cuts,buckets:m.buckets||[]})),errors,missingCuts};
  render();
  window.LDHCutViewR1.mount(document.getElementById("ldhBulkCutView"),material.filter(m=>!m.pletina&&m.kind!=="unit").map(m=>({name:m.name,ironType:m.ironType,unavailable:!!m.estimated||!m.buckets?.length,buckets:errors.length?[]:(m.buckets||[]).map(b=>({...b,cuts:b.cuts.map(c=>({...c,...visualMeta.get(c)}))}))})),[payload.quick?(payload.quickMode==="variable"?"Cálculo rápido variable":"Cálculo rápido compuesto"):payload.masterReference,payload.masterConcept,payload.companyName].filter(Boolean).join(" · "),!!errors.length,parts.map(({p,c})=>({partId:p.partId,concept:c})));
  try{if(payload.quick){
