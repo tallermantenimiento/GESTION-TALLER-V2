@@ -170,7 +170,7 @@ html.ldh-prep-list-ready-v195 #ldhPrepSyncStatusV195 { display:none !important; 
   }
 
   /* === MODALES === */
-  .modal-backdrop { position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.7); backdrop-filter:blur(4px); z-index:1000; display:flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; transition:opacity 0.2s; }
+  .modal-backdrop { position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.7); backdrop-filter:none; z-index:1000; display:flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; transition:opacity 0.2s; }
   .modal-backdrop.active { opacity:1; pointer-events:auto; }
 
   .modal-box { width:92%; max-width:760px; background:#0f172a; border:1px solid rgba(255,255,255,0.1); border-radius:16px; padding:20px; box-shadow:0 20px 50px rgba(0,0,0,0.5); transform:translateY(20px); transition:transform 0.2s; }
@@ -14960,8 +14960,11 @@ init();
       .normalize("NFD").replace(/[\u0300-\u036f]/g,"")
       .replace(/[^a-z0-9]+/g," ").trim();
   }
+  let paintCache=null;
   function parse(raw){
-    try{ return JSON.parse(raw || "null"); }catch(e){ return null; }
+    if(paintCache?.has(raw))return paintCache.get(raw);
+    let value=null;try{value=JSON.parse(raw||"null");}catch(e){}
+    if(paintCache)paintCache.set(raw,value);return value;
   }
   function getStore(k){
     try{
@@ -15130,17 +15133,18 @@ init();
   }
   function repaintDebtPills(){
     try{
+      paintCache=new Map();
       document.querySelectorAll("#lista .item").forEach(item=>{
         const ref = item.dataset.ref || "";
         if(!ref) return;
         const badges = item.querySelector("div[style*='justify-content:flex-end']");
         if(!badges) return;
 
-        Array.from(badges.querySelectorAll(".ldh-card-deudor")).forEach(x=>x.remove());
-
+        const existing=Array.from(badges.querySelectorAll(".ldh-card-deudor"));
         const total = debtTotalNeto(ref);
-        if(total <= 0) return;
-
+        if(total <= 0){existing.forEach(x=>x.remove());return;}
+        if(existing.length===1 && existing[0].textContent.trim()==='DEUDOR · '+total)return;
+        existing.forEach(x=>x.remove());
         const pill = document.createElement("span");
         pill.className = "badge ldh-card-deudor";
         pill.innerHTML = `DEUDOR · <b>${total}</b>`;
@@ -15149,7 +15153,7 @@ init();
       });
     }catch(e){
       console.warn("No se pudo repintar deuda neta", e);
-    }
+    }finally{paintCache=null;}
   }
 
   window.LDH_deudaTarjetaNeta = debtTotalNeto;
@@ -15343,6 +15347,10 @@ init();
     const state = badges.filter(el => !debt.includes(el) && !flow.includes(el) && isStatePill(el));
     const other = badges.filter(el => !debt.includes(el) && !flow.includes(el) && !state.includes(el));
 
+    const desired=[debt,flow,state.concat(other)].filter(a=>a.length);
+    const previous=container.querySelector(':scope > .ldh-badges-wrap');
+    if(previous&&container.children.length===1&&previous.children.length===desired.length&&
+      desired.every((a,i)=>previous.children[i].children.length===a.length&&a.every((el,j)=>previous.children[i].children[j]===el)))return;
     const wrap = document.createElement("div");
     wrap.className = "ldh-badges-wrap";
 
@@ -15476,8 +15484,8 @@ init();
 
     return {fab,pint,alm,ent,total};
   }
-  function flowCounts(ref){
-    const db = parse(getStore("ldh_db")) || {};
+  function flowCounts(ref,db){
+    db=db||parse(getStore("ldh_db"))||{};
     const empty = {fab:0,pint:0,alm:0,ent:0,found:false};
 
     // deliveries suele ser el registro único del módulo de Fabricación.
@@ -15526,33 +15534,26 @@ init();
     const t = txt(el);
     return ["PARCIAL","PENDIENTE","COMPLETO"].includes(t);
   }
-  function layoutCard(item){
+  function layoutCard(item,db){
     const ref = item.dataset.ref || "";
     if(!ref) return;
     const container = item.querySelector('div[style*="justify-content:flex-end"]');
     if(!container) return;
 
-    // Quitar flujos antiguos; se regeneran limpios.
-    Array.from(container.querySelectorAll(".badge")).forEach(el=>{
-      const t = txt(el);
-      if(isOldFlow(el) || t.includes("EN FABRICACIÓN") || t.includes("EN FABRICACION") || t.includes("EN PINTURA") || t.includes("EN ALMACÉN") || t.includes("EN ALMACEN") || t === "ENTREGADO"){
-        el.remove();
-      }
+    const f=flowCounts(ref,db);
+    const expected=['FAB: '+f.fab,'PINT: '+f.pint,'ALM: '+f.alm,'ENT: '+f.ent];
+    const current=Array.from(container.querySelectorAll('.ldh-flow-badge-final'));
+    const legacy=Array.from(container.querySelectorAll('.badge')).filter(el=>{
+      const t=txt(el);return !el.classList.contains('ldh-flow-badge-final')&&(isOldFlow(el)||t.includes("EN FABRICACIÓN")||t.includes("EN FABRICACION")||t.includes("EN PINTURA")||t.includes("EN ALMACÉN")||t.includes("EN ALMACEN")||t==="ENTREGADO");
     });
-
-    // Deuda neta: repintar para asegurar DEUDOR 5, no 45.
-    try{
-      if(typeof window.LDH_repaintDeudaTarjetaNeta === "function"){
-        window.LDH_repaintDeudaTarjetaNeta();
-      }
-    }catch(e){}
+    if(!legacy.length&&current.length===expected.length&&current.every((el,i)=>txt(el)===expected[i]))return;
+    current.concat(legacy).forEach(el=>el.remove());
 
     const badges = Array.from(container.querySelectorAll(".badge"));
     const debt = badges.filter(el => el.classList.contains("ldh-card-deudor"));
     const state = badges.filter(el => !debt.includes(el) && isState(el));
     const other = badges.filter(el => !debt.includes(el) && !state.includes(el));
 
-    const f = flowCounts(ref);
     const flow = [
       makeBadge("FAB", f.fab, "ldh-flow-fab"),
       makeBadge("PINT", f.pint, "ldh-flow-pint"),
@@ -15580,7 +15581,9 @@ init();
   }
   function apply(){
     try{
-      document.querySelectorAll("#lista .item").forEach(layoutCard);
+      if(typeof window.LDH_repaintDeudaTarjetaNeta==='function')window.LDH_repaintDeudaTarjetaNeta();
+      const db=parse(getStore("ldh_db"))||{};
+      document.querySelectorAll("#lista .item").forEach(item=>layoutCard(item,db));
     }catch(e){
       console.warn("No se pudo pintar flujo final", e);
     }
@@ -15653,6 +15656,8 @@ init();
 
 <script id="LDH_PREP_CARD_WIDTH_ESTABLE_0506">
 (function(){
+  let queued=null;
+  function queueLayout(){if(queued!==null)return;queued=setTimeout(()=>{queued=null;applyStableLayout();},80);}
   function applyStableLayout(){
     try{
       if(typeof window.LDH_pintarFlujoListaFinal === "function"){
@@ -15695,19 +15700,17 @@ init();
 
   window.LDH_aplicarAnchoFichaPedidos = applyStableLayout;
 
+  let installed=false;
   function install(){
-    setTimeout(applyStableLayout, 50);
-    setTimeout(applyStableLayout, 200);
-    setTimeout(applyStableLayout, 600);
+    queueLayout();
+    if(installed)return;installed=true;
 
     try{
       if(typeof window.cargarLista === "function" && !window.cargarLista.__ldhCardWidthStableWrap){
         const old = window.cargarLista;
         const wrapped = function(){
           const r = old.apply(this, arguments);
-          setTimeout(applyStableLayout, 80);
-          setTimeout(applyStableLayout, 260);
-          setTimeout(applyStableLayout, 700);
+          queueLayout();
           return r;
         };
         wrapped.__ldhCardWidthStableWrap = true;
@@ -15718,10 +15721,17 @@ init();
     try{
       const lista = document.getElementById("lista");
       if(lista && !lista.__ldhStableObserver){
-        const obs = new MutationObserver(function(){
-          setTimeout(applyStableLayout, 40);
+        const seen=new WeakSet([...lista.children]);
+        const obs = new MutationObserver(records=>{
+          let added=false;
+          for(const record of records)for(const node of record.addedNodes){
+            if(node.nodeType!==1||!node.classList.contains('item')||seen.has(node))continue;
+            seen.add(node);added=true;
+          }
+          if(added)queueLayout();
         });
-        obs.observe(lista, {childList:true, subtree:true});
+        // Los cambios de las badges no son nuevas tarjetas.
+        obs.observe(lista, {childList:true});
         lista.__ldhStableObserver = obs;
       }
     }catch(e){}
@@ -27709,9 +27719,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
     markBuild();
   }
 
-  const observer = new MutationObserver(markBuild);
-  try{ observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true}); }catch(_){ }
-  setInterval(markBuild, 1500);
+  // R196: estado de sincronización lo publica su propio conector, sin observador global.
   console.info('[Preparación] Versión canónica activa:', BUILD);
 })();
 </script>
@@ -28072,7 +28080,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
   else start();
   [100,500,1500,4000].forEach(delay => setTimeout(markBuild,delay));
-  setInterval(markBuild,1500);
+  // R196: distintivo histórico sin temporizador.
   console.info('[Preparación V75] Fusión segura de duplicados y creación automática bloqueada');
 })();
 </script>
@@ -28493,7 +28501,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
   else start();
   [100,500,1500,4000].forEach(delay => setTimeout(markBuild,delay));
-  setInterval(markBuild,1500);
+  // R196: distintivo histórico sin temporizador.
   console.info('[Preparación V77] Reparación exacta de materiales duplicados activa');
 })();
 </script>
@@ -28793,7 +28801,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   }
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
   else start();
-  setInterval(markBuild,700);
+  // R196: distintivo histórico sin temporizador.
   setInterval(protectStockReceiver,2500);
   console.info('[Preparación V77] Corrección de cruce Ferretería / Perfilería activa');
 })();
@@ -29160,7 +29168,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
   else start();
   [900,2200,5000,10000,18000].forEach(delay => setTimeout(markBuild,delay));
-  setInterval(markBuild,1600);
+  // R196: distintivo histórico sin temporizador.
   // V152 · Sin polling, sin cierre al cargarLista y sin cierre por evento storage.
   // Solo los eventos funcionales explicitos llaman a LDH_finalizarPreparacionV114.
   window.LDH_finalizarPreparacionV114=finalizeAndRemoveFromPreparation;
@@ -29475,7 +29483,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   function refresh(){try{installReceivedOverride();markBuild();const synced=syncPletinaReceivedFromCloudV156();if(typeof renderTabla==='function'&&currentRef())renderTabla();if(synced&&typeof cargarLista==='function')cargarLista();}catch(_){ }}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{[80,350,1200,3000].forEach(d=>setTimeout(refresh,d));},{once:true});else[80,350,1200,3000].forEach(d=>setTimeout(refresh,d));
   window.addEventListener('ldh:stock-cloud-updated',()=>setTimeout(refresh,80));
-  setInterval(function(){installReceivedOverride();markBuild();},500);
+  setInterval(installReceivedOverride,2000);
   console.info('[Preparación V84] PLETINA global en mm: empresa + STOCK COMÚN; compra/recepción por barras');
   console.info('[Preparación V156] PLETINA: Limpiar prueba ya no bloquea recepciones nuevas; recibido sincronizado desde asignaciones V84 confirmadas');
 })();
@@ -29498,7 +29506,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
     }catch(_){ }
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mark,{once:true});else mark();
-  [500,1600,4200].forEach(d=>setTimeout(mark,d));setInterval(mark,900);
+  [500,1600,4200].forEach(d=>setTimeout(mark,d));
   console.info('[Preparación V85] Reparación de reservas PLETINA legacy barras->mm activa');
 })();
 </script>
@@ -30489,7 +30497,7 @@ window.LDH_PREP_V114_CIERRE_SEGURO_PLETINA='PREPARACION-V114-CIERRE-SEGURO-PLETI
   }
   markBuild();
   [250,900,2200,5000].forEach(delay=>setTimeout(markBuild,delay));
-  setInterval(markBuild,1800);
+  // R196: distintivo histórico sin temporizador.
   window.LDH_PREP_V115_CONSUMO_FAB=BUILD;
   console.info('[Preparación V115] Consumo seguro al entrar en Fabricación activo');
 })();
@@ -33371,7 +33379,8 @@ document.documentElement.dataset.ldhPrepV178='true';
     btn.classList.toggle('show',show);
     btn.hidden=!show;
     if(show){
-      btn.textContent=`← Volver al pedido compuesto · ${info.count} ${info.count===1?'pendiente':'pendientes'}`;
+      const label=`← Volver al pedido compuesto · ${info.count} ${info.count===1?'pendiente':'pendientes'}`;
+      if(btn.textContent!==label)btn.textContent=label;
       btn.title='Volver directamente a las PARTIDAS de esta OT en Agenda.';
     }
   }
@@ -33379,7 +33388,14 @@ document.documentElement.dataset.ldhPrepV178='true';
   window.LDH_PREP_V179=BUILD;
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{refresh();setTimeout(refresh,250);setTimeout(refresh,900);},{once:true});
   else{refresh();setTimeout(refresh,250);setTimeout(refresh,900);}
-  setInterval(refresh,700);
+  let pendingRefresh=false;
+  function queueRefresh(){if(pendingRefresh)return;pendingRefresh=true;setTimeout(()=>{pendingRefresh=false;refresh();},100);}
+  const detail=document.getElementById('vistaDetalle');
+  if(detail)new MutationObserver(queueRefresh).observe(detail,{attributes:true,attributeFilter:['class']});
+  window.addEventListener('storage',queueRefresh);
+  window.addEventListener('ldh:stock-cloud-updated',queueRefresh);
+  window.addEventListener('ldh:agenda-priority',queueRefresh);
+  setInterval(()=>{if(!document.hidden)queueRefresh();},5000);
   console.info('[Preparacion V179] retorno directo al pedido compuesto activo solo mientras quedan partidas pendientes.');
 })();
 </script>
@@ -34903,7 +34919,7 @@ function init(){
  if(detail)new MutationObserver(queue).observe(detail,{attributes:true,attributeFilter:['class']});
  window.addEventListener('ldh:stock-cloud-updated',queue);
  window.addEventListener('storage',e=>{if(!e.key||/stock|prep_recepcion|prep_meta/i.test(e.key))queue()});
- setInterval(queue,2500);queue();
+ setInterval(()=>{if(!document.hidden)queue();},5000);queue();
 }
 window.LDH_V58_RELATIONS=()=>relations().map(x=>({...x}));
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
@@ -35314,7 +35330,7 @@ function init(){
   window.addEventListener('ldh:stock-cloud-updated',schedulePaint);
   window.addEventListener('storage',e=>{if(!e.key||/stock|prep_meta|prep_recepcion/i.test(e.key))schedulePaint();});
   // Solo UI local, sin lecturas remotas ni escrituras automáticas.
-  setInterval(schedulePaint,2600);schedulePaint();
+  setInterval(()=>{if(!document.hidden)schedulePaint();},5000);schedulePaint();
   window.LDH_V59_PENDING=()=>loans(dbStock()).filter(isRelevant).map(l=>({id:l.id,fromRef:ref(l.fromRef),toRef:ref(l.toRef),pending:outstanding(l),pendingPrepSync:pendingOps(l).length}));
   window.LDH_V59_OPEN_REPLENISHMENT=open;
   window.LDH_V60_OPEN_DEBT_INFO=debtInfoOpen;
@@ -36471,11 +36487,14 @@ async function init(){if(!LIVE)return;
  scan();
  const query=new URLSearchParams(location.search),openGroup=query.has('ldhCompositeV8')&&query.get('groupId');
  if(openGroup&&findGroups().some(group=>group.gid===openGroup))openMother(openGroup);
+ const seen=new WeakSet([...list.children]);
  new MutationObserver(ms=>{
- if(ms.some(m=>[...m.addedNodes].some(n=>n.nodeType===1&&(
-  (n.classList?.contains('item')&&!n.classList.contains('ldh-grp-mother-v10'))||
-  (n.querySelector?.('.item[data-ref]')!=null)
- ))))scan();
+ let changed=false;
+ for(const m of ms)for(const n of m.addedNodes){
+  if(n.nodeType!==1||seen.has(n))continue;seen.add(n);
+  if((n.classList?.contains('item')&&!n.classList.contains('ldh-grp-mother-v10'))||n.querySelector?.('.item[data-ref]'))changed=true;
+ }
+ if(changed)scan();
 }).observe(list,{childList:true});}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
 
@@ -36550,7 +36569,17 @@ window.LDH_GroupV11=window.LDH_GroupV12;window.LDH_GroupV10=window.LDH_GroupV12;
  }
  let queued=false;function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;refresh();});}
  window.addEventListener('ldh:agenda-priority',schedule);
- const obs=new MutationObserver(schedule);obs.observe(document.body,{childList:true,subtree:true});
+ const priorityNodes=new WeakSet();
+ const obs=new MutationObserver(records=>{
+   for(const record of records)for(const n of record.addedNodes){
+     if(n.nodeType!==1||priorityNodes.has(n))continue;priorityNodes.add(n);
+     if(n.matches?.('.item[data-ref], .grp-part, .ldh-group-card, #panelHierro, #btnFaseTrabajo')||
+       n.querySelector?.('.item[data-ref], .grp-part, .ldh-group-card, #panelHierro, #btnFaseTrabajo')){schedule();return;}
+   }
+ });
+ obs.observe(document.body,{childList:true,subtree:true});
+ const detail=document.getElementById('vistaDetalle');
+ if(detail)new MutationObserver(schedule).observe(detail,{attributes:true,attributeFilter:['class']});
  const old=window.LDH_PREP_R194_REFRESH;if(typeof old==='function')window.LDH_PREP_R194_REFRESH=function(){const r=old.apply(this,arguments);schedule();return r;};
  schedule();
 })();
