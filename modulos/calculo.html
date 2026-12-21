@@ -1410,6 +1410,109 @@ window.LDHFabricationEstimateV1=(()=>{
    w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261211-C25</p><p class="cw-note">6.000 mm por barra · 2 mm por corte. Leer de izquierda a derecha. Dibujos esquemáticos, no a escala; las medidas en mm son las válidas. A/B: extremos de la pieza; Y/Z y +/−: plano y sentido del inglete. Comprobar extremos y longitud útil de los retales. Tolerancia Fusion: ±0,01 mm al entero más próximo, solo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
    w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
  }
+
+ // Independent, read-only printout of the existing compact reference IDs.
+ // Callouts identify individual mapped bodies, also on a monochrome printer.
+ function assemblyPrintDiagram(model,mapped,first,last){
+   const all=model.parts,xy=p=>Array.from({length:(p.length-2)/2},(_,i)=>[p[2+i*2],p[3+i*2]]);
+   const points=all.flatMap(xy),xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+   const x0=Math.min(...xs),y0=Math.min(...ys),dx=Math.max(...xs)-x0,dy=Math.max(...ys)-y0;
+   const scale=Math.min(680/Math.max(1,dx),640/Math.max(1,dy));
+   const project=([x,y])=>[490+(x-x0-dx/2)*scale,350+(y-y0-dy/2)*scale];
+   const shown=new Map(mapped.slice(first,last).map(({index,tag})=>[index,tag]));
+   const gray=[],highlight=[],labels=[];
+   for(const [index,part] of all.entries()){
+     const coords=xy(part).map(project),tag=shown.get(index);
+     const poly='<polygon points="'+coords.map(p=>p.map(x=>x.toFixed(2)).join(',')).join(' ')+'" fill="'+(tag?colorFor(tag):'#e2e5e8')+'" stroke="'+(tag?'#25313b':'#9ba4ad')+'" stroke-width="'+(tag?'2':'1.4')+'"/>';
+     (tag?highlight:gray).push(poly);
+     if(tag)labels.push({id:tag.id,x:coords.reduce((n,p)=>n+p[0],0)/coords.length,y:coords.reduce((n,p)=>n+p[1],0)/coords.length});
+   }
+   labels.sort((a,b)=>a.x-b.x||a.y-b.y);
+   const half=Math.ceil(labels.length/2),callouts=[];
+   for(const [side,list] of [[-1,labels.slice(0,half)],[1,labels.slice(half)]]){
+     list.sort((a,b)=>a.y-b.y||a.x-b.x);
+     let previous=8;
+     for(const [i,label] of list.entries()){
+       const y=Math.min(666-(list.length-1-i)*48,Math.max(34,label.y,previous+48));previous=y;
+       const edge=side<0?112:868,elbow=side<0?132:848,textX=side<0?12:968;
+       const path='M '+label.x.toFixed(2)+' '+label.y.toFixed(2)+' L '+elbow+' '+y+' L '+edge+' '+y;
+       callouts.push('<path d="'+path+'" fill="none" stroke="#fff" stroke-width="5"/><path d="'+path+'" fill="none" stroke="#25313b" stroke-width="1.8"/><circle cx="'+label.x.toFixed(2)+'" cy="'+label.y.toFixed(2)+'" r="3.3" fill="#25313b" stroke="#fff" stroke-width="1"/><text x="'+textX+'" y="'+(y+8)+'" text-anchor="'+(side<0?'start':'end')+'" fill="#111" font-size="26" font-weight="700">'+E(label.id)+'</text>');
+     }
+   }
+   return '<svg class="am-diagram" viewBox="0 0 980 700" role="img" aria-label="Ubicación esquemática de las piezas referenciadas">'+gray.join('')+highlight.join('')+callouts.join('')+'</svg>';
+ }
+ function assemblyPrintViews(w){
+   const m=w.view,active=new Map();
+   for(const cut of m.buckets.flatMap(b=>b.cuts)){
+     const ctx=JSON.stringify([String(cut.partId||''),String(cut.source||'')]);
+     if(!active.has(ctx))active.set(ctx,new Map());
+     const selected=active.get(ctx),tag=cutTag(m,cut);
+     if(!cut.material||!tag)continue;
+     const key=JSON.stringify([cut.material,cut.geometry?.ref||('L'+String(cut.mm))]);
+     // Do not attribute an ambiguous preview reference to a cut pattern.
+     if(selected.has(key)&&selected.get(key)?.id!==tag.id)selected.set(key,null);
+     else selected.set(key,tag);
+   }
+   const blocks=[];let missing=0,unmapped=0;
+   for(const [ctx,selected] of active){
+     const model=m.previews.get(ctx);
+     if(!model){missing++;unmapped+=selected.size;continue;}
+     const found=new Set(),mapped=[];
+     for(const [index,part] of model.parts.entries()){
+       const key=JSON.stringify([model.materials[part[0]],part[1]]),tag=part[0]>=0?selected.get(key):null;
+       if(tag){found.add(key);mapped.push({index,tag});}
+     }
+     unmapped+=selected.size-found.size;
+     if(!mapped.length){missing++;continue;}
+     mapped.sort((a,b)=>a.tag.index-b.tag.index||a.index-b.index);
+     const batch=20,total=Math.ceil(mapped.length/batch);
+     for(let i=0;i<total;i++){
+       const start=i*batch,end=Math.min(mapped.length,start+batch);
+       blocks.push('<section class="am-model"><h2>'+E(model.name)+(total>1?' · Vista '+(i+1)+' de '+total:'')+'</h2>'+assemblyPrintDiagram(model,mapped,start,end)+'<p class="am-note">'+(total>1?'Posiciones señaladas '+(start+1)+'–'+end+' de '+mapped.length+'. ':'')+'Vista de un concepto; gris = resto o sin vínculo.</p></section>');
+     }
+   }
+   return (missing||unmapped?'<p class="am-warning">Montaje parcial: '+(missing?missing+' modelo(s) sin posiciones válidas. ':'')+(unmapped?unmapped+' referencia(s) del despiece sin posición verificable. ':'')+'No se inventan ubicaciones. Comprueba el diseño de Fusion.</p>':'')+
+     (blocks.length?blocks.join(''):'<p class="am-warning">No hay una miniatura de montaje válida para este perfil. Se imprime únicamente la tabla de referencias.</p>');
+ }
+ const assemblyPrintCSS=`
+ @page{size:A4 portrait;margin:11mm}
+ *{box-sizing:border-box}
+ body{max-width:188mm;margin:12px auto;padding:0 6px;background:#fff;color:#161d23;font:11pt/1.35 Arial,sans-serif}
+ h1{font-size:18pt;margin:0 0 3mm;color:#172734}
+ h2{font-size:12pt;margin:0 0 2mm;overflow-wrap:anywhere;break-after:avoid}
+ p{margin:2mm 0;overflow-wrap:anywhere}
+ header{border-bottom:1px solid #536674;padding:0 0 3mm;margin-bottom:3mm}
+ .am-meta{font-size:11pt;font-weight:bold}
+ .am-note{font-size:9pt;color:#34414b}
+ .am-warning{font-size:10pt;border:1px solid #7d858a;padding:2mm;break-inside:avoid}
+ .am-model{margin:4mm 0;break-inside:avoid;page-break-inside:avoid}
+ .am-diagram{display:block;width:100%;height:auto;max-height:121mm;overflow:visible}
+ .am-table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:10pt}
+ .am-table th,.am-table td{text-align:left;padding:2mm;border-bottom:1px solid #aeb7bd;vertical-align:top;overflow-wrap:anywhere}
+ .am-table th{border-bottom:2px solid #56616a}
+ .am-table .num{text-align:right}
+ .am-table .check{text-align:center}
+ .am-table thead{display:table-header-group}
+ .am-table tr{break-inside:avoid;page-break-inside:avoid}
+ .am-table .cut-swatch{display:inline-block;width:3.5mm;height:3.5mm;vertical-align:middle;margin-right:1mm}
+ .am-table input{appearance:none;display:inline-grid;place-content:center;width:4mm;height:4mm;margin:0;border:1px solid #222}
+ .am-table input:checked:after{content:"✓";font-size:11pt}
+ .am-actions{padding:0 0 3mm}
+ .am-actions button{font:inherit;padding:5px 12px;cursor:pointer}
+ @media print{body{margin:0;padding:0;max-width:none;print-color-adjust:exact;-webkit-print-color-adjust:exact}.am-actions{display:none}header{break-inside:avoid}}
+ `;
+ function printAssembly(m,title,warning){
+   let body;
+   try{
+     const w=compactWorkshop(m);
+     const table='<table class="am-table"><colgroup><col style="width:16%"><col style="width:19%"><col style="width:12%"><col style="width:43%"><col style="width:10%"></colgroup><thead><tr><th>Ref.</th><th class="num">Largo (mm)</th><th class="num">Uds.</th><th>Origen</th><th class="check">OK</th></tr></thead><tbody>'+w.types.map(t=>'<tr><td>'+swatch(colorFor(t.tag))+'<b>'+E(t.tag.id)+'</b></td><td class="num">'+E(compactMm(t.c.mm))+'</td><td class="num">'+t.qty+'</td><td>'+E([...t.refs].map(([label,n])=>n+' × '+label).join(' / ')||'Sin referencia de origen')+'</td><td class="check"><input type="checkbox" aria-label="Comprobar '+E(t.tag.id)+'"></td></tr>').join('')+'</tbody></table>';
+     body='<header><h1>LDH · HOJA DE MONTAJE</h1><p>'+E(title)+'</p><p class="am-meta">'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' · '+w.pieces+' piezas del despiece</p><p class="am-note">Ubicación esquemática, no a escala. Las referencias P identifican los mismos patrones de la vista de Cálculo. Las cantidades de la tabla corresponden al cálculo completo de este perfil.</p></header>'+
+       (warning?'<p class="am-warning">'+E(warning)+'</p>':'')+assemblyPrintViews(w)+'<h2>Referencias y cantidades</h2>'+table;
+   }catch(e){alert('No se pudo preparar la hoja de montaje: '+String(e?.message||e));return;}
+   const popup=window.open('','_blank');if(!popup){alert('Permite ventanas emergentes para imprimir la hoja de montaje.');return;}
+   popup.document.open();popup.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja de montaje</title><style>'+assemblyPrintCSS+'</style><body><div class="am-actions"><button type="button" id="amPrintNow">Imprimir / Guardar PDF</button></div>'+body+'</body></html>');popup.document.close();
+   popup.document.getElementById('amPrintNow').onclick=()=>popup.print();popup.focus();
+ }
  function compactReferences(m){
    const w=compactWorkshop(m),v=w.view;
    return '<p class="cw-note">Referencias y ubicación de las piezas; no forman parte de la impresión compacta.</p><table class="cw-ref-table"><tbody>'+w.types.map(t=>'<tr><td><b>'+E(t.tag.id)+' · '+E(compactMm(t.c.mm))+' mm</b></td><td>'+E([...t.refs].map(([label,n])=>n+' × '+label).join(' / '))+'</td></tr>').join('')+'</tbody></table>'+assemblyHtml(v,{cuts:m.buckets.flatMap(b=>b.cuts)},false);
@@ -1460,7 +1563,9 @@ window.LDHFabricationEstimateV1=(()=>{
           host.innerHTML=compactProfile(m,false);
           const one=document.createElement('button');one.type='button';one.className='btn';one.textContent='IMPRIMIR SOLO ESTE PERFIL';one.onclick=()=>printCompact([m],title,warning);host.append(one);
           const ref=document.createElement('details');ref.innerHTML='<summary>Ver referencias y montaje (opcional)</summary><div></div>';host.append(ref);
-          ref.addEventListener('toggle',()=>{if(ref.open&&!ref.dataset.loaded){ref.dataset.loaded='1';ref.lastElementChild.innerHTML=compactReferences(m);}});
+          ref.addEventListener('toggle',()=>{if(ref.open&&!ref.dataset.loaded){ref.dataset.loaded='1';const content=ref.lastElementChild;content.innerHTML=compactReferences(m);
+            const assemblyButton=document.createElement('button');assemblyButton.type='button';assemblyButton.className='btn';assemblyButton.textContent='IMPRIMIR HOJA DE MONTAJE';assemblyButton.onclick=()=>printAssembly(m,title,warning);content.append(assemblyButton);
+          }});
        }});
      }
      holder.addEventListener('change',ev=>{
