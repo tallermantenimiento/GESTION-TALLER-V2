@@ -8757,9 +8757,11 @@ window.ejecutarDevolucion = function(matId, maxQty){
     let json = "";
     for(let i=0;i<total;i++){
       const cSnap = await getDoc(doc(db, "backups", docId, "chunks", String(i)));
-      if(!cSnap.exists()) return null;
+      if(!cSnap.exists()||!meta.revision||cSnap.data().revision!==meta.revision)throw Error('Respaldo general incoherente: bloques de distintas revisiones.');
       json += cSnap.data().part || "";
     }
+    const check=await getDoc(doc(db,"backups",docId));
+    if(!check.exists()||check.data().revision!==meta.revision||json.length!==Number(meta.totalBytes))throw Error('Respaldo general cambiado o incompleto.');
     return { meta, all: JSON.parse(json) };
   }
 
@@ -8890,9 +8892,11 @@ window.ejecutarDevolucion = function(matId, maxQty){
       let json = "";
       for(let i=0;i<total;i++){
         const cSnap = await getDoc(doc(db, "backups", docId, "chunks", String(i)));
-        if(!cSnap.exists()) throw new Error("Falta chunk " + i);
+        if(!cSnap.exists()||!meta.revision||cSnap.data().revision!==meta.revision)throw Error('Respaldo general incoherente: restauración bloqueada.');
         json += cSnap.data().part || "";
       }
+      const check=await getDoc(doc(db,"backups",docId));
+      if(!check.exists()||check.data().revision!==meta.revision||json.length!==Number(meta.totalBytes))throw Error('Respaldo general cambiado o incompleto.');
       let all = JSON.parse(json);
       try{
         const current = collectLocalStorage();
@@ -10765,6 +10769,10 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     const anchor=document.getElementById('btnSaveCfg')?.closest('.toolbar');
     if(anchor?.parentNode) anchor.parentNode.insertBefore(panel, anchor.nextSibling);
     else document.getElementById('view-config')?.prepend(panel);
+    const recoveryBtn=document.createElement('button');recoveryBtn.type='button';recoveryBtn.className='btn btn-primary';recoveryBtn.textContent='Recuperar conceptos desde JSON';
+    const recoveryInput=document.createElement('input');recoveryInput.type='file';recoveryInput.accept='.json,application/json';recoveryInput.hidden=true;
+    panel.append(recoveryBtn,recoveryInput);recoveryBtn.onclick=()=>recoveryInput.click();
+    recoveryInput.onchange=async()=>{recoveryBtn.disabled=true;try{await recoverFileR198(recoveryInput.files[0]);}catch(e){alert('Recuperación no completada: '+e.message);}finally{recoveryInput.value='';recoveryBtn.disabled=false;}};
     panel.querySelector('#ldhCatalogActivate')?.addEventListener('click',activate);
     panel.querySelector('#ldhCatalogRecover')?.addEventListener('click',recoverMissing);
     panel.querySelector('#ldhCatalogRetry')?.addEventListener('click',verify);
@@ -11014,6 +11022,109 @@ if(!C || !window.App || !FB?.auth || !FB?.db || !FB?.onAuthStateChanged){
     }
     return result;
   };
+/* R198: recovery plan only; never edits a newer geometry or resurrects a deletion. */
+const recoveryKeyR198=x=>C.norm(x?.name);
+const recoveryHasR198=(v)=>v!=null&&(typeof v!=='object'||Object.keys(v).length>0);
+const recoveryFieldsR198=['cutsV1','cutGeometryV1','assemblyPreviewV1','fabricationMetricsV1','commercialBarMmV1','fusionCutsRequiredV1','fusionConceptIdV1','fusionDocumentHashV1','driveLocalV1','eskalaModelV1'];
+function recoveryRecipeR198(old,saved){
+  if(!old)return C.copy(saved);
+  // An unchanged profile recipe is necessary to restore associated geometry.
+  if(!C.same(old.lines,saved.lines)||!C.same(old.vars||[],saved.vars||[]))return null;
+  for(const k of ['fusionConceptIdV1','fusionDocumentHashV1'])if(old[k]&&saved[k]&&old[k]!==saved[k])return null;
+  // Do not mix two different geometries or replace any documentation already present.
+  if(recoveryHasR198(old.cutsV1)&&recoveryHasR198(saved.cutsV1)&&!C.same(old.cutsV1,saved.cutsV1))return null;
+  let next={...old};
+  for(const k of recoveryFieldsR198)if(!recoveryHasR198(next[k])&&recoveryHasR198(saved[k]))next[k]=C.copy(saved[k]);
+  return next;
+}
+function planRecoveryR198(remote,backup,local,stamp){
+  const next=C.copy(remote.concepts),changes=[],skips=[];
+  const names=new Set();
+  for(const saved of backup.concepts){
+    const key=recoveryKeyR198(saved);
+    if(!key||names.has(key)||!Array.isArray(saved.lines)||!Array.isArray(saved.units))throw Error('Concepto repetido o inválido en el JSON.');
+    names.add(key);
+    const tomb=[...Object.entries(remote.conceptTombstones||{}),...Object.entries(local.conceptTombstones||{})].filter(([k])=>C.norm(k)===key).reduce((n,[,v])=>Math.max(n,Number(v)||0),0);
+    const idx=next.findIndex(c=>recoveryKeyR198(c)===key),actual=next[idx];
+    if(tomb&&(!actual||tomb>=C.time(actual))){skips.push(saved.name+' · eliminado');continue;}
+    const localRecord=C.pick(local,saved.name);
+    // If the local copy is newer and differs from the cloud, do not overwrite it.
+    if(localRecord&&actual&&C.time(localRecord)>C.time(actual)&&!C.same(localRecord,actual)){skips.push(saved.name+' · cambios locales pendientes');continue;}
+    if(!actual&&localRecord&&C.time(localRecord)>C.time(saved)){skips.push(saved.name+' · copia local más reciente');continue;}
+    let value;
+    if(!actual)value=C.copy(saved);
+    else if(C.time(saved)>C.time(actual)){
+      if(C.same(actual.lines,saved.lines)&&C.same(actual.vars||[],saved.vars||[]))value=recoveryRecipeR198(actual,saved);
+      else if(!recoveryHasR198(actual.cutsV1)&&recoveryHasR198(saved.cutsV1)) {
+        // The saved record is strictly newer, and the old record has no exact cuts.
+        // Restore the coherent recipe and geometry, but keep the current accessories.
+        if(!C.same(actual.vars||[],saved.vars||[])||(actual.fusionConceptIdV1&&saved.fusionConceptIdV1&&actual.fusionConceptIdV1!==saved.fusionConceptIdV1)){skips.push(saved.name+' · identidad o variables distintas');continue;}
+        value={...actual,lines:C.copy(saved.lines),stockLinks:{...(actual.stockLinks||{}),lines:C.copy(saved.stockLinks?.lines||{})}};
+        for(const k of recoveryFieldsR198)if(recoveryHasR198(saved[k])&&(!['driveLocalV1','eskalaModelV1'].includes(k)||!recoveryHasR198(actual[k])))value[k]=C.copy(saved[k]);
+      }else {skips.push(saved.name+' · receta distinta');continue;}
+    }else value=recoveryRecipeR198(actual,saved);
+    if(!value){skips.push(saved.name+' · geometría o identidad distinta');continue;}
+    if(actual&&C.same(actual,value))continue;
+    value._ldhUpdatedAtMs=Math.max(stamp,C.time(saved)+1,C.time(actual)+1,tomb+1);
+    if(idx<0)next.push(value);else next[idx]=value;
+    changes.push({name:saved.name,value});
+  }
+  return {concepts:next,changes,skips};
+}
+  async function recoverFileR198(file){
+    if(!active||!user)throw Error('Espera a que el catálogo protegido esté verificado.');
+    if(!file||file.size>2000000)throw Error('Elige el JSON de solo conceptos, no el respaldo completo.');
+    const backup=JSON.parse(await file.text());
+    if(backup.format!=='ldh_concepts_v2'||!Array.isArray(backup.concepts)||!Array.isArray(backup.variableConceptsV1))throw Error('Formato de recuperación no reconocido.');
+    await opsChain;
+    const verified=await readCanonical();if(!verified)throw Error('No existe catálogo protegido.');
+    const uid=user.uid,local=currentCatalog(),stamp=Date.now();
+    const planned=planRecoveryR198(verified,backup,local,stamp);
+    const existingVars=LDH_VCG_V9.merge(App.state.variableConceptsV1||[],localDB().variableConceptsV1||[]);
+    const recoveredVars=[];
+    for(const saved of backup.variableConceptsV1.filter(v=>v?.id&&v?.name&&v?.version===2)){
+      const old=existingVars.find(p=>p.id===saved.id);
+      if(!old){recoveredVars.push(saved);continue;}
+      let value={...old};
+      if(old.recipe&&saved.recipe){const recipe=recoveryRecipeR198(old.recipe,saved.recipe);if(recipe)value.recipe=recipe;}
+      if(Array.isArray(old.parts)&&Array.isArray(saved.parts))value.parts=old.parts.map(p=>{const b=saved.parts.find(x=>x.id===p.id);const r=b?.recipe&&p.recipe&&recoveryRecipeR198(p.recipe,b.recipe);return r?{...p,recipe:r}:p;});
+      for(const field of ['driveLocalV1','eskalaModelV1'])if(!recoveryHasR198(value[field])&&recoveryHasR198(saved[field])&&C.same(old.recipe?.lines,saved.recipe?.lines))value[field]=C.copy(saved[field]);
+      if(!C.same(value,old)){value._ldhUpdatedAtMs=Math.max(stamp,C.time(old)+1,C.time(saved)+1);recoveredVars.push(value);}
+      else if(C.time(saved)>C.time(old)&&!old.recipe&&!old.parts?.length)recoveredVars.push(saved);
+    }
+    const vars=LDH_VCG_V9.merge(existingVars,recoveredVars);
+    const varChanges=vars.filter(v=>!C.same(v,existingVars.find(p=>p.id===v.id)));
+    const note='Recuperar únicamente el catálogo, sin compras, OT ni stock.\n\nEstándar: '+planned.changes.map(c=>c.name).join(', ')+'\nVariables: '+varChanges.map(v=>v.name).join(', ')+'\n\nNo se modificarán: '+planned.skips.join('; ');
+    if(!planned.changes.length&&!varChanges.length){alert('No hay cambios seguros que aplicar.\n'+planned.skips.join('\n'));return;}
+    if(!confirm(note+'\n\n¿Confirmar recuperación?'))return;
+    if(user?.uid!==uid||!active)throw Error('La sesión cambió.');
+    const before={format:'ldh_concepts_v2',exportedAt:new Date().toISOString(),concepts:verified.concepts,variableConceptsV1:existingVars};
+    const url=URL.createObjectURL(new Blob([JSON.stringify(before,null,2)],{type:'application/json'}));
+    const a=document.createElement('a');a.href=url;a.download='LDH_CONCEPTOS_ANTES_DE_RECUPERAR.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);
+    if(planned.changes.length){
+      await runTransaction(FB.db,async tx=>{
+        const snap=await tx.get(REF);
+        if(!snap.exists()||user?.uid!==uid)throw Error('Sesión o catálogo no disponible.');
+        const actual=C.cat(snap.data());
+        if(!C.same(actual,verified))throw Error('Otro equipo ha cambiado el catálogo. Vuelve a seleccionar el archivo.');
+        tx.update(REF,{concepts:planned.concepts,updatedAt:serverTimestamp(),source:'recuperacion_selectiva_r198'});
+      });
+      const confirmed=await readCanonical();
+      if(!confirmed||planned.changes.some(c=>!C.same(C.pick(confirmed,c.name),c.value)))throw Error('No se pudo confirmar la recuperación en nube.');
+      await applyRemote(confirmed);
+    }
+    if(varChanges.length){
+      const db=localDB(),current=LDH_VCG_V9.merge(db.variableConceptsV1||[],App.state.variableConceptsV1||[]);
+      const merged=LDH_VCG_V9.merge(current,vars);
+      localStorage.setItem(SKEY,JSON.stringify({...db,variableConceptsV1:merged}));
+      LDH_VCG_V9.mirror(merged);
+      App.state.variableConceptsV1=merged;
+      App.refreshConceptSelects?.();
+      window.dispatchEvent(new CustomEvent('ldh:variable-concept-saved'));
+    }
+    alert('Recuperación verificada: '+planned.changes.length+' conceptos estándar en nube; '+varChanges.length+' variables en este PC.\n'+(planned.skips.length?'Revisión pendiente:\n'+planned.skips.join('\n'):'')+'\nRecarga Configuración y Cálculo.');
+  }
+
   async function recoverMissing(){
     if(busy||!active||!user)return;
     const entry=recovered();
