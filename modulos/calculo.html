@@ -831,6 +831,7 @@ window.LDHFabricationEstimateV1=(()=>{
       <div class="toolbar">
         <button class="btn green" onclick="App.calculate()">🧮 Calcular ahora</button>
         <button class="btn" type="button" id="ldhQuickStart" hidden>Cálculo rápido compuesto</button>
+        <button class="btn" type="button" id="ldhQuickStandardComponents" hidden>Estándar con opciones</button>
         <button class="btn" type="button" id="ldhQuickVariableStart" hidden style="border-color:#d5a040;color:#ffdf9a">◆ Cálculo rápido variable</button>
         <button class="btn" onclick="App.printReport()">🧾 Generar hoja de pedido</button>
         <button class="btn orange" onclick="App.sendToPrep()">➡ Preparación de pedido</button>
@@ -2834,7 +2835,8 @@ window.LDHFabricationEstimateV1=(()=>{
       vars: payload.vars || {},
       fecha: Date.now(),
       createdAt: payload.createdAt || new Date().toISOString(),
-      tipo_hierro: "",
+      tipo_hierro: payload.standardComponentOrderV1?String(payload.ironType||""):"",
+      ...(payload.standardComponentOrderV1?{standardComponentOrderV1:true,componentSelectionV1:payload.componentSelectionV1,componentCutPlanV1:payload.componentCutPlanV1}:{}),
       en_fabricacion: false,
       en_pintura: false,
       en_almacen: false,
@@ -3426,9 +3428,32 @@ window.LDHFabricationEstimateV1=(()=>{
       window.print();
     },
 
-    sendToPrep(){
-      this.calculate();
-      const data = this.last;
+    prepareStandardComponentData(plan,handoff){
+      if(!handoff?.standardComponentOrderV1||plan.errors.length||plan.missingCuts.length||plan.materials.some(m=>m.cutPlanInvalid||m.requiredMissing||m.estimated))throw Error('El despiece debe estar completo y verificado.');
+      const barras=[],accesorios=[],lineales={},unidades={};
+      const company=String(handoff.companyName||'').trim(),ral=String(handoff.ral||'').trim();
+      const paints=paintMaterialsForCompany(company),paint=ral?agendaPaintMatch(paints,ral):null;
+      for(const m of plan.materials){
+        let name=m.name,id=m.linked||'',mat=materialById(id);
+        if(m.kind==='unit'){
+          const isPaint=isPaintLine({name,multVar:norm(name)==='pintura'?'color':''});
+          const solvent=isSolventName(name)?resolveCommonSolventMaterial(name,id):null;
+          if(solvent){id=stockMaterialId(solvent);mat=solvent;}
+          if(isPaint){if(!ral)throw Error('Indica el RAL común en Agenda antes de enviar a Preparación.');if(paint){name=stockMaterialName(paint);id=stockMaterialId(paint);mat=paint;}}
+          unidades[name]=(unidades[name]||0)+m.qty;
+          accesorios.push({name,mat:name,material:name,qty:m.qty,qty_pedida:m.qty,unit:m.unit||'ud',unidad:m.unit||'ud',tipo:'unidad',type:'unidad',stockMatId:id,matId:id,linked_matId:id,linked_matName:mat?stockMaterialName(mat):'',color:isPaint?ral:'',paintQuery:isPaint?ral:name,stockLinkEmpresa:solvent?'STOCK COMÚN':'',sharedStock:!!solvent,sharedPool:!!solvent});
+        }else{
+          const q=m.pletina?m.mm:m.bars;lineales[name]=(lineales[name]||0)+m.mm;
+          barras.push({name,mat:name,material:name,qty:q,qty_pedida:q,total_mm:m.mm,mm:m.mm,barras_necesarias:m.bars,gestion_mm:!!m.pletina,pletina_mm:!!m.pletina,measureMode:m.pletina?'mm_real':'barra',commercial_bar_mm:6000,cutPlanVerified:!m.pletina&&m.buckets.length>0,cutPlanInvalid:false,cutPlanMissing:false,offcut_mm:m.pletina?null:m.remainder,unit:m.pletina?'mm':'barra',unidad:m.pletina?'mm':'barra',tipo:m.pletina?'pletina_mm':'barra',type:m.pletina?'pletina_mm':'barra',stockMatId:id,matId:id,linked_matId:id,linked_matName:mat?stockMaterialName(mat):'',ironType:handoff.ironType});
+        }
+      }
+      return {ref:handoff.reference,identification:handoff.identification,concept:handoff.masterConcept,empresa:company,vars:{cantidad:handoff.quantity},lineales,unidades,barras,accesorios,ral,ironType:handoff.ironType,paintMaterialId:paint?stockMaterialId(paint):'',paintMaterialName:paint?stockMaterialName(paint):'',componentCutPlanV1:plan};
+    },
+    sendToPrep(preparedData){
+      const standardBatch=this.agendaHandoff?.standardComponentOrderV1===true;
+      if(standardBatch&&!preparedData)return alert('Utiliza Enviar a Preparación en el cálculo de componentes.');
+      if(!preparedData)this.calculate();
+      const data = preparedData||this.last;
       if(data?.barras.some(row=>row.cutPlanInvalid)) return alert('Revisa los despieces Fusion ausentes o incompatibles y los cortes que superan la barra comercial antes de enviar a Preparación.');
       if(!data) return alert("Selecciona un concepto y calcula primero.");
       if(!data.ref) return alert("Introduce una referencia.");
@@ -3450,6 +3475,7 @@ window.LDHFabricationEstimateV1=(()=>{
       const identification = String(data.identification || refIdentification(this.agendaHandoff,refFinal,this.agendaHandoff && (this.agendaHandoff.displayReference||this.agendaHandoff.display_ref)) || '').trim();
       const agendaVisible = String(this.agendaHandoff && (this.agendaHandoff.displayReference || this.agendaHandoff.display_ref) || '').trim();
       const visibleRef = displayReferenceFor(refFinal,identification,agendaVisible);
+      if(standardBatch&&refFinal!==data.ref)return alert('Ya existe una ficha para esta OT. No se creará otra. Revisa la ficha existente.');
       if(!isCompositePart && refFinal !== data.ref){
         alert("La referencia ya existía en Preparación. Se enviará como: " + refFinal);
       }
@@ -3460,10 +3486,10 @@ window.LDHFabricationEstimateV1=(()=>{
         orderId: String(this.agendaHandoff && this.agendaHandoff.orderId || "").trim(),
         agenda_order_id: String(this.agendaHandoff && this.agendaHandoff.orderId || "").trim(),
         composite_group_id: String(this.agendaHandoff && this.agendaHandoff.compositeGroupId || "").trim(),
-        composite_master_order_id: String(this.agendaHandoff && this.agendaHandoff.masterOrderId || this.agendaHandoff && this.agendaHandoff.orderId || "").trim(),
-        composite_master_reference: String(this.agendaHandoff && this.agendaHandoff.masterReference || "").trim(),
+        composite_master_order_id: standardBatch?'':String(this.agendaHandoff && this.agendaHandoff.masterOrderId || this.agendaHandoff && this.agendaHandoff.orderId || "").trim(),
+        composite_master_reference: standardBatch?'':String(this.agendaHandoff && this.agendaHandoff.masterReference || "").trim(),
         composite_master_identification: String(this.agendaHandoff && (this.agendaHandoff.masterIdentification || this.agendaHandoff.masterClarification) || "").trim(),
-        composite_master_concept: String(this.agendaHandoff && this.agendaHandoff.masterConcept || "").trim(),
+        composite_master_concept: standardBatch?'':String(this.agendaHandoff && this.agendaHandoff.masterConcept || "").trim(),
         composite_part_id: String(this.agendaHandoff && this.agendaHandoff.partId || "").trim(),
         composite_part_reference: String(this.agendaHandoff && this.agendaHandoff.partReference || "").trim(),
         composite_part_index: Math.max(0,Math.round(n(this.agendaHandoff && this.agendaHandoff.partIndex)||0)),
@@ -3499,6 +3525,7 @@ window.LDHFabricationEstimateV1=(()=>{
         agendaRal:data.ral || "",
         empresa:data.empresa,
         company:data.empresa,
+        ...(standardBatch?{standardComponentOrderV1:true,componentSelectionV1:this.agendaHandoff.variableConceptV1.componentSelectionV1,componentCutPlanV1:data.componentCutPlanV1,ironType:data.ironType,tipo_hierro:data.ironType}:{}),
         unidades:data.vars.cantidad || 1,
         cantidad:data.vars.cantidad || 1,
         vars:data.vars,
@@ -4464,7 +4491,7 @@ function parseCuts(raw, expected, partRef, materialName){
 }
 function calculate(){
  const grouped=new Map(),detail=[],errors=[],missingCuts=[],parts=partDefs(),visualMeta=new WeakMap(),fabricationParts=[];
- if(!payload.quick&&!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
+ if(!payload.quick&&!payload.standardComponentOrderV1&&!t(payload.compositeGroupId)) errors.push('Falta el identificador de la OT compuesta; no se puede guardar.');
  for(const {p,c,keys,index} of parts){
   if(!c){errors.push(`Partida ${p.partReference}: concepto no encontrado (${p.partConcept}).`);continue;}
   const variables={};
@@ -4567,8 +4594,18 @@ function catalogHandoffCurrent(data,orders){
  if(!Array.isArray(parts)||parts.length!==data.parts.length||t(order.compositeV1.groupId)!==t(data.compositeGroupId))return false;
  return data.parts.every(p=>{const current=parts.find(x=>t(x.id)===t(p.partId));return !!current&&Number(current.quantity)===Number(p.partQuantity)&&t(current.reference)===t(p.partReference)&&t(current.conceptSnapshotV1?.fusionOriginIdV1)===t(p.conceptSnapshotV1?.fusionOriginIdV1)&&t(current.ral||current.agendaRal)===t(p.ral)&&t(current.ironType||order.ironType)===t(p.ironType);});
 }
+function standardHandoffCurrent(data,orders){
+ const o=Array.isArray(orders)&&orders.find(x=>t(x.id)===t(data.orderId)),snap=o?.variableConceptV1;
+ if(!o||o.compositeV1||snap?.standardComponentsV1!==true||!Array.isArray(snap.componentSelectionV1)||snap.componentSelectionV1.length!==data.parts.length||t(o.reference)!==t(data.reference)||Number(o.quantity)!==Number(data.quantity)||t(o.ral)!==t(data.ral)||t(o.ironType)!==t(data.ironType))return false;
+ return data.parts.every(p=>snap.componentSelectionV1.some(x=>t(x.id)===t(p.partId)&&Number(x.qty)===Number(p.partQuantity))&&JSON.stringify(snap.parts?.find(x=>t(x.id)===t(p.partId))?.recipe)===JSON.stringify(p.conceptSnapshotV1));
+}
 async function send(){
  if(sendingComposite)return;
+ if(payload.standardComponentOrderV1){
+   let orders;try{orders=JSON.parse(localStorage.getItem('ldh_work_orders_v1')||'null');}catch(_){}
+   if(!standardHandoffCurrent(payload,orders))return alert('La selección de la OT ha cambiado o no se ha podido verificar. Vuelve a abrirla desde Agenda.');
+   try{const obj=calculate(),app=window.App;if(!app||!app.agendaHandoff?.standardComponentOrderV1)throw Error('Envío estándar no confirmado.');const data=app.prepareStandardComponentData(obj,payload);app.sendToPrep(data);}catch(e){alert('No se ha enviado ninguna ficha: '+e.message);}return;
+ }
  if(payload.parts.some(p=>p.conceptSnapshotV1?.fusionCatalogV1)){
    let orders;try{orders=JSON.parse(localStorage.getItem('ldh_work_orders_v1')||'null');}catch(_){}
    if(!catalogHandoffCurrent(payload,orders))return alert('La selección o cantidades de Agenda han cambiado, o no se pueden verificar localmente. Vuelve a abrir la OT y envíala de nuevo a Cálculo conjunto.');
@@ -4606,6 +4643,7 @@ function quickRecipeKeys(recipe){
 }
 function quickVarId(index,key){return 'ldhBulkVar_'+index+'_'+encodeURIComponent(key);}
 function quickHasRecipe(r){return !!r&&[r.lines,r.lineales,r.units,r.unidades].some(a=>Array.isArray(a)&&a.some(x=>x!=null&&String(x).trim()));}
+const standardComponents=v=>v?.standardComponentsV1===true||(v?.type==='compound'&&String(v?.name||'').endsWith(' · Componentes')&&v.parts?.length>=2&&v.parts.every(p=>p.recipe?.fusionCatalogV1===true)&&String(v.parts[0]?.name||'')===String(v.name).slice(0,-' · Componentes'.length));
 function quickCatalog(){
  const standard=window.LDHConceptDeletionsV1.standardFilter(window.App?.dbInfo?.db?.concepts||[]).filter(c=>t(c?.name))
    .map(c=>({id:'std:'+c.name,name:c.name,kind:'standard',recipe:c}));
@@ -4627,7 +4665,7 @@ function quickCatalog(){
    if(v.archived||v.designStatus==='pending')continue;
    if(v.type==='compound'){
      if(!Array.isArray(v.parts)||v.parts.length<2||!v.parts.every(p=>quickHasRecipe(p?.recipe)))continue;
-     variables.push({id:'var:'+v.id,name:v.name,label:v.name+' · Variable compuesto',kind:'variable',driveLocalV1:v.driveLocalV1,parts:v.parts.map((p,i)=>({name:t(p.name)||'Partida '+(i+1),recipe:p.recipe}))});
+     variables.push({id:'var:'+v.id,name:v.name,label:v.name+(standardComponents(v)?' · Estándar con opciones':' · Variable compuesto'),kind:standardComponents(v)?'standard-components':'variable',driveLocalV1:v.driveLocalV1,parts:v.parts.map((p,i)=>({name:t(p.name)||'Partida '+(i+1),recipe:p.recipe}))});
    }else if(quickHasRecipe(v.recipe)){
      variables.push({id:'var:'+v.id,name:v.name,label:v.name+' · Variable simple',kind:'variable',recipe:v.recipe,driveLocalV1:v.driveLocalV1});
    }
@@ -4640,11 +4678,11 @@ function quickSnapshot(recipe,name){
  return copy;
 }
 function initQuick(){
- const start=document.getElementById('ldhQuickStart'),variable=document.getElementById('ldhQuickVariableStart'),main=document.querySelector('main.wrap');
+ const start=document.getElementById('ldhQuickStart'),variable=document.getElementById('ldhQuickVariableStart'),standardComponentsButton=document.getElementById('ldhQuickStandardComponents'),main=document.querySelector('main.wrap');
  if(!start||!variable||!main)return;
  let section,activeMode,catalogChanged=false;
  window.addEventListener('ldh:calc-catalog-r198',()=>{if(section){catalogChanged=true;const run=document.getElementById('ldhQuickRun');if(run)run.disabled=true;const state=document.getElementById('ldhQuickState');if(state)state.textContent='Catálogo actualizado. Vuelve a Cálculo individual y abre de nuevo el cálculo compuesto para utilizar los conceptos confirmados.';}});
- start.hidden=variable.hidden=false;
+ start.hidden=variable.hidden=false;if(standardComponentsButton){standardComponentsButton.hidden=false;standardComponentsButton.onclick=()=>open('standard-components');}
  const simple=main.querySelector('button[onclick="App.calculate()"]');
  if(simple)simple.textContent='🧮 Cálculo rápido simple';
  start.onclick=()=>open('compound');
@@ -4653,8 +4691,8 @@ function initQuick(){
   if(section&&activeMode===mode&&!catalogChanged){section.hidden=false;main.classList.add('ldh-quick-mode');section.querySelector('select')?.focus();return;}
   if(section)section.remove();
   activeMode=mode;catalogChanged=false;
-  const concepts=quickCatalog().filter(c=>mode!=='variable'||c.kind==='variable');
-  const title=mode==='variable'?'Cálculo rápido variable':'Cálculo rápido compuesto';
+  const concepts=quickCatalog().filter(c=>mode==='standard-components'?c.kind==='standard-components':mode==='variable'?c.kind==='variable':true);
+  const title=mode==='standard-components'?'Cálculo · Estándar con opciones':mode==='variable'?'Cálculo rápido variable':'Cálculo rápido compuesto';
   section=document.createElement('section');
   section.id='ldhQuickComposite';section.className='card no-print';
   section.innerHTML='<div class="toolbar"><button class="btn" type="button" id="ldhQuickBack">← Cálculo individual</button></div>'+
@@ -4763,7 +4801,7 @@ function initQuick(){
   };
   section.addEventListener('input',event=>{if(event.target.matches('input,select'))changed();});
   opt.addEventListener('change',changed);
-  get('ldhQuickBack').onclick=()=>{section.hidden=true;main.classList.remove('ldh-quick-mode');(mode==='variable'?variable:start).focus();};
+  get('ldhQuickBack').onclick=()=>{section.hidden=true;main.classList.remove('ldh-quick-mode');(mode==='standard-components'?standardComponentsButton:mode==='variable'?variable:start).focus();};
   add.disabled=run.disabled=!concepts.length;
   const current=window.App?.concept,seedVars={};
   if(mode==='compound')for(const k of quickRecipeKeys(current))if(k!=='cantidad')seedVars[k]=get('var_'+k)?.value??'';
@@ -4773,13 +4811,13 @@ function initQuick(){
 
 function init(){
  const params=new URLSearchParams(location.search);
- if(!params.has('bulkComposite')){
+ if(!params.has('bulkComposite')&&!params.has('standardComponents')){
   if(!params.has('fromAgenda')&&!params.has('ldhCompraPendiente'))initQuick();
   return;
  }
  payload=read(HANDOFF);
  const expectedOrder=params.get('orderId'),expectedReference=params.get('masterRef');
- if(!payload?.bulkCompositeV1||!Array.isArray(payload.parts)||payload.parts.length<2||
+ if((!payload?.bulkCompositeV1&&!payload?.standardComponentOrderV1)||!Array.isArray(payload.parts)||payload.parts.length<(payload.standardComponentOrderV1?1:2)||
     (expectedOrder&&t(payload.orderId)!==expectedOrder)||(expectedReference&&t(payload.masterReference)!==expectedReference)){
    alert('No hay un cálculo conjunto disponible para esta OT. Envíala desde Agenda.');
    return;
@@ -4787,8 +4825,8 @@ function init(){
  const oldCard=document.querySelector('.card.no-print');if(oldCard)oldCard.style.display='none';
  const base=document.querySelector('.hero')||document.querySelector('.wrap');if(!base)return;
  const sect=document.createElement('section');sect.className='card';sect.id='ldhBulkCalc';
- sect.innerHTML=`<h2>🧩 Cálculo conjunto · ${esc(payload.masterReference)} <span class="pill">R5</span></h2>
- <p class="muted">${payload.parts.length} partidas · Conservamos las recetas estándar y variables sin modificarlas. El despiece es opcional y las barras sin despiece son estimaciones para pruebas.</p>
+ sect.innerHTML=`<h2>${payload.standardComponentOrderV1?'Cálculo estándar · Opciones':'🧩 Cálculo conjunto'} · ${esc(payload.masterReference)} <span class="pill">R5</span></h2>
+ <p class="muted">${payload.parts.length} ${payload.standardComponentOrderV1?'componentes solicitados · Una OT, una ficha de preparación.':'partidas · Conservamos las recetas sin modificarlas.'}</p>
  <div class="no-print" style="max-width:480px;margin:12px 0"><label for="ldhBulkOpt">Optimización de cortes</label><select id="ldhBulkOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhBulkExtraWrap" hidden><label for="ldhBulkExtra">Máximo adicional por perfil</label><select id="ldhBulkExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small class="muted">De mayor a menor: barras nuevas primero y banco de retales al final.</small></div>
  <label>Margen fijo por corte (mm)</label><input type="number" id="ldhBulkKerf" value="2" readonly style="max-width:140px">
  <div id="ldhBulkParts"></div>
@@ -4796,7 +4834,7 @@ function init(){
  <p class="warn"><strong>Dos métodos:</strong> si conoces las piezas, puedes indicar su despiece (2500x2,1800x3), y se optimizan cortes reales. Si el concepto solo conserva totales, deja los cortes en blanco: el banco calculará el mínimo teórico de barras y permitirá probar adjudicaciones por mm. <strong>Sin piezas no se puede garantizar el número definitivo de barras ni las mermas.</strong></p>
  <label style="display:flex;align-items:center;gap:9px;margin:14px 0;color:#ffdfa0;font-weight:750"><input type="checkbox" id="ldhBulkTheoryOK" style="width:17px;flex:0 0 17px"> Entiendo que las barras sin despiece son una estimación y verificaré el corte real antes de fabricar.</label>
  <h3>Resumen conjunto del material</h3><div id="ldhBulkMaterialLists"></div>
- <div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div><div class="toolbar"><button class="btn" id="ldhBulkRecalc">🧮 Recalcular conjunto</button><button class="btn green" id="ldhBulkSend">➡ Crear / actualizar grupo en Preparación</button></div>
+ <div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div><div class="toolbar"><button class="btn" id="ldhBulkRecalc">🧮 Recalcular conjunto</button><button class="btn green" id="ldhBulkSend">➡ ${payload.standardComponentOrderV1?'Enviar a Preparación (una ficha)':'Crear / actualizar grupo en Preparación'}</button></div>
  <p class="warn">AVISO: Los perfiles sin despiece se distribuyen mediante una estimación en mm. La cantidad es una estimación. Antes de cortar se deben verificar los despieces reales. Configuración permanece intacta.</p>`;
  base.insertAdjacentElement('afterend',sect);
  const bulkOpt=document.getElementById('ldhBulkOpt');

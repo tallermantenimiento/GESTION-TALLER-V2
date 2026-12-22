@@ -8090,7 +8090,13 @@ window.ejecutarDevolucion = function(matId, maxQty){
     const v=raw&&typeof raw==='object'?raw:null;if(!v)return null;
     const type=v.type==='compound'?'compound':'simple';
     const name=normText(v.name);if(!name)return null;
-    const out={version:1,id:normText(v.id),name,type,snapshotAtMs:Number(v.snapshotAtMs)||Number(v.createdAtMs)||Date.now(),sourceUpdatedAtMs:Number(v.sourceUpdatedAtMs||v.updatedAtMs||v._ldhUpdatedAtMs)||0};
+    const out={version:1,...(v.standardComponentsV1===true?{standardComponentsV1:true}:{}),id:normText(v.id),name,type,snapshotAtMs:Number(v.snapshotAtMs)||Number(v.createdAtMs)||Date.now(),sourceUpdatedAtMs:Number(v.sourceUpdatedAtMs||v.updatedAtMs||v._ldhUpdatedAtMs)||0};
+    if(v.standardComponentsV1===true&&Array.isArray(v.componentSelectionV1)){
+      const parts=(Array.isArray(v.parts)?v.parts:[]).map((p,i)=>({id:normText(p.id),name:normText(p.name),recipe:normalizeConceptRecipeV1(p.recipe,p.name)}));
+      const ids=new Set(parts.map(p=>p.id)),seen=new Set();const chosen=v.componentSelectionV1.map(x=>({id:normText(x.id),qty:Number(x.qty)}));
+      if(parts.length<2||ids.size!==parts.length||!chosen.length||parts.some(p=>!p.id||!p.recipe||!(p.recipe.lines.length||p.recipe.units.length))||chosen.some(x=>{if(!ids.has(x.id)||seen.has(x.id)||!Number.isSafeInteger(x.qty)||x.qty<1||x.qty>100000)return true;seen.add(x.id);return false;}))return null;
+      out.type='simple';out.parts=parts;out.componentSelectionV1=chosen;return out;
+    }
     if(type==='compound'){
       out.parts=(Array.isArray(v.parts)?v.parts:[]).map((p,i)=>({id:normText(p&&p.id)||`vp_${i+1}`,name:normText(p&&p.name)||`Partida ${i+1}`,recipe:normalizeConceptRecipeV1(p&&p.recipe,`${name} · ${normText(p&&p.name)||`Partida ${i+1}`}`)})).filter(p=>p.recipe&&(p.recipe.lines.length||p.recipe.units.length));
       if(out.parts.length<2)return null;
@@ -9822,6 +9828,9 @@ window.ejecutarDevolucion = function(matId, maxQty){
       }
 
       const now = Date.now();
+      const standardSnap=order.variableConceptV1?.standardComponentsV1===true&&Array.isArray(order.variableConceptV1.componentSelectionV1)?order.variableConceptV1:null;
+      const chosen=standardSnap?standardSnap.componentSelectionV1.map(x=>({selection:x,part:standardSnap.parts?.find(p=>p.id===x.id)})):[];
+      if(standardSnap&&(!chosen.length||chosen.some(x=>!x.part||!Number.isSafeInteger(x.selection.qty)||x.selection.qty<1||x.selection.qty>100000)||chosen.reduce((n,x)=>n+x.selection.qty,0)!==Number(order.quantity)||order.compositeV1)){alert('Las opciones guardadas no coinciden con la OT. Revisa antes de enviar a Cálculo.');return;}
       const simpleQty = Math.max(1,Math.round(Number(order.quantity)||1));
       const simpleConcept = normText(order.calculationConcept);
       const payload = {
@@ -9847,7 +9856,8 @@ window.ejecutarDevolucion = function(matId, maxQty){
         concept:simpleConcept,
         concepto:simpleConcept,
         variableConceptV1:order.variableConceptV1 || null,
-        conceptSnapshotV1:(order.variableConceptV1 && order.variableConceptV1.type==='simple') ? order.variableConceptV1.recipe : null,
+        conceptSnapshotV1:(!standardSnap&&order.variableConceptV1 && order.variableConceptV1.type==='simple') ? order.variableConceptV1.recipe : null,
+        ...(standardSnap?{standardComponentOrderV1:true,masterOrderId:order.id,masterReference:order.reference,masterConcept:standardSnap.name,masterIdentification:orderIdentification(order),ral:order.ral||'',ironType:order.ironType||'',parts:chosen.map(({part,selection},i)=>({partId:part.id,partReference:part.name,partConcept:part.name,partDescription:part.name,partIndex:i+1,partQuantity:selection.qty,conceptSnapshotV1:part.recipe,ral:order.ral||'',ironType:order.ironType||''}))}:{}),
         variableConceptId:order.variableConceptV1 ? order.variableConceptV1.id : '',
         variableConceptName:order.variableConceptV1 ? order.variableConceptV1.name : '',
         createdAtMs:now,
@@ -9897,7 +9907,7 @@ window.ejecutarDevolucion = function(matId, maxQty){
         alert('No se ha confirmado el estado EN PREPARACIÓN en la nube. El trabajo no se abrirá en Cálculo para evitar inconsistencias.');
         return;
       }
-      location.href = `calculo.html?fromAgenda=1&orderId=${encodeURIComponent(order.id)}`;
+      location.href = `calculo.html?fromAgenda=1&orderId=${encodeURIComponent(order.id)}${standardSnap?'&standardComponents=1':''}`;
     },
 
     async advanceWorkflowState(id){
@@ -11883,7 +11893,9 @@ body>.main{padding:18px 18px 40px!important}.wo-shell{max-width:none!important;m
 <script id="LDH_VARIABLE_AGENDA_V2_NUBE_20261002">
 (function(){
   'use strict';
-  const SPECIAL='__LDH_VARIABLE_CONCEPT_V1__';
+  const SPECIAL='__LDH_VARIABLE_CONCEPT_V1__',STANDARD_COMPONENTS='__LDH_STD_COMPONENT_V1__';
+  const standardComponents=v=>v?.standardComponentsV1===true||(String(v?.name||'').endsWith(' · Componentes')&&v.parts?.length>=2&&v.parts.every(p=>p.recipe?.fusionCatalogV1===true)&&String(v.parts[0]?.name||'')===String(v.name).slice(0,-' · Componentes'.length));
+  const isCatalogMode=v=>v===SPECIAL||v===STANDARD_COMPONENTS;
   const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\s+/g,' ').trim();
   const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const clone=o=>{try{return JSON.parse(JSON.stringify(o));}catch(_){return null;}};
@@ -11904,16 +11916,16 @@ body>.main{padding:18px 18px 40px!important}.wo-shell{max-width:none!important;m
   function snapshotOf(def){
     if(!def)return null;
     const d=clone(def), type=d.type==='compound'?'compound':'simple';
-    const snap={version:1,id:String(d.id||''),name:String(d.name||'').trim(),type,snapshotAtMs:Date.now(),sourceUpdatedAtMs:Number(d._ldhUpdatedAtMs||d.updatedAtMs)||0};
+    const snap={version:1,...(standardComponents(d)?{standardComponentsV1:true}:{}),id:String(d.id||''),name:String(d.name||'').trim(),type,snapshotAtMs:Date.now(),sourceUpdatedAtMs:Number(d._ldhUpdatedAtMs||d.updatedAtMs)||0};
     // Firestore rechaza valores undefined incluso cuando están anidados. Solo
     // guardamos la rama que corresponde al tipo de concepto variable.
     if(type==='compound') snap.parts=clone(d.parts||[]);
     else snap.recipe=clone(d.recipe||{});
     return snap;
   }
-  function renderVariableOptions(selectedId){const sel=document.getElementById('woVariableConcept');if(!sel)return;const defs=definitions(false);sel.innerHTML='<option value="">— Selecciona concepto variable —</option>'+defs.map(v=>`<option value="${esc(v.id)}">${esc(v.name)} · ${v.type==='compound'?'COMPUESTO':'SIMPLE'}</option>`).join('');if(selectedId&&defs.some(v=>String(v.id)===String(selectedId)))sel.value=String(selectedId);updateInfo();}
-  function updateInfo(){const wrap=document.getElementById('woVariableConceptWrap'),main=document.getElementById('woCalculationConcept'),sel=document.getElementById('woVariableConcept'),info=document.getElementById('woVariableConceptInfo');const on=main?.value===SPECIAL;if(wrap)wrap.hidden=!on;if(!on)return;const d=definitions(false).find(v=>String(v.id)===String(sel?.value));const snapshotOption=sel?.selectedOptions?.[0]?.dataset?.snapshot==='1';if(info)info.textContent=d?`${d.type==='compound'?'COMPUESTO':'SIMPLE'} · ${d.type==='compound'?(d.parts||[]).length+' partidas · ':''}al guardar se congelará esta configuración dentro de la OT.`:(snapshotOption?'SNAPSHOT DE ESTA OT · la plantilla original está archivada o ya no está activa; esta orden conserva su receta congelada.':'Selecciona el concepto variable configurado previamente en Configuración.');}
-  function installSelectorOption(){const sel=document.getElementById('woCalculationConcept');if(!sel)return;if(![...sel.options].some(o=>o.value===SPECIAL)){const op=new Option('◆ Concepto variable / a medida',SPECIAL);op.dataset.variable='1';sel.add(op);}if(!sel.__ldhVariableListenerV1){sel.__ldhVariableListenerV1=true;sel.addEventListener('change',()=>{if(sel.value===SPECIAL)renderVariableOptions(document.getElementById('woVariableConcept')?.value);updateInfo();});}const vs=document.getElementById('woVariableConcept');if(vs&&!vs.__ldhVariableListenerV1){vs.__ldhVariableListenerV1=true;vs.addEventListener('change',updateInfo);}}
+  function renderVariableOptions(selectedId){const sel=document.getElementById('woVariableConcept');if(!sel)return;const isStandard=document.getElementById('woCalculationConcept')?.value===STANDARD_COMPONENTS;const defs=definitions(false).filter(v=>standardComponents(v)===isStandard);sel.innerHTML='<option value="">'+(isStandard?'— Selecciona estándar con opciones —':'— Selecciona concepto variable —')+'</option>'+defs.map(v=>`<option value="${esc(v.id)}">${esc(v.name)} · ${standardComponents(v)?'ESTÁNDAR CON OPCIONES':v.type==='compound'?'COMPUESTO':'SIMPLE'}</option>`).join('');if(selectedId&&defs.some(v=>String(v.id)===String(selectedId)))sel.value=String(selectedId);updateInfo();}
+  function updateInfo(){const wrap=document.getElementById('woVariableConceptWrap'),main=document.getElementById('woCalculationConcept'),sel=document.getElementById('woVariableConcept'),info=document.getElementById('woVariableConceptInfo');const on=isCatalogMode(main?.value),isStandard=main?.value===STANDARD_COMPONENTS;if(wrap){wrap.hidden=!on;const label=wrap.querySelector('label');if(label)label.textContent=isStandard?'Concepto estándar con opciones':'Concepto variable / a medida';}if(!on)return;const d=definitions(false).find(v=>String(v.id)===String(sel?.value));const snapshotOption=sel?.selectedOptions?.[0]?.dataset?.snapshot==='1';if(info)info.textContent=d?`${isStandard?'ESTÁNDAR CON OPCIONES':d.type==='compound'?'COMPUESTO':'SIMPLE'} · ${d.type==='compound'?(d.parts||[]).length+' partidas · ':''}al guardar se congelará esta configuración dentro de la OT.`:(snapshotOption?'SNAPSHOT DE ESTA OT · la plantilla original está archivada o ya no está activa; esta orden conserva su receta congelada.':'Selecciona el concepto configurado previamente en Configuración.');}
+  function installSelectorOption(){const sel=document.getElementById('woCalculationConcept');if(!sel)return;if(![...sel.options].some(o=>o.value===SPECIAL)){const op=new Option('◆ Concepto variable / a medida',SPECIAL);op.dataset.variable='1';sel.add(op);}if(![...sel.options].some(o=>o.value===STANDARD_COMPONENTS))sel.add(new Option('Estándar con opciones',STANDARD_COMPONENTS));if(!sel.__ldhVariableListenerV1){sel.__ldhVariableListenerV1=true;sel.addEventListener('change',()=>{if(isCatalogMode(sel.value))renderVariableOptions(document.getElementById('woVariableConcept')?.value);updateInfo();});}const vs=document.getElementById('woVariableConcept');if(vs&&!vs.__ldhVariableListenerV1){vs.__ldhVariableListenerV1=true;vs.addEventListener('change',updateInfo);}}
   function configuredDef(){const id=String(document.getElementById('woVariableConcept')?.value||'');return definitions(false).find(v=>String(v.id)===id)||null;}
   function suffix(i){let n=i+1,s='';while(n>0){n--;s=String.fromCharCode(65+(n%26))+s;n=Math.floor(n/26);}return s;}
   function buildComposite(row,snap,existing){
@@ -11923,7 +11935,7 @@ body>.main{padding:18px 18px 40px!important}.wo-shell{max-width:none!important;m
   }
   function prepareRowForSave(row,existing){
     const select=document.getElementById('woCalculationConcept');if(!select)return true;
-    if(select.value!==SPECIAL){
+    if(!isCatalogMode(select.value)){
       if(existing?.variableConceptV1){row.variableConceptV1=null;if(existing?.compositeV1?.variableLockedV1)row.compositeV1=null;}
       return true;
     }
@@ -11945,17 +11957,17 @@ body>.main{padding:18px 18px 40px!important}.wo-shell{max-width:none!important;m
     return true;
   }
   function decorateRows(){
-    const W=window.WorkOrders;if(!W?.sortedPending)return;const rows=W.sortedPending(),trs=[...document.querySelectorAll('#woOrdersBody tr')];trs.forEach((tr,i)=>{const o=rows[i],cell=tr.querySelector('.wo-reference');if(!o?.variableConceptV1||!cell||cell.querySelector('.wo-variable-pill'))return;cell.insertAdjacentHTML('beforeend',`<span class="wo-variable-pill">◆ VARIABLE · ${esc(o.variableConceptV1.name)} · ${o.variableConceptV1.type==='compound'?'COMPUESTO':'SIMPLE'}</span>`);});
+    const W=window.WorkOrders;if(!W?.sortedPending)return;const rows=W.sortedPending(),trs=[...document.querySelectorAll('#woOrdersBody tr')];trs.forEach((tr,i)=>{const o=rows[i],cell=tr.querySelector('.wo-reference');if(!o?.variableConceptV1||!cell||cell.querySelector('.wo-variable-pill'))return;cell.insertAdjacentHTML('beforeend',`<span class="wo-variable-pill"> ${standardComponents(o.variableConceptV1)?'ESTÁNDAR CON OPCIONES':'◆ VARIABLE'} · ${esc(o.variableConceptV1.name)} · ${standardComponents(o.variableConceptV1)?'OPCIONES':o.variableConceptV1.type==='compound'?'COMPUESTO':'SIMPLE'}</span>`);});
   }
   function install(){
     const W=window.WorkOrders;if(!W){setTimeout(install,100);return;}
     if(W.__ldhVariableAgendaV2)return;W.__ldhVariableAgendaV2=true;
     const originalRenderOptions=W.renderCalculationConceptOptions.bind(W);W.renderCalculationConceptOptions=function(selected){originalRenderOptions(selected);installSelectorOption();return;};
     const originalOpenNew=W.openNew.bind(W);W.openNew=function(){const r=originalOpenNew();installSelectorOption();const main=document.getElementById('woCalculationConcept');if(main)main.value='';renderVariableOptions('');updateInfo();return r;};
-    const originalOpenEdit=W.openEdit.bind(W);W.openEdit=function(id){const o=this.orders.find(x=>x.id===id);const r=originalOpenEdit(id);installSelectorOption();renderVariableOptions('');if(o?.variableConceptV1){const main=document.getElementById('woCalculationConcept');if(main)main.value=SPECIAL;renderVariableOptions(o.variableConceptV1.id);const vs=document.getElementById('woVariableConcept');if(vs&&!definitions(false).some(v=>String(v.id)===String(o.variableConceptV1.id))){const op=new Option(`[SNAPSHOT OT] ${o.variableConceptV1.name}`,o.variableConceptV1.id);op.dataset.snapshot='1';vs.add(op);vs.value=o.variableConceptV1.id;}updateInfo();}return r;};
+    const originalOpenEdit=W.openEdit.bind(W);W.openEdit=function(id){const o=this.orders.find(x=>x.id===id);const r=originalOpenEdit(id);installSelectorOption();renderVariableOptions('');if(o?.variableConceptV1){const main=document.getElementById('woCalculationConcept');if(main)main.value=standardComponents(o.variableConceptV1)||standardComponents(definitions(true).find(v=>String(v.id)===String(o.variableConceptV1.id)))?STANDARD_COMPONENTS:SPECIAL;renderVariableOptions(o.variableConceptV1.id);const vs=document.getElementById('woVariableConcept');if(vs&&!definitions(false).some(v=>String(v.id)===String(o.variableConceptV1.id))){const op=new Option(`[SNAPSHOT OT] ${o.variableConceptV1.name}`,o.variableConceptV1.id);op.dataset.snapshot='1';vs.add(op);vs.value=o.variableConceptV1.id;}updateInfo();}return r;};
     const originalRender=W.render.bind(W);W.render=function(){const r=originalRender.apply(this,arguments);setTimeout(decorateRows,0);return r;};
     installSelectorOption();renderVariableOptions('');decorateRows();
-    const refreshVariables=()=>{const main=document.getElementById('woCalculationConcept'),sel=document.getElementById('woVariableConcept');if(main?.value!==SPECIAL||!sel)return;
+    const refreshVariables=()=>{const main=document.getElementById('woCalculationConcept'),sel=document.getElementById('woVariableConcept');if(!isCatalogMode(main?.value)||!sel)return;
       const selected=sel.value,previous=sel.selectedOptions?.[0];renderVariableOptions(selected);
       if(selected&&!sel.value&&previous?.dataset?.snapshot==='1'){sel.add(previous);sel.value=selected;updateInfo();}
     };
@@ -12245,7 +12257,9 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
 <script id="LDH_AGENDA_V32_GUARDADO_VARIABLE_ROBUSTO_20261002">
 (function(){
   'use strict';
-  const SPECIAL='__LDH_VARIABLE_CONCEPT_V1__';
+  const SPECIAL='__LDH_VARIABLE_CONCEPT_V1__',STANDARD_COMPONENTS='__LDH_STD_COMPONENT_V1__';
+  const standardComponents=v=>v?.standardComponentsV1===true||(String(v?.name||'').endsWith(' · Componentes')&&v.parts?.length>=2&&v.parts.every(p=>p.recipe?.fusionCatalogV1===true)&&String(v.parts[0]?.name||'')===String(v.name).slice(0,-' · Componentes'.length));
+  const isCatalogMode=v=>v===SPECIAL||v===STANDARD_COMPONENTS;
   const text=v=>String(v==null?'':v).trim();
   const deepClean=v=>{
     if(v===null)return null;
@@ -12292,7 +12306,13 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
     const type=v.type==='compound'?'compound':'simple';
     const name=text(v.name);
     if(!name)return null;
-    const out={version:1,id:text(v.id),name,type,snapshotAtMs:Number(v.snapshotAtMs)||Date.now(),sourceUpdatedAtMs:Number(v.sourceUpdatedAtMs||v.updatedAtMs||v._ldhUpdatedAtMs)||0};
+    const out={version:1,...(standardComponents(v)?{standardComponentsV1:true}:{}),id:text(v.id),name,type,snapshotAtMs:Number(v.snapshotAtMs)||Date.now(),sourceUpdatedAtMs:Number(v.sourceUpdatedAtMs||v.updatedAtMs||v._ldhUpdatedAtMs)||0};
+    if(v.standardComponentsV1===true&&Array.isArray(v.componentSelectionV1)){
+      const parts=(Array.isArray(v.parts)?v.parts:[]).map(p=>({id:text(p.id),name:text(p.name),recipe:cleanRecipe(p.recipe,p.name)}));
+      const ids=new Set(parts.map(p=>p.id)),seen=new Set();const chosen=v.componentSelectionV1.map(x=>({id:text(x.id),qty:Number(x.qty)}));
+      if(parts.length<2||ids.size!==parts.length||!chosen.length||parts.some(p=>!p.id||!p.recipe||!(p.recipe.lines.length||p.recipe.units.length))||chosen.some(x=>{if(!ids.has(x.id)||seen.has(x.id)||!Number.isSafeInteger(x.qty)||x.qty<1||x.qty>100000)return true;seen.add(x.id);return false;}))return null;
+      out.type='simple';out.parts=parts;out.componentSelectionV1=chosen;return deepClean(out);
+    }
     if(type==='compound'){
       out.parts=(Array.isArray(v.parts)?v.parts:[]).map((p,i)=>{
         p=p&&typeof p==='object'?p:{};
@@ -12351,7 +12371,7 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
     if(!wrap)return;
     let host=document.getElementById('woFusionCatalogJ63');
     if(!host){host=document.createElement('div');host.id='woFusionCatalogJ63';host.style.cssText='margin-top:12px;padding:10px;border:1px solid #536e88;border-radius:8px';wrap.append(host);}
-    const existing=currentEdit(),snap=main?.value===SPECIAL?selectedSnapshot(existing):null,parts=catalogParts(snap);
+    const existing=currentEdit(),snap=isCatalogMode(main?.value)?selectedSnapshot(existing):null,parts=catalogParts(snap);
     host.hidden=!parts.length;host.style.display=parts.length?'block':'none';
     if(!parts.length){catalogState=null;host.replaceChildren();return;}
     const same=existing?.variableConceptV1?.id===snap.id,key=text(existing?.id)+'|'+snap.id;
@@ -12361,11 +12381,12 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
     for(const p of parts){
       const old=same?existing.compositeV1?.parts?.find(x=>text(x.variablePartId)===text(p.id)):null;
       const single=same&&existing.variableConceptV1?.type==='simple'&&text(existing.variableConceptV1.fusionSelectedPartIdV1)===text(p.id);
-      values.set(text(p.id),{active:!!old||!!single,qty:old||single?Math.max(1,Number(old?.quantity??existing.quantity)||1):0});
+      const chosen=same?existing.variableConceptV1?.componentSelectionV1?.find(x=>text(x.id)===text(p.id)):null;
+      values.set(text(p.id),{active:!!chosen||!!old||!!single,qty:chosen?Number(chosen.qty):old||single?Math.max(1,Number(old?.quantity??existing.quantity)||1):0});
     }
     catalogState={key,values,locked};
     host.replaceChildren();
-    const header=document.createElement('strong');header.textContent='MODELOS DEL PEDIDO · Fusion';host.append(header);
+    const header=document.createElement('strong');header.textContent=standardComponents(snap)?'OPCIONES Y COMPONENTES DEL ESTÁNDAR':'MODELOS DEL PEDIDO · Fusion';host.append(header);
     const buttons=document.createElement('div');buttons.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin:8px 0';host.append(buttons);
     const controls=[];
     const total=document.createElement('div');total.style.cssText='margin-top:10px;color:#b8eafa;font-weight:800';
@@ -12374,7 +12395,7 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
       for(const ctrl of controls){const v=values.get(ctrl.id);ctrl.check.checked=v.active;ctrl.qty.disabled=locked;ctrl.check.disabled=locked;ctrl.row.style.opacity=v.active?'1':'.65';if(v.active){count++;sum+=Number(v.qty)||0;}if(document.activeElement!==ctrl.qty)ctrl.qty.value=Number.isFinite(v.qty)?String(v.qty):'';}
       total.textContent=count+' de '+parts.length+' modelos · '+sum+' unidades'+(locked?' · Pedido bloqueado':'');
       const q=document.getElementById('woQuantity');if(q)q.value=String(Math.max(1,sum));
-      const ral=document.getElementById('woRal');if(ral?.closest('.wo-field'))ral.closest('.wo-field').classList.toggle('wo-variable-parent-hidden',count!==1);
+      const ral=document.getElementById('woRal');if(ral?.closest('.wo-field'))ral.closest('.wo-field').classList.toggle('wo-variable-parent-hidden',!standardComponents(snap)&&count!==1);
     };
     for(const [label,active] of [['Activar todos',true],['Desactivar todos',false]]){
       const b=document.createElement('button');b.type='button';b.className='wo-small-btn';b.textContent=label;b.disabled=locked;b.onclick=()=>{for(const v of values.values()){v.active=active;v.qty=active?Math.max(1,Number(v.qty)||1):0;}update();};buttons.append(b);
@@ -12407,6 +12428,11 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
     const selected=choice.selected, same=existing?.variableConceptV1?.id===snap.id;
     const base={...snap,type:'compound'};delete base.recipe;delete base.fusionSelectedPartIdV1;
     row.quantity=selected.reduce((sum,x)=>sum+x.qty,0);
+    if(standardComponents(snap)){
+      row.variableConceptV1={...base,type:'simple',standardComponentsV1:true,componentSelectionV1:selected.map(x=>({id:text(x.p.id),qty:x.qty}))};
+      delete row.variableConceptV1.recipe;delete row.variableConceptV1.fusionSelectedPartIdV1;
+      row.calculationConcept=base.name;row.compositeV1=null;return true;
+    }
     if(selected.length===1){
       const p=selected[0].p,prev=same?existing.compositeV1?.parts?.find(x=>text(x.variablePartId)===text(p.id)):null;
       row.variableConceptV1={...base,type:'simple',recipe:clone(p.recipe),fusionSelectedPartIdV1:text(p.id)};
@@ -12423,8 +12449,8 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
   }
   function robustPrepare(row,existing){
     const main=document.getElementById('woCalculationConcept');
-    if(catalogParts(existing?.variableConceptV1).length&&catalogLocked(existing)&&(!main||main.value!==SPECIAL||text(document.getElementById('woVariableConcept')?.value)!==text(existing.variableConceptV1.id))){alert('El pedido de modelos ya está iniciado. No se puede cambiar su catálogo.');return false;}
-    if(!main||main.value!==SPECIAL){if(existing&&existing.variableConceptV1){row.variableConceptV1=null;if(existing.compositeV1&&existing.compositeV1.variableLockedV1)row.compositeV1=null;}return true;}
+    if(catalogParts(existing?.variableConceptV1).length&&catalogLocked(existing)&&(!main||!isCatalogMode(main.value)||text(document.getElementById('woVariableConcept')?.value)!==text(existing.variableConceptV1.id))){alert('El pedido de modelos ya está iniciado. No se puede cambiar su catálogo.');return false;}
+    if(!main||!isCatalogMode(main.value)){if(existing&&existing.variableConceptV1){row.variableConceptV1=null;if(existing.compositeV1&&existing.compositeV1.variableLockedV1)row.compositeV1=null;}return true;}
     const selectedId=text(document.getElementById('woVariableConcept')?.value);
     const pendingUnspecified=row.status==='planning_pending'&&!selectedId;
     if(pendingUnspecified){
@@ -12432,7 +12458,7 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
       else {row.calculationConcept='';row.variableConceptV1=null;}
       return true;
     }
-    const snap=selectedSnapshot(existing);if(!snap){alert('Selecciona un concepto variable válido para esta OT.');return false;}
+    const snap=selectedSnapshot(existing);if(!snap){alert('Selecciona un concepto válido para esta OT.');return false;}
     const choice=catalogChoice(snap,existing);
     if(choice){if(choice.error){alert(choice.error);return false;}return applyCatalog(row,snap,existing,choice);}
     row.variableConceptV1=snap;row.calculationConcept=snap.name;
@@ -12444,7 +12470,7 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
     return true;
   }
   function selectedType(){
-    const main=document.getElementById('woCalculationConcept');if(!main||main.value!==SPECIAL)return '';
+    const main=document.getElementById('woCalculationConcept');if(!main||!isCatalogMode(main.value))return '';
     const id=text(document.getElementById('woVariableConcept')&&document.getElementById('woVariableConcept').value),def=definitionById(id);if(def)return def.type==='compound'?'compound':'simple';
     try{const editId=text(document.getElementById('woEditId')&&document.getElementById('woEditId').value),o=window.WorkOrders&&window.WorkOrders.orders&&window.WorkOrders.orders.find(x=>text(x.id)===editId);return o&&o.variableConceptV1&&o.variableConceptV1.type==='compound'?'compound':o&&o.variableConceptV1?'simple':'';}catch(_){return '';}
   }
@@ -12454,11 +12480,12 @@ Por seguridad no se tocará hasta limpiar primero esa evidencia.`);
   }
   function syncParentFields(){
     const compound=selectedType()==='compound',q=document.getElementById('woQuantity'),qField=q&&q.closest('.wo-field'),ral=document.getElementById('woRal'),ralField=ral&&ral.closest('.wo-field'),note=ensureNote();
-    if(qField)qField.classList.toggle('wo-variable-parent-hidden',compound);if(ralField)ralField.classList.toggle('wo-variable-parent-hidden',compound);if(note){const isCatalog=catalogParts(selectedSnapshot(currentEdit())).length>0;note.classList.toggle('show',compound&&!isCatalog);}if(compound&&ral&&!catalogParts(selectedSnapshot(currentEdit())).length)ral.value='';
+    const snap=selectedSnapshot(currentEdit()),isStandard=standardComponents(snap)&&catalogParts(snap).length>0;
+    if(qField)qField.classList.toggle('wo-variable-parent-hidden',compound||isStandard);if(ralField)ralField.classList.toggle('wo-variable-parent-hidden',compound&&!isStandard);if(note){const isCatalog=catalogParts(selectedSnapshot(currentEdit())).length>0;note.classList.toggle('show',compound&&!isCatalog);}if(compound&&ral&&!catalogParts(selectedSnapshot(currentEdit())).length)ral.value='';
     renderCatalog();
   }
   function preflight(){
-    const main=document.getElementById('woCalculationConcept');if(!main||main.value!==SPECIAL)return true;
+    const main=document.getElementById('woCalculationConcept');if(!main||!isCatalogMode(main.value))return true;
     const id=text(document.getElementById('woEditId')?.value);
     const existing=id?window.WorkOrders?.orders?.find(o=>text(o.id)===id):null;
     const selectedId=text(document.getElementById('woVariableConcept')?.value);
