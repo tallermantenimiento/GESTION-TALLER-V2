@@ -7397,7 +7397,7 @@ function renderTabla() {
           btnHtml += isPaintLine(linea)
             ? `<button class="btn-mini btn-paint-borrow unassigned" onclick="LDH_asignarOtraEmpresaSeguro(${index})">PINTURA: reservar otra empresa</button>`
             : `<button class="btn-mini unassigned" onclick="LDH_asignarOtraEmpresaSeguro(${index})">DISOLVENTE: reservar otra empresa</button>`;
-          btnHtml += `<button class="btn-mini disabled" style="border-color:#a855f7;color:#e9d5ff">Consumo físico: CABINA</button>`;
+          btnHtml += `<button class="btn-mini disabled" style="border-color:#a855f7;color:#e9d5ff">Consumo: PINTURA → ALMACÉN</button>`;
         }else{
           btnHtml += `<button class="btn-mini" onclick="LDH_consumirReservado(${index})">Consumir reservado (-${falta})</button>`;
           btnHtml += `<button class="btn-mini" onclick="LDH_asignarLibreSeguro(${index})">Asignar libre (-${falta})</button>`;
@@ -22208,6 +22208,60 @@ function LDH_prepIsPrepCreatedStockRowV98(row) {
   );
   return id.startsWith("lot_prep_v66_") || src.includes("preparacion pedidos v66");
 }
+/* R197: solo ficha de pintura exacta, autorizada explícitamente, en la empresa receptora. */
+function LDH_prepPaintCandidatesR197(db,line,companyId){
+  const texts=[line.stockLinkLabel,line.linked_matName,line.paintMaterialName,line.paintQuery,line.color,line.ral,line.mat,line.material,line.name].filter(Boolean).map(String);
+  const ids=new Set([line.linked_matId,line.linkedMatId,line.stockMatId,line.stock_matId,line.stockLinkId,line.stockId,line.matId,line.v2MaterialId,line.stockMaterialId].filter(Boolean).map(String));
+  try{const id=window.getLinkedMatIdForLine?.(line);if(id)ids.add(String(id));}catch(_){}
+  const identity=new Set(texts.map(LDH_prepPaintIdentityV98).filter(Boolean));
+  const names=new Set(texts.map(LDH_prepPaintNormV98).filter(x=>x&&x!=='pintura'));
+  const rals=new Set(texts.map(LDH_prepPaintRalV98).filter(Boolean));
+  const all=(db.materials||[]).filter(m=>LDH_prepIsPaintMaterialV98(m)&&LDH_prepMaterialIdV98(m));
+  const matches=all.filter(m=>{
+    const name=String(m.name??m.nombre??m.material??'');
+    return names.has(LDH_prepPaintNormV98(name))||identity.has(LDH_prepPaintIdentityV98(name))||
+      (LDH_prepPaintRalV98(name)&&rals.has(LDH_prepPaintRalV98(name)))||
+      (ids.has(LDH_prepMaterialIdV98(m))&&(!identity.size||names.has(LDH_prepPaintNormV98(name))));
+  });
+  const own=matches.filter(m=>(db.stock||[]).some(r=>LDH_prepRowCompanyIdV66(r)===companyId&&LDH_prepRowMaterialIdV66(r)===LDH_prepMaterialIdV98(m)));
+  return {matches:own.length?own:matches,texts};
+}
+function LDH_prepChoosePaintR197(db,line,companyId,companyName){
+  const {matches,texts}=LDH_prepPaintCandidatesR197(db,line,companyId);
+  if(matches.length){
+    let m=matches[0];
+    if(matches.length>1){
+      const selected=prompt('Hay varias fichas de pintura compatibles. Elige la correcta para '+companyName+':\n'+matches.map((m,i)=>(i+1)+'. '+(m.name??m.nombre??m.material)+' ['+LDH_prepMaterialIdV98(m)+']').join('\n'),'');
+      if(selected===null||!Number.isInteger(Number(selected))||Number(selected)<1||Number(selected)>matches.length)throw Error('Recepción cancelada; no se ha modificado stock.');
+      m=matches[Number(selected)-1];
+    }
+    const id=LDH_prepMaterialIdV98(m),name=String(m.name??m.nombre??m.material);
+    const exists=(db.stock||[]).some(r=>LDH_prepRowCompanyIdV66(r)===companyId&&LDH_prepRowMaterialIdV66(r)===id);
+    if(!confirm((exists?'Vincular y recibir ':'Crear ficha de stock de ')+name+' en '+companyName+' y registrar la recepción?'))throw Error('Recepción cancelada; no se ha modificado stock.');
+    return {id,name,companyId,allowCreateStock:!exists};
+  }
+  const proposal=texts.find(x=>LDH_prepPaintNormV98(x).includes('pintur')&&LDH_prepPaintIdentityV98(x));
+  if(!proposal)throw Error('No se puede identificar el color de pintura. Revisa el vínculo desde Cálculo.');
+  if(!confirm('No existe una ficha de catálogo para '+proposal+'. ¿Crear esta pintura y su ficha de stock en '+companyName+'?'))throw Error('Recepción cancelada; no se ha modificado stock.');
+  return {id:'',newId:'mat_paint_r197_'+crypto.randomUUID(),name:proposal,companyId,allowCreateStock:true};
+}
+function LDH_prepApplyPaintChoiceR197(db,line,companyId,choice){
+  if(choice.companyId!==companyId)throw Error('Cambió la empresa receptora.');
+  const {matches}=LDH_prepPaintCandidatesR197(db,line,companyId);
+  let material;
+  if(choice.id){material=matches.find(m=>LDH_prepMaterialIdV98(m)===choice.id);if(!material)throw Error('La ficha seleccionada cambió. Vuelve a vincular.');}
+  else{
+    const exact=(db.materials||[]).filter(m=>LDH_prepIsPaintMaterialV98(m)&&LDH_prepPaintNormV98(m.name??m.nombre??m.material)===LDH_prepPaintNormV98(choice.name));
+    if(exact.length>1||(!exact.length&&matches.length))throw Error('El catálogo cambió; elige una ficha actual.');
+    material=exact[0];
+    if(!material){material={id:choice.newId,name:choice.name,type:'pintura',family:'Pintura',unit:'ud',createdFrom:'preparacion_pintura_confirmada_r197',createdAt:new Date().toISOString()};db.materials.push(material);}
+  }
+  const rows=(db.stock||[]).filter(r=>LDH_prepRowCompanyIdV66(r)===companyId&&LDH_prepRowMaterialIdV66(r)===LDH_prepMaterialIdV98(material));
+  if(rows.length>1)throw Error('Hay varias filas de stock de la pintura seleccionada. No se ha registrado la recepción.');
+  if(!rows.length&&!choice.allowCreateStock)throw Error('La ficha cambió durante la recepción.');
+  return {material,stockRow:rows[0]||null,isPaint:true,reconciled:true};
+}
+
 function LDH_prepResolveCompanyMaterialV98(remoteDB, line, companyId, sharedStockReceipt) {
   const generic = LDH_prepResolveMaterialV66(remoteDB, line);
   const isPaint = !sharedStockReceipt && LDH_prepIsPaintReceiptV98(line, null);
@@ -22754,6 +22808,15 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
     newFamilyR195=newFamilyR195.trim();
   }
 
+  let paintChoiceR197=null;
+  if(!sharedStockReceipt&&LDH_prepIsPaintReceiptV98(line,null)){
+    if(!snapshotR195)throw Error('Esperando catálogo verificado de Stock.');
+    const c=(snapshotR195.companies||[]).find(row=>LDH_prepCompanyMatchesV45(row,companyName));
+    if(!c)throw Error('No existe la empresa receptora en Stock.');
+    const cid=String(c.id??c.companyId??c.empresaId??companyName);
+    try{LDH_prepResolveCompanyMaterialV98(snapshotR195,line,cid,false);}
+    catch(e){paintChoiceR197=LDH_prepChoosePaintR197(snapshotR195,line,cid,companyName);}
+  }
   const result = await runTransaction(
     LDH_PREP_STOCK_DB_V28,
     async (transaction) => {
@@ -22783,9 +22846,9 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
         consumerCompany?.id ?? consumerCompany?.companyId ?? consumerCompany?.empresaId ?? ""
       );
 
-      const resolvedMaterialV98 = LDH_prepResolveCompanyMaterialV98(
-        remoteDB, line, companyId, sharedStockReceipt
-      );
+      const resolvedMaterialV98 = paintChoiceR197
+        ? LDH_prepApplyPaintChoiceR197(remoteDB,line,companyId,paintChoiceR197)
+        : LDH_prepResolveCompanyMaterialV98(remoteDB, line, companyId, sharedStockReceipt);
       let material = resolvedMaterialV98.material;
       let legacyMigrationV116 = null;
       if (!material && newFamilyR195 && !resolvedMaterialV98.isPaint && !sharedStockReceipt) {
@@ -22810,6 +22873,7 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
         material.id ?? material.materialId ?? material.matId ?? ""
       );
       if (!materialId) throw new Error("El material no tiene identificador.");
+      if(resolvedMaterialV98.isPaint&&(remoteDB.stock||[]).filter(r=>LDH_prepRowCompanyIdV66(r)===companyId&&LDH_prepRowMaterialIdV66(r)===materialId).length>1)throw Error('Varias filas físicas para la pintura seleccionada. No se ha recibido.');
       const materialName = String(
         material.name ?? material.nombre ?? material.material
         ?? LDH_prepLineNameV66(line)
@@ -22839,7 +22903,7 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
         + LDH_prepSafeIdV66(materialId) + "_"
         + String(index) + "_" + receiptCycleV74;
 
-      if(!resolvedMaterialV98.isPaint && remoteDB.movements.some(row=>{
+      if(remoteDB.movements.some(row=>{
         const oldId=LDH_prepRowMaterialIdV66(row);
         const oldOp="mov_prep_received_v74_"+LDH_prepSafeIdV66(reference)+"_"+LDH_prepSafeIdV66(companyId)+"_"+LDH_prepSafeIdV66(oldId)+"_"+String(index)+"_"+receiptCycleV74;
         return oldId && oldId!==materialId && String(row.idempotencyKey??row.id??'')===oldOp;
@@ -22914,12 +22978,8 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
         && LDH_prepRowMaterialIdV66(row) === materialId
       );
       if (!stockRow) {
-        if (resolvedMaterialV98.isPaint) {
-          throw new Error(
-            `La pintura "${materialName}" no esta dada de alta en ${String(company.name ?? company.nombre ?? companyName)}. ` +
-            "Preparacion no crea fichas de pintura automaticamente."
-          );
-        }
+        if (resolvedMaterialV98.isPaint && !paintChoiceR197) throw Error('La ficha de pintura cambió durante la recepción. Reintenta.');
+
         stockRow = {
           id: "lot_prep_v66_" + LDH_prepSafeIdV66(companyId)
             + "_" + LDH_prepSafeIdV66(materialId),
@@ -22935,8 +22995,9 @@ async function LDH_prepReceivePhysicalCloudV66(line, index) {
           name: materialName,
           unit,
           unidad: unit,
-          createdFrom: "preparacion_pedidos_v66"
+          createdFrom: resolvedMaterialV98.isPaint ? "preparacion_pintura_confirmada_r197" : "preparacion_pedidos_v66"
         };
+        if(resolvedMaterialV98.isPaint)stockRow.id="lot_paint_confirmed_r197_"+LDH_prepSafeIdV66(companyId)+"_"+LDH_prepSafeIdV66(materialId);
         remoteDB.stock.push(stockRow);
         changed = true;
       }
@@ -26556,7 +26617,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
             '✅ COMPRA RECIBIDA Y SUMADA A STOCK\n\n' +
             `Entrada física: +${addedV123}\n` +
             (Number.isFinite(physicalV123) ? `Físico tras la entrada: ${physicalV123}\n\n` : '\n') +
-            'No se ha consumido pintura. El consumo físico se hará en Cabina al pulsar PINTADO +1.'
+            'No se ha consumido pintura. El consumo físico se hará desde el PC al pasar de Pintura a Almacén.'
           );
         }else if(priorV123 > 0){
           alert(
@@ -31402,7 +31463,7 @@ console.info('[Preparación V118] openRef de Fabricación tiene prioridad sobre 
 (function(){
   window.LDH_PREP_V122_PINTURA_SOLO_CABINA='PREPARACION-V122-PINTURA-DISOLVENTE-RESERVA-SIN-CONSUMO-20260825';
   document.documentElement.dataset.ldhPrepBuild='V122';
-  console.info('[Preparación V122] Pintura y disolvente: reservar/asignar en Preparación; consumo físico exclusivamente en Terminal Cabina.');
+  console.info('[Preparación V122] Pintura y disolvente: reservar/asignar en Preparación; consumo físico exclusivamente desde Fabricación/PC al pasar de Pintura a Almacén.');
 })();
 </script>
 
