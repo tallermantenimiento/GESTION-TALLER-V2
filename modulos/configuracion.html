@@ -602,8 +602,8 @@ window.LDHFabricationMetricsV1=(()=>{
             if (select.dataset.fusionDraft) discardTransfer();
             clearStatus();
         });
-        window.addEventListener('ldh:concept-saved', () => {
-            if (select.dataset.fusionDraft) discardTransfer();
+        window.addEventListener('ldh:concept-saved', e => {
+            if (select.dataset.fusionDraft||e.detail?.fusionOptionSavedV1) discardTransfer();
             clearStatus();
         });
 
@@ -611,7 +611,7 @@ window.LDHFabricationMetricsV1=(()=>{
             if(e.detail?.fusionTransfer===true)discardTransfer();
         });
 
-        const showError = error => { alert('No se pudo completar el envío desde Fusion: '+error.message);status.textContent = error.message; const v=document.getElementById('ldhVcStatus');if(v){v.textContent=error.message;v.className='ldh-vc-status warn';} };
+        const showError = error => { status.textContent = 'No se pudo completar el envío desde Fusion: '+error.message;status.style.color='#ffbc91';status.scrollIntoView({block:'center'}); const v=document.getElementById('ldhVcStatus');if(v){v.textContent=error.message;v.className='ldh-vc-status warn';} };
         document.getElementById('cfgFusionDraftFile').addEventListener('change', async event => {
             const input = event.target;
             const file = input.files[0];
@@ -10239,6 +10239,19 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
       dlg.prepend(heading,note);dlg.append(msg,go,cancel);dlg.addEventListener('close',()=>{dlg.remove();resolve(result);},{once:true});document.body.append(dlg);sync();dlg.showModal();
     });
   }
+  // Dialog persistent on tab changes; only explicit confirmation commits.
+  function optionDialog(title,message,button='Vincular al estándar',cancel=true){
+    return new Promise(resolve=>{
+      const dlg=document.createElement('dialog');dlg.style.cssText='max-width:min(660px,92vw);width:100%;padding:22px;border-radius:12px;background:#101d31;color:#f1f5f9;border:1px solid #527599';
+      const h=document.createElement('h3');h.textContent=title;
+      const body=document.createElement('p');body.style.whiteSpace='pre-wrap';body.textContent=message;
+      const yes=document.createElement('button');yes.type='button';yes.className='btn btn-primary';yes.textContent=button;yes.onclick=()=>dlg.close('yes');
+      dlg.append(h,body,yes);
+      if(cancel){const no=document.createElement('button');no.type='button';no.className='btn';no.textContent='Cancelar';no.onclick=()=>dlg.close('no');dlg.append(no);}
+      dlg.addEventListener('close',()=>{const ok=dlg.returnValue==='yes';dlg.remove();resolve(ok);},{once:true});
+      document.body.append(dlg);dlg.showModal();
+    });
+  }
   async function loadComponentDraft(data){
     if(!document.getElementById('ldhVariableConceptPanel'))throw Error('Editor variable no disponible.');
     if(!window.LDH_CFG_CATALOG_PROTECTED_R1?.isVerified())throw Error('Espera a que el catálogo esté verificado antes de importar.');
@@ -10246,21 +10259,24 @@ console.info('[Configuracion LiveSync V5] Cola de escrituras protegida: debounce
     const choice=await chooseComponent(data);if(!choice)return false;
     if(choice.target.kind!=='standard'&&draft?.name&&!confirm('¿Preparar el componente? Los cambios del editor que no estén guardados se perderán.'))return false;
     const t=choice.target, original=t.value, isStandard=t.kind==='standard';
-    const current=isStandard?(App.state.concepts||[]).find(c=>c.name===original.name):all().find(c=>c.id===original.id);
-    if(!current||JSON.stringify(current)!==JSON.stringify(original))throw Error('El catálogo cambió. Vuelve a importar.');
+    const guard=window.LDH_CFG_CATALOG_PROTECTED_R1;
+    // The local mirror may have extra metadata. Prepare from the exact cloud record,
+    // not from an old local snapshot. All unrelated fields remain server-authoritative.
+    const current=isStandard?await guard.readOptionTarget(original.name):all().find(c=>c.id===original.id);
+    if(!current||(!isStandard&&JSON.stringify(current)!==JSON.stringify(original)))throw Error('El catálogo cambió. Vuelve a importar.');
     if(isStandard){
       const api=window.LDHOptionModelsR203,old=api.modelFor(current,choice.partId);
       const pairs=api.matching(current,choice.partId,data.recipe,true);
       const differences=pairs.filter(p=>p.add||Math.abs(p.original.qty-p.imported.qty)>.005);
-      if(differences.some(p=>p.add)){
-        if(!confirm('La variable «'+choice.partId+'» no tiene perfiles propios configurados. Se añadirán únicamente:\n'+differences.map(p=>p.original.name+' = '+p.imported.qty+' mm × '+choice.partId).join('\n')+'\nLas fórmulas principales y los accesorios permanecen intactos. Confirma si estos perfiles no están incluidos ya en la cantidad de la mesa.'))return false;
-      }else if(differences.length&&!confirm('El perfil importado no coincide con los mm guardados por '+choice.partId+':\n'+differences.map(p=>p.original.name+': '+p.original.qty+' → '+p.imported.qty+' mm').join('\n')+'\n¿Actualizar únicamente estos perfiles de la opción? Los accesorios, planos y demás fórmulas se conservarán.'))return false;
       const refs=mergeComponentRefs({componentDocsV1:old?.refs||[]},data.driveRef);
       const {next}=api.linked(current,choice.partId,data.recipe,refs,choice.name,!!differences.length);
-      if(!confirm('Vincular «'+choice.name+'» a la variable «'+choice.partId+'» de «'+current.name+'»? No se creará un concepto nuevo.'))return false;
-      await window.LDH_CFG_CATALOG_PROTECTED_R1.saveOptionModel(current,next);
-      draft=null;showMode('standard');App.refreshConceptSelects();const sel=document.getElementById('cfgListSel');sel.value=current.name;App.loadConfigFromSel();window.dispatchEvent(new CustomEvent('ldh:concept-saved',{detail:{name:current.name,concept:next}}));
-      alert('3D y despiece de '+choice.name+' vinculados al estándar original. No se han duplicado accesorios.');return true;
+      const lines=differences.map(p=>p.original.name+' = '+(p.add?'':p.original.qty+' → ')+p.imported.qty+' mm × '+choice.partId);
+      const info=differences.length?(differences.some(p=>p.add)?'Se añadirán los perfiles que faltaban en esta variable:':'Se actualizarán exclusivamente estos perfiles:')+'\n'+lines.join('\n'):'Los perfiles existentes coinciden con Fusion.';
+      const warning=differences.some(p=>p.add)?'\n\nConfirma que estos perfiles no están incluidos en la cantidad de la mesa.':'';
+      if(!await optionDialog('Vincular '+choice.name, 'Concepto: '+current.name+' · Variable: '+choice.partId+'\n\n'+info+'\n\nConservamos los accesorios, planos y demás fórmulas.'+warning))return false;
+      const saved=await guard.saveOptionModel(current,next);
+      draft=null;showMode('standard');App.refreshConceptSelects();const sel=document.getElementById('cfgListSel');sel.value=current.name;App.loadConfigFromSel();window.dispatchEvent(new CustomEvent('ldh:concept-saved',{detail:{name:current.name,concept:saved,fusionOptionSavedV1:true}}));
+      await optionDialog('Vínculo confirmado','El 3D y el despiece de '+choice.name+' están vinculados al estándar original. No se han duplicado accesorios.','Cerrar',false);return true;
     }
     const d=clone(current);
     if(current.type==='simple'){
@@ -11530,15 +11546,32 @@ function planRecoveryR198(remote,backup,local,stamp){
     }catch(e){throw Error('Alta confirmada en nube. Falló la copia local. No reenvíes. '+e.message);}
     return confirmed;
   }
+  async function readOptionTarget(name){
+    await opsChain;
+    if(!active||!user)throw Error('Espera a que se verifique el catálogo.');
+    const {record}=await runTransaction(FB.db,tx=>serverRecord(tx,name));
+    return C.copy(record);
+  }
+  // Optimistic comparison limited to the fields that the option edit can change.
+  // Never overwrite the latest cloud accessory, document or unrelated metadata.
+  const optionScope=c=>({name:c.name,id:c.fusionConceptIdV1||c.id||'',vars:c.vars||[],lines:c.lines||[],stockLines:c.stockLinks?.lines||{},optionModelsV1:c.optionModelsV1||[]});
   async function saveOptionModel(target,next){
     await opsChain;
     if(!active||!user)throw Error('Espera a que se verifique el catálogo.');
-    const same=window.LDHConceptEskalaR1.sameRecord;
-    if(!same(C.pick(currentCatalog(),target.name),target))throw Error('El concepto cambió. Vuelve a seleccionarlo.');
-    const value={...target,lines:next.lines,stockLinks:next.stockLinks,optionModelsV1:next.optionModelsV1,_ldhUpdatedAtMs:Math.max(Date.now(),C.time(target)+1)};
-    await writeOps([{type:'upsert',key:C.norm(target.name),expected:target,value}],true);
+    const confirmed=await runTransaction(FB.db,async tx=>{
+      const {raw,record}=await serverRecord(tx,target.name);
+      if(!C.same(optionScope(record),optionScope(target)))throw Error('Los perfiles, variables o vínculos de esta ficha cambiaron mientras confirmabas. Revisa y vuelve a vincular; no se ha sobrescrito ningún dato.');
+      const value={...record,lines:next.lines,stockLinks:{...(record.stockLinks||{}),lines:next.stockLinks?.lines||{}},optionModelsV1:next.optionModelsV1,_ldhUpdatedAtMs:Math.max(Date.now(),C.time(record)+1)};
+      tx.update(REF,{concepts:raw.concepts.map(c=>c===record?value:c),updatedAt:serverTimestamp(),source:'vinculo_opcion_estandar_r205'});
+      return value;
+    });
+    const {raw,record}=await runTransaction(FB.db,tx=>serverRecord(tx,target.name));
+    if(!C.same(optionScope(record),optionScope(confirmed)))throw Error('Vínculo enviado, pero no se ha podido confirmar. Revisa la ficha antes de reenviar.');
+    ownWrites.set(C.norm(record.name),C.copy(record));
+    try{await applyRemote(C.cat(raw));}catch(e){throw Error('Vínculo confirmado en nube. Falló la copia local. Actualiza LDH; no reenvíes. '+e.message);}
+    return record;
   }
-  window.LDH_CFG_CATALOG_PROTECTED_R1={saveOptionModel,saveFusionDraftNew,saveFusionDraftExisting,async saveDocumentation(target,next){
+  window.LDH_CFG_CATALOG_PROTECTED_R1={readOptionTarget,saveOptionModel,saveFusionDraftNew,saveFusionDraftExisting,async saveDocumentation(target,next){
     await opsChain;
     const same=window.LDHConceptEskalaR1.sameRecord;
     if(!same(C.pick(currentCatalog(),target.name),target))throw Error('La ficha local cambió. Revisa la selección en Fusion.');
