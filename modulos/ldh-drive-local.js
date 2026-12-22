@@ -1,4 +1,4 @@
-/* LDH — private PC references, never uploads or public URLs. */
+/* LDH — private file references, never uploads or public URLs. */
 (() => {
  'use strict';
  const hash=/^[a-f0-9]{64}$/;
@@ -40,8 +40,8 @@
      try{ref=normalize(current(mode));}catch{panel.hidden=true;panel.style.display='none';return;}
      const sig=JSON.stringify(ref);if(sig===last&&!panel.hidden)return;last=sig;
      panel.hidden=false;panel.style.display='block';panel.replaceChildren();
-     const title=document.createElement('h3');title.textContent='Diseño y planos · Drive privado (PC)';panel.append(title);
-     const text=document.createElement('p');text.textContent='Los archivos permanecen en la carpeta LDH_ESKALA. El visor solicitará permiso de lectura si hace falta.';panel.append(text);
+     const title=document.createElement('h3');title.textContent='Diseño y planos · Drive privado';panel.append(title);
+     const text=document.createElement('p');text.textContent='Los archivos permanecen en LDH_ESKALA. Abre desde la carpeta sincronizada o autoriza Google Drive en el visor.';panel.append(text);
      for(const a of ref.assets){
        const row=document.createElement('div');row.className='ldh-plan-row';const label=document.createElement('span');label.textContent=a.name;const link=document.createElement('a');link.className='btn btn-ghost';link.textContent=a.kind==='model'?'VER 3D':'Abrir / imprimir PDF';link.href=url(ref,a);link.target='_blank';link.rel='noopener noreferrer';row.append(label,link);panel.append(row);
      }

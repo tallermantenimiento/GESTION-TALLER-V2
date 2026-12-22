@@ -1,4 +1,5 @@
-/* FileSystemDirectoryHandle persisted only on this PC. No file network I/O. */
+/* Local file verification and optional, explicitly authorized private Google Drive read. */
+import {requestDriveToken,readGoogleDrive} from './ldh-drive-google.mjs';
 const dbName='LDHDriveLocalPCV1';
 function db(){return new Promise((ok,fail)=>{const req=indexedDB.open(dbName,1);req.onupgradeneeded=()=>req.result.createObjectStore('handles');req.onsuccess=()=>ok(req.result);req.onerror=()=>fail(req.error);});}
 async function stored(){const d=await db();try{return await new Promise((ok,fail)=>{const q=d.transaction('handles').objectStore('handles').get('root');q.onsuccess=()=>ok(q.result);q.onerror=()=>fail(q.error);});}finally{d.close();}}
@@ -25,25 +26,53 @@ async function read(handle,ref){
 }
 export async function getPrivateFile(ref,button,status){
  const asset=ref.assets[0];
- status('Buscando el archivo privado en este PC…');
+ status('Buscando el archivo privado en este equipo…');
  let handle;
  try{handle=await stored();if(handle&&await handle.queryPermission({mode:'read'})==='granted')return await read(handle,ref);}catch{}
- return new Promise((resolve,reject)=>{
-   button.hidden=false;button.textContent='Conectar carpeta LDH_ESKALA';
-   if(!window.showDirectoryPicker)button.textContent='Seleccionar archivo privado';
-   status('Autoriza la carpeta LDH_ESKALA (solo lectura) o selecciona el archivo. No se subirá a Internet.');
+ return new Promise(resolve=>{
+   button.hidden=!window.showDirectoryPicker;button.textContent='Conectar carpeta LDH_ESKALA';
+   const cloud=document.createElement('button');cloud.type='button';cloud.textContent='Abrir desde Google Drive';cloud.style.cssText='display:block;margin:8px auto';
+   button.before(cloud);
    const manual=document.createElement('button');manual.type='button';manual.textContent='Seleccionar archivo manualmente';manual.style.marginLeft='8px';button.after(manual);
-   function pickFile(){const input=document.createElement('input');input.type='file';input.accept=asset.kind==='model'?'.glb':'.pdf';input.addEventListener('change',async()=>{if(!input.files[0])return;try{finish(await verify(input.files[0],asset));}catch(e){status(e.message);}});input.click();}
-   function finish(blob){button.hidden=true;manual.remove();resolve(blob);}
+   status('El archivo no está disponible localmente. Conecta tu Drive de empresa o elige la carpeta sincronizada.');
+   let busy=false,finished=false;
+   const setBusy=value=>{busy=value;cloud.disabled=button.disabled=manual.disabled=value;};
+   function finish(blob){
+     if(finished)return;finished=true;button.hidden=true;cloud.remove();manual.remove();resolve(blob);
+   }
+   function pickFile(){
+     if(busy||finished)return;
+     const input=document.createElement('input');input.type='file';input.accept=asset.kind==='model'?'.glb':'.pdf';
+     input.addEventListener('change',async()=>{
+       if(!input.files[0]||busy||finished)return;
+       setBusy(true);
+       try{finish(await verify(input.files[0],asset));}catch(e){status(String(e.message||e));}finally{if(!finished)setBusy(false);}
+     });
+     input.click();
+   }
    manual.onclick=pickFile;
+   cloud.onclick=async()=>{
+     if(busy||finished)return;
+     setBusy(true);
+     try{
+       status('Autoriza tu cuenta de empresa en la ventana de Google…');
+       const token=await requestDriveToken();
+       const blob=await readGoogleDrive(ref,token,status,verify);
+       finish(blob);
+     }catch(e){status(String(e.message||e)+' También puedes conectar la carpeta sincronizada.');}
+     finally{if(!finished)setBusy(false);}
+   };
    button.onclick=async()=>{
+     if(busy||finished)return;
      if(!window.showDirectoryPicker){pickFile();return;}
+     setBusy(true);
      try{
        const selected=await window.showDirectoryPicker({mode:'read',id:'ldh-eskala-private'});
        const blob=await read(selected,ref);
        try{await remember(selected)}catch{}
        finish(blob);
-     }catch(e){status(e.name==='AbortError'?'Selección cancelada. Vuelve a conectar la carpeta.':String(e.message||e));}
+     }catch(e){status(e.name==='AbortError'?'Selección cancelada. Puedes elegir Google Drive o volver a conectar la carpeta.':String(e.message||e));}
+     finally{if(!finished)setBusy(false);}
    };
  });
 }
