@@ -173,12 +173,7 @@ function commonQtyForPart(lines,m,already,required){
  if(!m.pletina || !Array.isArray(lines))return 0;
  const matches=lines.filter(l=>materialLine(l,m));
  if(matches.length!==1)return 0;
- const line=matches[0];
- const qty=(Array.isArray(line.trace)?line.trace:[])
-   .filter(e=>manualNorm(e?.source)==='stock_comun')
-   .reduce((sum,e)=>sum+val(e.qty),0);
- // Solo cantidades efectivamente recibidas desde Stock comun, nunca del asiento madre.
- return Math.max(0,Math.min(qty,required-already,val(line.qty_recibida)-already));
+ return Math.max(0,Math.min(required-already,val(matches[0].qty_recibida)-already));
 }
 async function manualTransaction(g,plan,m,amount,onlyPart,api){
  const gid=txt(g.gid),key=ledgerKey(g);
@@ -194,11 +189,19 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
    // Pinturas, tornilleria, accesorios y pletinas admiten cantidades decimales.
    // El limite se valida dentro de la transaccion remota.
   }
+   let expected=null;
+   if(m.pletina&&amount!==null){
+    const ledger=api.initLedger(g,plan);
+    expected={received:physicalReceived(ledger,m),external:plan.parts.reduce((sum,p)=>{
+     const entry=g.parts.find(x=>txt(x.ref)===txt(p.reference));
+     return sum+commonQtyForPart(entry?.lines,m,val(ledger.allocated?.[m.key]?.[p.reference]),api.portion(m,p.partId));
+    },0)};
+   }
   const fb=prepDb(),ref=fb.collection('taller_data').doc('preparacion');
   const operationId='comp_sinstock_'+fresh(),now=stamp();
   const result=await fb.runTransaction(async tx=>{
    const snap=await tx.get(ref);
-   if(!snap.exists)throw Error('No se ha encontrado el documento remoto de Preparacion.');
+   if(!snap.exists||snap.metadata?.fromCache)throw Error('No se ha encontrado el documento remoto de Preparacion.');
    const root=snap.data()||{},data={...(root.data||{})};
    const s=data[key]?JSON.parse(data[key]):emptyLedger(g);
    if(s.groupId!==gid)throw Error('El registro de compra conjunta pertenece a otro grupo.');
@@ -206,7 +209,7 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
    const rec=physicalReceived(s,m),max=api.desired(m);
    // En la OT anterior a compras conjuntas las recepciones individuales son válidas.
    // Comprobarlas dentro de la transacción ANTES de admitir nuevas cantidades.
-   const historical=txt(g.master)==='OT-260817-001'?plan.parts.reduce((sum,part)=>{
+   const historical=!m.pletina&&txt(g.master)==='OT-260817-001'?plan.parts.reduce((sum,part)=>{
     const raw=data['prep_recepcion_'+part.reference],lines=raw?JSON.parse(raw):[];
     if(!Array.isArray(lines))throw Error('No se puede comprobar '+part.reference+' en la nube.');
     return sum+lines.filter(l=>materialLine(l,m)&&!l.shared_v10)
@@ -219,6 +222,7 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
      return sum+commonQtyForPart(lines,m,prior,required);
    },0):0;
    if(amount!==null){
+     if(expected&&(Math.abs(rec-expected.received)>1e-7||Math.abs(external-expected.external)>1e-7))throw Error('Los recibidos han cambiado en otro equipo. Actualiza la compra conjunta antes de repetir.');
     if(rec+amount+external+historical>max+1e-7)throw Error('La cantidad excede lo pendiente al contar las recepciones individuales y las conjuntas. No se ha registrado otra entrada.');
     s.receipts[m.key] ||= [];
     s.receipts[m.key].push({id:operationId,qty:amount,at:now,manualV17:true,stockCommitted:false,sinStockReal:true});
@@ -243,16 +247,17 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
     const prior=val(s.allocated[m.key]?.[p.ref]);
     const fromCommon=commonQtyForPart(lines,m,prior,required);
     const alreadyReceived=Math.max(0,val(line.qty_recibida));
-    const take=Math.min(available,Math.max(0,required-prior-fromCommon-alreadyReceived));
+    if(m.pletina && (val(line.qty_pedida)!==required || prior>alreadyReceived+1e-7))throw Error('La pletina de '+p.ref+' tiene una adjudicación anterior no conciliada o una necesidad distinta. No se duplicará.');
+    const take=Math.min(available,Math.max(0,m.pletina?required-Math.max(alreadyReceived,prior):required-prior-fromCommon-alreadyReceived));
     if(take<=1e-8)continue;
     const next=val(line.qty_recibida),assigned=prior+take;
     // No se reduce ni reemplaza una recepcion antigua que el usuario conciliara manualmente.
     // Nunca se crea movimiento fisico de Stock.
     const oldRequested=val(line.qty_pedida);
-    if((next<=0 && val(line.aplicado_qty)<=0) || fromCommon>0 || (line.shared_v10 && txt(line.shared_v10_group)===gid && (line.trace||[]).some(x=>x.source==='recepcion_compartida_sin_stock_v17'))){
+    if(m.pletina || (next<=0 && val(line.aplicado_qty)<=0) || fromCommon>0 || (line.shared_v10 && txt(line.shared_v10_group)===gid && (line.trace||[]).some(x=>x.source==='recepcion_compartida_sin_stock_v17'))){
      line.original_bar_need_v11 ||= oldRequested;
      line.qty_pedida=required;line.pedida=required;
-     const combined=m.pletina?Math.min(required,Math.max(next,fromCommon+assigned)):assigned;
+     const combined=m.pletina?Math.min(required,next+take):assigned;
      line.qty_recibida=combined;line.recibida=combined;
      line.aplicado_qty=Math.max(val(line.aplicado_qty),combined);
      line.ok=combined+1e-7>=required;line.completo=line.ok;
@@ -260,7 +265,11 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
      line.shared_v10=true;line.shared_v10_group=gid;
      line.shared_v10_mm=api.isBar(m)?Math.round(required*6000):null;
      line.compra_conjunta_recepcion_exclusiva_v11=true;line.toBuy=false;
-     if(!fromCommon)line.stock_consumed_qty=0;
+     if(!m.pletina&&!fromCommon)line.stock_consumed_qty=0;
+     if(m.pletina){
+      line.receipt_manual_v83=true;line.receipt_policy_explicit_v83=true;
+      for(const field of ['_ldh_cleanup_tombstone_v62_at','_ldh_cleanup_tombstone_v62_ref','_ldh_cleanup_tombstone_v62_material','_cleaned_test_consumption_at','_cleaned_test_consumption_v57_at','_ldh_test_cleanup_v60_at'])delete line[field];
+     }
      line.trace=Array.isArray(line.trace)?line.trace:[];
      line.trace.push({source:'recepcion_compartida_sin_stock_v17',groupId:gid,at:now,qty:take,stockMovement:false});
     }
@@ -272,7 +281,7 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
    data[key]=JSON.stringify(s);
    Object.assign(data,changed);
    const keys=[...new Set([...(root.keys||Object.keys(root.data||{})),...Object.keys(changed),key])].sort();
-   tx.set(ref,{schema:root.schema||'prep_live_sync_v6_authoritative',data,keys,updatedAt:Date.now(),reason:'compra_compuesta_sin_stock_v17'}, {merge:true});
+   tx.set(ref,{schema:root.schema||'prep_live_sync_v6_authoritative',data,keys,updatedAt:Math.max(Date.now(),val(root.updatedAt)+1),updatedBy:operationId,reason:'compra_compuesta_sin_stock_v17'}, {merge:true});
    return {ledger:s,changed};
   });
   // V28: la transaccion Firestore YA ESTA CONFIRMADA en este punto.
@@ -296,5 +305,105 @@ async function manualTransaction(g,plan,m,amount,onlyPart,api){
 function manualReceipt(g,plan,m,qty,api){return manualTransaction(g,plan,m,val(qty),null,api);}
 function manualAllocation(g,plan,m,p,_override,api){return manualTransaction(g,plan,m,null,p.ref,api);}
 
+/* R199: recepción física confirmada por el operario, exclusivamente en Preparación.
+ * No modifica ni crea fichas, reservas, movimientos o retales de Stock. */
+const DIRECT_SOURCE='recepcion_pletina_sin_stock_r199';
+const directName=l=>manualNorm(l?.mat||l?.material||l?.name||l?.linked_matName||'');
+const directId=l=>txt(l?.linked_matId||l?.stockMatId||l?.matId||l?.stockLinkId);
+const directPletina=l=>!!l&&(manualNorm(l.unit||l.unidad)==='mm'&&directName(l).includes('pletina')||l.pletina_mm===true||l.gestion_mm===true);
+const receiptLocked=l=>!!(l?.shared_v10||l?.compra_conjunta_recepcion_exclusiva_v11);
+const directUid=m=>txt(m?.pedido_uid||m?.pedidoUid||m?.uid);
+function directPletinaReceiptR199(data,req){
+ const key='prep_recepcion_'+req.ref, meta=JSON.parse(data['prep_meta_'+req.ref]||'null');
+ if(!meta||meta.closed_from_preparation||meta.deleted_from_preparation||meta.en_almacen||meta.entregado||meta.en_pintura)throw Error('La ficha no está disponible para recepción.');
+ if(req.uid&&directUid(meta)!==req.uid)throw Error('La referencia pertenece a otra generación de pedido. Actualiza la ficha.');
+ const rows=JSON.parse(data[key]||'null');
+ if(!Array.isArray(rows))throw Error('La ficha no está disponible en nube. Actualiza Preparación.');
+ const matches=rows.filter(l=>directPletina(l)&&directName(l)===req.name);
+ if(matches.length!==1)throw Error('No hay una única línea de esta pletina. Revisa la ficha.');
+ const l=matches[0];
+ if(req.id&&directId(l)&&req.id!==directId(l))throw Error('El vínculo del material ha cambiado. Actualiza la ficha.');
+ if(receiptLocked(l))throw Error('Este material se recibe desde la compra conjunta, no desde su partida individual.');
+ const required=val(l.qty_pedida??l.pedida),before=val(l.qty_recibida??l.recibida);
+ if(required!==req.required||!(required>0)||!(req.target>0)||req.target>required||req.target<req.before)throw Error('La necesidad ha cambiado o los milímetros no son válidos.');
+ if(before===req.target)return {rows,changed:false,total:before};
+ if(before!==req.before)throw Error('El recibido ha cambiado en otro equipo. Actualiza para no duplicar.');
+ const gid=txt(meta.composite_group_id||meta.compositeGroupId);
+ if(gid){
+  const g=JSON.parse(data['LDH_GRP_RECEIPT_V10_'+gid]||'null');
+  if(g){
+   for(const k of new Set([...Object.keys(g.receipts||{}),...Object.keys(g.allocated||{})])){
+    let signature;try{signature=JSON.parse(k);}catch(_){throw Error('Hay una compra conjunta que debe comprobarse primero.');}
+    if(!Array.isArray(signature))throw Error('Hay una compra conjunta que debe comprobarse primero.');
+    if(manualNorm(signature[0])===req.name||(req.id&&txt(signature[1])===req.id)){
+     if((g.receipts?.[k]||[]).some(r=>!r.revoked&&val(r.qty)>0)||Object.values(g.allocated?.[k]||{}).some(q=>val(q)>0))throw Error('Ya hay recepción conjunta de esta pletina. Recíbela o adjudícala desde la ficha madre.');
+    }
+   }
+  }
+ }
+ const add=req.target-before;
+ if(!(add>0))throw Error('No hay milímetros nuevos que recibir.');
+ const next={...l,qty_recibida:req.target,recibida:req.target,aplicado_qty:req.target,aplicado:req.target,
+  receipt_manual_v83:true,receipt_policy_explicit_v83:true,
+  ok:req.target===required,completo:req.target===required,done:req.target===required,isDone:req.target===required,isCompleted:req.target===required};
+ // Las asignaciones anteriores siguen intactas; no atribuir esta entrega al Stock.
+ if(req.target===required)next.toBuy=false;
+ for(const f of ['_ldh_cleanup_tombstone_v62_at','_ldh_cleanup_tombstone_v62_ref','_ldh_cleanup_tombstone_v62_material','_cleaned_test_consumption_at','_cleaned_test_consumption_v57_at','_ldh_test_cleanup_v60_at'])delete next[f];
+ next.trace=[...(Array.isArray(l.trace)?l.trace:[]),{source:DIRECT_SOURCE,at:req.at,operationId:req.operationId,qty:add,absoluteReceivedMm:req.target,unit:'mm',barsReceived:req.barMm?1:0,barLengthMm:req.barMm||0,surplusMm:req.barMm?Math.max(0,req.barMm-add):0,stockMovement:false}];
+ rows[rows.indexOf(l)]=next;
+ return {rows,changed:true,total:req.target};
+}
+let directBusy=false;
+window.LDH_pletinaRecibirDirectaR199=async function(index,bar){
+ if(directBusy||window.__LDH_PREP_V64_BUSY)return;
+ const ref=txt(typeof refActual!=='undefined'?refActual:window.refActual),arr=typeof estadoMateriales!=='undefined'?estadoMateriales:window.estadoMateriales;
+ const line=arr?.[index],meta=typeof metaActual!=='undefined'?metaActual:window.metaActual;
+ if(!ref||!directPletina(line))return;
+ if(receiptLocked(line))return alert('Esta pletina se recibe desde la compra conjunta.');
+ const required=val(line.qty_pedida),before=Math.min(required,Math.max(0,val(line.qty_recibida)));
+ if(required<=before)return alert('La pletina ya está completa.');
+ const barMm=bar?Math.max(1,val(line.commercial_bar_mm)||6000):0;
+ let target;
+ if(bar) target=Math.min(required,before+barMm);
+ else{
+  const raw=prompt('Milímetros TOTALES recibidos físicamente para este trabajo (sin modificar Stock).\n'+directName(line)+'\nYa recibidos: '+before+' mm. Necesarios: '+required+' mm.',String(required));
+  if(raw===null)return;
+  if(!/^\d+(?:[.,]\d+)?$/.test(raw.trim()))return alert('Introduce milímetros válidos, sin separadores de miles.');
+  target=val(raw);
+  if(target<=before||target>required)return alert('El total debe ser mayor que lo ya recibido y no superar lo necesario.');
+ }
+ if(!confirm((bar?'Recibir físicamente 1 barra de '+barMm+' mm':'Confirmar material físico recibido')+'\n'+directName(line)+'\nTotal recibido: '+before+' → '+target+' mm.\n'+(bar&&barMm>target-before?'Sobrante: '+(barMm-target+before)+' mm (no se incorpora a Stock).\n':'')+'Solo se modifica Preparación. No se crean movimientos de Stock.'))return;
+ const req={ref,uid:directUid(meta),name:directName(line),id:directId(line),required,before,target,barMm,at:stamp(),operationId:'pletina_directa_'+fresh()};
+ directBusy=true;window.__LDH_PREP_V64_BUSY=true;
+ const btn=document.activeElement,old=btn?.textContent;if(btn?.tagName==='BUTTON'){btn.disabled=true;btn.textContent='Guardando…';}
+ let committed=false;
+ try{
+  const db=prepDb(),dr=db.collection('taller_data').doc('preparacion');
+  const res=await db.runTransaction(async tx=>{
+   const snap=await tx.get(dr);
+   if(!snap.exists||snap.metadata?.fromCache)throw Error('Preparación no está verificada en nube.');
+   const root=snap.data()||{},data={...(root.data||{})},key='prep_recepcion_'+ref;
+   const result=directPletinaReceiptR199(data,req);
+   if(result.changed){
+    data[key]=JSON.stringify(result.rows);
+    tx.set(dr,{data,keys:[...new Set([...(root.keys||Object.keys(root.data||{})),key])].sort(),updatedAt:Math.max(Date.now(),val(root.updatedAt)+1),updatedBy:req.operationId,reason:DIRECT_SOURCE},{merge:true});
+   }
+   return result;
+  });
+  committed=true;
+  const raw=JSON.stringify(res.rows),key='prep_recepcion_'+ref;
+  setAny(key,raw);
+  const current=txt(typeof refActual!=='undefined'?refActual:window.refActual);
+  if(current===ref){
+   if(typeof estadoMateriales!=='undefined')estadoMateriales=res.rows;else window.estadoMateriales=res.rows;
+   const next=res.rows.find(l=>directName(l)===req.name);
+   if(next&&res.changed)try{window.LDH_prepCleanupLockV62?.clearLock?.(next);}catch(_){}
+   try{window.renderTabla?.();}catch(e){console.warn(e);}
+   try{window.cargarLista?.();}catch(e){console.warn(e);}
+  }
+  alert('Recepción '+(res.changed?'confirmada':'ya registrada')+' en Preparación: '+res.total+' / '+required+' mm. Stock sin cambios.');
+ }catch(e){console.error('[Pletina R199]',e);alert(committed?'La nube confirmó la recepción. Actualiza la página; no repitas la operación.':'No se ha podido confirmar la recepción: '+String(e?.message||e));}
+ finally{directBusy=false;window.__LDH_PREP_V64_BUSY=false;if(btn?.isConnected&&btn.tagName==='BUTTON'){btn.disabled=false;btn.textContent=old;}}
+};
 window.LDH_GroupV16Remote={receipt,allocation,hydrate,manualReceipt,manualAllocation};
 })();
