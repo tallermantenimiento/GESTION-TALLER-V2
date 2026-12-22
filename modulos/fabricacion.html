@@ -66,9 +66,7 @@
     @media(max-width:620px){.summary{grid-template-columns:1fr}.wrap{padding:18px 10px 40px}}
   </style>
 
-<!-- V13 · A almacén desde Fabricación mueve exclusivamente FAB -> ALM.
-     Las unidades PINT -> ALM se confirman solo desde Terminal Cabina de Pintura,
-     donde se realiza también el consumo físico de pintura/disolvente. -->
+<!-- R197: PC Fabricación -> Almacén sin consumo; Pintura -> Almacén consume lo adjudicado. Cabina en pausa. -->
 <style id="LDH_IDENTIDAD_CORPORATIVA_20261014">
 
 /* LDH · IDENTIDAD CORPORATIVA · 14/10/2026 · SOLO PRESENTACION */
@@ -1032,7 +1030,8 @@ tr:hover td{background:rgba(30,112,167,.12)!important}
             <div class="actions">
               <button class="btn small violet" onclick="App.move('${refEnc}', 'fab', 'pintura')">🎨 A pintura</button>
               <button class="btn small" onclick="App.move('${refEnc}', 'pintura', 'fab')">↩ Fab</button>
-              <button class="btn small green" title="Desde Pintura consume la pintura adjudicada y pasa a Almacén; desde Fabricación conserva el funcionamiento habitual" onclick="LDH_FAB_PINTURA_ADJUDICADA.mover('${refEnc}')">🏬 A almacén</button>
+              ${n(f.fab)>0?`<button class="btn small green" title="Libera la pintura correspondiente, sin consumo físico" onclick="LDH_FAB_PINTURA_ADJUDICADA.mover('${refEnc}','fab')">🏬 Fab → Almacén</button>`:''}
+              ${n(f.pintura)>0?`<button class="btn small violet" title="Consume la pintura y disolvente adjudicados a las unidades seleccionadas" onclick="LDH_FAB_PINTURA_ADJUDICADA.mover('${refEnc}','pintura')">🏬 Pintura → Almacén</button>`:''}
               <button class="btn small" onclick="App.openPrep('${refEnc}')">Preparación</button>
               <button class="btn small orange" onclick="App.ver('${refEnc}')">Ver</button>
               <button class="btn small red" onclick="App.eliminarPedidoRef('${refEnc}')">🗑 Eliminar</button>
@@ -1058,7 +1057,10 @@ tr:hover td{background:rgba(30,112,167,.12)!important}
       return qty;
     },
 
-    move(refEnc, from, to, fixedQty){
+    move(refEnc, from, to, fixedQty, confirmedR197){
+      if(to==='almacen' && ['fab','pintura'].includes(from) && confirmedR197!=='r197-confirmado'){
+        return window.LDH_FAB_PINTURA_ADJUDICADA?.mover(refEnc,from);
+      }
       const item = this.itemByRef(refEnc);
       if(!item){
         alert("No encuentro el trabajo para mover.");
@@ -1075,7 +1077,7 @@ tr:hover td{background:rgba(30,112,167,.12)!important}
       const max = n(from === "fab" ? (f.fab ?? f.fabricacion) : f[from]);
       const labels = {fab:"Fabricación", pintura:"Pintura", almacen:"Almacén", entregado:"Entregado"};
       const qty = fixedQty === undefined ? this.askQty(`${labels[from] || from} → ${labels[to] || to}`, max) : n(fixedQty);
-      if(qty === null) return;
+      if(qty === null || !Number.isInteger(qty) || qty<=0 || qty>max) return;
 
       if(from === "fab"){
         f.fab = Math.max(0, n(f.fab ?? f.fabricacion) - qty);
@@ -1126,7 +1128,8 @@ tr:hover td{background:rgba(30,112,167,.12)!important}
           total:n(item.total||item.unidades||0),atMs:moveAtV17
         };
         payloadV17.operationId='fab19_'+moveAtV17.toString(36)+'_'+Math.random().toString(36).slice(2,8);
-        if(typeof window.LDH_fabricacionQueuePhaseFlowV19==='function')
+        if(confirmedR197==='r197-confirmado') { /* fase ya confirmada por la transacción R197 */ }
+        else if(typeof window.LDH_fabricacionQueuePhaseFlowV19==='function')
           window.LDH_fabricacionQueuePhaseFlowV19(payloadV17);
         else{
           window.__LDH_FAB_V19_PENDING=Array.isArray(window.__LDH_FAB_V19_PENDING)?window.__LDH_FAB_V19_PENDING:[];
@@ -3122,6 +3125,35 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
     return added;
   }
   let chain=Promise.resolve();
+  const equalR197=(a,b)=>['fab','pintura','almacen','entregado'].every(k=>Math.abs(num(a?.[k])-num(b?.[k]))<0.000001);
+  async function pendingR197(reference){
+    await chain;
+    const snap=await getDoc(DOC);
+    if(!snap.exists()||snap.metadata?.fromCache)throw Error('Fabricación no confirmada en nube.');
+    const entry=snap.data()?.phaseFlowV19?.[key(reference)], pending=entry?.paintPcPendingR197;
+    if(pending&&!equalR197(flow(entry),pending.before))throw Error('La fase cambió durante una salida pendiente. Revisa antes de continuar.');
+    return pending||null;
+  }
+  async function prepareR197(payload){
+    await chain;
+    const p={...payload,ref:text(payload.reference||payload.ref)};
+    return runTransaction(db,async tx=>{
+      const snap=await tx.get(DOC);if(!snap.exists())throw Error('Falta documento de Fabricación.');
+      const pkg=snap.data()||{}, mapKey=key(p.ref);
+      const entry=pkg.phaseFlowV19?.[mapKey];
+      if(!entry)throw Error('La OT aún no tiene fase verificada en nube. Actualiza Fabricación.');
+      if(entry.paintPcPendingR197){
+        const prev=entry.paintPcPendingR197;
+        if(prev.operationId!==p.operationId)throw Error('Hay una salida pendiente. Pulsa de nuevo la acción correspondiente para recuperarla.');
+        return prev;
+      }
+      if(!equalR197(flow(entry),p.before)||!Number.isInteger(p.qty)||p.qty<=0||p.qty>num(flow(entry)[p.from])||!['fab','pintura'].includes(p.from))throw Error('Las cantidades han cambiado. Actualiza Fabricación.');
+      tx.update(DOC,{['phaseFlowV19.'+mapKey+'.paintPcPendingR197']:p});
+      return p;
+    });
+  }
+  window.LDH_fabricacionPaintPendingR197=pendingR197;
+  window.LDH_fabricacionPaintPrepareR197=prepareR197;
   async function commit(payload){
     const p={...payload,ref:text(payload&&payload.ref)};if(!p.ref)return false;const mapKey=key(p.ref),opId=text(p.operationId)||('fab19_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,8));
     status('Nube V19 · confirmando '+tech(p.ref)+'…','warn');
@@ -3129,8 +3161,14 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
       const snap=await tx.get(DOC);if(!snap.exists())throw new Error('No existe taller_data/fabricacion');const pkg=snap.data()||{},phaseMap=pkg.phaseFlowV19&&typeof pkg.phaseFlowV19==='object'?pkg.phaseFlowV19:{};let entry=phaseMap[mapKey];
       if(!entry){const legacy=bestLegacy(pkg,p.ref)||window.App?.itemByRef?.(encodeURIComponent(p.ref))||{};entry=entryFromItem(legacy,'fabricacion_v19_seed_lazy');}
       const recent=Array.isArray(entry.recentOperationIds)?entry.recentOperationIds.slice(-19):[];if(recent.includes(opId))return {entry,duplicate:true};
-      const base=flow(entry), target=applyOp(base,p), now=Date.now(), cf=canon(target), ph=phase(cf), local=window.App?.itemByRef?.(encodeURIComponent(p.ref))||{};
+      const base=flow(entry), pending=entry.paintPcPendingR197;
+      if(pending&&pending.operationId!==opId)throw Error('Salida a Almacén pendiente de finalizar. Reintenta la misma acción.');
+      if(p.to==='almacen'&&['fab','pintura'].includes(p.from)){
+        if(!p.paintPcR197||!pending||!equalR197(base,pending.before)||pending.qty!==p.qty||pending.from!==p.from)throw Error('Salida no autorizada o fase cambiada. Actualiza y revisa la operación.');
+      }
+      const target=applyOp(base,p), now=Date.now(), cf=canon(target), ph=phase(cf), local=window.App?.itemByRef?.(encodeURIComponent(p.ref))||{};
       const next={...entry,schema:1,workRef:tech(entry.workRef||p.ref),displayRef:text(local.ref||local.referencia||entry.displayRef||p.ref),orderId:text(local.agendaOrderId||local.orderId||entry.orderId),concept:text(local.concept||local.concepto||entry.concept),company:text(local.company||local.empresa||local.empresaReceptora||entry.company),total:num(local.total||local.unidades||entry.total),flow:cf,fase:ph,revision:num(entry.revision)+1,updatedAtMs:now,updatedAtISO:new Date(now).toISOString(),source:'fabricacion_v19',recentOperationIds:[...recent,opId],lastOperation:{id:opId,from:text(p.from),to:text(p.to),qty:num(p.qty),atMs:now,source:'fabricacion_v19'}};
+      if(pending&&pending.operationId===opId)delete next.paintPcPendingR197;
       tx.update(DOC,{['phaseFlowV19.'+mapKey]:next,phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:next.updatedAtISO,source:'fabricacion_v19'});
       return {entry:next,duplicate:false};
     });
@@ -3245,8 +3283,8 @@ console.info('[Fabricacion V20] phaseFlowV19 se aplica al final de la reconcilia
         reglasDeFlujo:[
           'A pintura mueve unidades FAB → PINT.',
           'Volver a Fab mueve unidades PINT → FAB.',
-          'A almacén desde Fabricación mueve exclusivamente FAB → ALM y no consume pintura.',
-          'Las unidades PINT → ALM se confirman únicamente desde Terminal Cabina de Pintura, donde también se realiza el consumo físico de pintura y disolvente.',
+          'Fab → Almacén libera la reserva correspondiente sin consumo físico.',
+          'Pintura → Almacén consume las cantidades adjudicadas correspondientes desde el PC. Cabina en pausa.',
           'La IA es solo de lectura: puede explicar y guiar, pero no mover unidades, publicar nube, restaurar, aprobar eliminaciones ni borrar pedidos.'
         ],
         accionesVisibles:['A pintura','Fab','A almacén','Preparación','Ver','Eliminar','Actualizar','Publicar nube','Restaurar nube','Aprobar solicitud Cabina','Rechazar solicitud Cabina'],
@@ -3356,7 +3394,7 @@ const CFG={apiKey:'AIzaSyBxTFd-DpvcohDVNOx2UqIOY-4BjJ212RA',authDomain:'gestion-
 let sdkPromise=null,active=false;
 const n=v=>{const x=Number(String(v??0).replace(',','.'));return Number.isFinite(x)?x:0};
 const t=v=>String(v??'').trim();
-const norm=v=>t(v).toUpperCase();
+const norm=v=>{const raw=t(v).toUpperCase(),m=raw.match(/\bOT[\s_-]*(\d{6})[\s_-]*(\d{3})(?:[-_]([A-Z]{1,3}))?(?=$|[\s:])/);return m?'OT-'+m[1]+'-'+m[2]+(m[3]?'-'+m[3]:''):raw;};
 const normId=v=>t(v).replace(/[^a-z0-9_-]/gi,'_').slice(0,110);
 const cid=v=>t(v&&(v.companyId||v.empresaId));
 const mid=v=>t(v&&(v.materialId||v.matId));
@@ -3377,60 +3415,103 @@ async function sdk(){
  })().catch(e=>{sdkPromise=null;throw e});
  return sdkPromise;
 }
-function calculate(stock,jobRef,flow,qty){
+const paintKindR197=m=>{
+ const name=t(m?.name||m?.nombre||m?.material).toLowerCase();
+ const typ=t(m?.type||m?.tipo||m?.family||m?.familia).toLowerCase();
+ if(/disolvente|diluyente|thinner/.test(name))return 'solvent';
+ return /pintur|\bral\s*\d{3,4}/.test(name+' '+typ)?'paint':'';
+};
+const loanR197=a=>a.commonStockAllocationV89!==true&&a.debtExempt!==true&&a.returnRequired!==false&&(a.paintLoanAllocation===true||a.paintLoanV70===true||a.loanAssignmentId||
+ (a.debtExempt!==true&&a.returnRequired!==false&&t(a.toCompanyId||a.destinationCompanyId||a.consumerCompanyId)&&
+  t(a.fromCompanyId||cid(a))!==t(a.toCompanyId||a.destinationCompanyId||a.consumerCompanyId)&&
+  /prestam|otra.empresa|prestada/i.test([a.assignmentType,a.reason,a.source].join(' '))));
+function physicalR197(stock,mat,row){
+ const moves=stock.movements.filter(m=>cid(m)===cid(row)&&mid(m)===mid(row)&&!['recepcion_preparacion','stock_recibido_ok','prep_ok','traza_recepcion','traza','reserva','reservado','asignacion','asignado'].includes(t(m.type||m.tipo).toLowerCase()));
+ const explicit=n(row.physicalQty??row.qtyPhysical??row.fisico??row.real??row.stock??row.qty??row.cantidad);
+ if(t(mat.type||mat.tipo).toLowerCase()!=='pintura'||!moves.length)return Math.max(0,explicit);
+ return Math.max(0,moves.reduce((sum,m)=>{
+  const typ=t(m.type||m.tipo).toLowerCase(),q=n(m.qty??m.cantidad??m.quantity??m.amount);
+  if(['recepcion_preparacion','stock_recibido_ok','prep_ok','traza_recepcion','traza','reserva','reservado','asignacion','asignado'].includes(typ))return sum;
+  return sum+(['salida','ajuste_neg','consumo','out','consumo_terminal','prestamo'].includes(typ)?-q:q);
+ },0));
+}
+function calculate(stock,jobRef,flow,qty,from){
  if(!Array.isArray(stock.assignments)||!Array.isArray(stock.stock)||!Array.isArray(stock.materials))throw Error('Datos de Stock incompletos');
- const materials=new Map(stock.materials.map(m=>[t(m.id||m.materialId||m.matId),m]));
- const painting=(stock.assignments||[]).filter(a=>norm(ref(a))===norm(jobRef)&&activeRow(a)&&pending(a)>EPS&&!a.paintLoanV70&&!a.loanAssignmentId)
-  .filter(a=>{const m=materials.get(mid(a))||{};return t(m.type||m.tipo||m.family||m.familia).toLowerCase().includes('pintura')});
- if(!painting.length)throw Error('No hay pintura adjudicada y pendiente para esta OT. No se ha movido.');
  const remaining=n(flow.fab)+n(flow.pintura);
- if(remaining<=EPS||qty>n(flow.pintura)+EPS)throw Error('Las cantidades en Pintura han cambiado.');
- const ratio=Math.min(1,qty/remaining), lines=[];
- for(const a of painting){
-  const amount=Math.round(pending(a)*ratio*1000000)/1000000;
-  if(amount>EPS){if(!cid(a)||!mid(a))throw Error('Adjudicación de pintura sin empresa o material');lines.push({a,amount,companyId:cid(a),materialId:mid(a),material:materials.get(mid(a))||{}});}
+ if(!['fab','pintura'].includes(from)||!Number.isInteger(qty)||qty<=0||qty>n(flow[from])+EPS||remaining<=EPS)throw Error('Las cantidades de la OT han cambiado.');
+ const materials=new Map(stock.materials.map(m=>[t(m.id||m.materialId||m.matId),m]));
+ const groups=new Map();
+ for(const [list,kind] of [[stock.assignments,'assign'],[stock.reservations||[],'reserve']]){
+  for(const a of list){
+   if(kind==='reserve'&&(a.autoReceivedFromStock||/stock_recibido_ok|stock_auto_receive|entrada_stock_recibida|recibido_automaticamente/.test(t(a.source||a.createdFrom||a.origin||a.reason))))continue;
+   if(norm(a.consumerRef||ref(a)||a.workRef||a.paintWorkRef)!==norm(jobRef)||!activeRow(a)||pending(a)<=EPS)continue;
+   const material=materials.get(mid(a)),type=paintKindR197(material);
+   if(!type)continue;
+   if(!cid(a)||!mid(a))throw Error('Adjudicación de pintura sin empresa o material.');
+   const k=cid(a)+'|'+mid(a);let g=groups.get(k);
+   if(!g){g={material,type,companyId:cid(a),materialId:mid(a),assign:[],reserve:[]};groups.set(k,g);}
+   g[kind].push(a);
+  }
  }
- if(!lines.length)throw Error('Cantidad de pintura adjudicada insuficiente para registrar un consumo');
- const sums=new Map();
- for(const x of lines){const key=x.companyId+'|'+x.materialId;sums.set(key,(sums.get(key)||0)+x.amount);}
- for(const [key,amount] of sums){
-  const [companyId,materialId]=key.split('|');
-  const available=stock.stock.filter(r=>cid(r)===companyId&&mid(r)===materialId).reduce((v,r)=>v+Math.max(0,n(r.qty??r.cantidad??r.physicalQty)),0);
-  if(available+EPS<amount)throw Error('Stock físico insuficiente de '+t(materials.get(materialId)?.name||materialId)+'; falta '+(amount-available).toFixed(3));
+ if(from==='pintura'&&![...groups.values()].some(g=>g.type==='paint'))throw Error('No hay pintura adjudicada y pendiente para esta OT. Revisa Preparación.');
+ const ratio=qty/remaining,lines=[];
+ for(const g of groups.values()){
+  const primary=g.assign.length?g.assign:g.reserve;
+  if(from==='pintura'&&primary.some(loanR197))throw Error('Esta OT tiene pintura prestada entre empresas. Regulariza el préstamo antes de confirmar el consumo desde PC.');
+  const amount=Math.round(primary.reduce((sum,a)=>sum+pending(a),0)*ratio*1e6)/1e6;
+  if(amount<=EPS&&ratio<1)continue;
+  const rows=stock.stock.filter(r=>cid(r)===g.companyId&&mid(r)===g.materialId);
+  if(from==='pintura'&&rows.length!==1)throw Error('Falta una ficha física única de '+t(g.material.name||g.materialId));
+  const before=from==='pintura'?physicalR197(stock,g.material,rows[0]):0;
+  if(from==='pintura'&&before+EPS<amount)throw Error('Stock físico insuficiente de '+t(g.material.name||g.materialId)+'; falta '+(amount-before).toFixed(3));
+  lines.push({...g,amount,before,row:rows[0],ratio});
  }
  return lines;
 }
-function process(stock,jobRef,flow,qty,op){
+function process(stock,jobRef,flow,qty,op,from){
  stock.movements=Array.isArray(stock.movements)?stock.movements:[];
- const existed=stock.movements.some(m=>t(m.operationId)===op&&t(m.source)==='fabricacion_pintura_adjudicada_v26');
- if(existed)return {already:true,mirrors:[],details:[]};
- const lines=calculate(stock,jobRef,flow,qty), now=new Date().toISOString();
- const mirrors=new Map(),details=[];
- for(const x of lines){
-  let remaining=x.amount;
-  const rows=stock.stock.filter(r=>cid(r)===x.companyId&&mid(r)===x.materialId&&n(r.qty??r.cantidad)>EPS);
-  for(const r of rows){
-   if(remaining<=EPS)break;
-   const before=n(r.qty??r.cantidad),taken=Math.min(before,remaining),after=Math.max(0,before-taken);
-   for(const k of ['qty','cantidad','stock','real','fisico','physicalQty','qtyPhysical','realQty','stockFisico','stockReal','stockActual','existencias','actualQty'])if(k in r)r[k]=after;
-   r.qty=after;r.cantidad=after;r.physicalQty=after;r.updatedAt=now;
-   r.physicalCountMode='equivalente_4l';r.physicalLiters=after*4;r.equivalent4LBotes=after;
-   r.physicalPackageBreakdown=[];r.packageBreakdown=[];r.packageBreakdownText='';
-   const id=t(r.id||x.companyId+'_'+x.materialId).replace(/[\/#?\[\]]/g,'_');
-   mirrors.set(id,{id,stockId:t(r.id||id),companyId:x.companyId,materialId:x.materialId,name:t(x.material.name||x.a.materialName),family:t(x.material.family||'Sin familia'),type:'pintura',unit:t(x.material.unit||'ud'),location:t(r.location||r.ubicacion),min:n(r.min||x.material.min),qty:after,physicalCountMode:'equivalente_4l',physicalLiters:after*4,equivalent4LBotes:after,physicalPackageBreakdown:[],packageBreakdown:[],packageBreakdownText:'',source:'fabricacion_pintura_adjudicada_v26'});
-   remaining-=taken;
-  }
-  if(remaining>EPS)throw Error('Stock de pintura insuficiente tras reparto.');
-  const left=Math.max(0,pending(x.a)-x.amount);
-  x.a.pendingQty=left;x.a.qtyPending=left;x.a.consumedQty=n(x.a.consumedQty)+x.amount;x.a.updatedAt=now;x.a.lastFabricacionPaintConsumptionOperationId=op;
-  if(left<=EPS){x.a.status='consumida';x.a.estado='consumida';x.a.consumedAt=now;}
-  const id='mov_fab_pintura_'+normId(op)+'_'+normId(x.a.id||x.a.assignmentId||x.materialId);
-  stock.movements.push({id,movementId:id,companyId:x.companyId,empresaId:x.companyId,materialId:x.materialId,matId:x.materialId,material:t(x.material.name||x.a.materialName),materialName:t(x.material.name||x.a.materialName),type:'consumo',tipo:'consumo',qty:x.amount,cantidad:x.amount,date:now,fecha:now,ref:jobRef,jobRef,operationId:op,source:'fabricacion_pintura_adjudicada_v26',note:'Pintura adjudicada consumida al pasar de Pintura a Almacén'});
-  details.push(t(x.material.name||x.a.materialName)+' '+x.amount.toFixed(3));
+ stock.reservations=Array.isArray(stock.reservations)?stock.reservations:[];
+ stock.paintPcOperationsR197=stock.paintPcOperationsR197||{};
+ const prior=stock.paintPcOperationsR197[op]||stock.movements.find(m=>m.operationId===op&&m.source==='fabricacion_pintura_pc_r197')&&{ref:jobRef,qty,from,details:[]};
+ if(prior){
+  if(prior.ref!==jobRef||prior.qty!==qty||prior.from!==from)throw Error('Conflicto de identificador de operación.');
+  return {already:true,mirrors:[],details:prior.details||[]};
  }
- return {already:false,mirrors:[...mirrors.values()],details};
+ const lines=calculate(stock,jobRef,flow,qty,from),now=new Date().toISOString(),mirrors=[],details=[];
+ for(const x of lines){
+  const name=t(x.material.name||x.material.nombre||x.materialId);
+  // Assignment and reservation are alternative representations of the same committed quantity.
+  // Never sum both as physical consumption. Reduce a matching reservation by the same proportion.
+  for(const a of [...x.assign,...x.reserve]){
+   const old=pending(a),left=Math.max(0,Math.round(old*(1-x.ratio)*1e6)/1e6),taken=old-left;
+   if(a.originalAssignedQty===undefined)a.originalAssignedQty=n(a.qty??a.cantidad??old);
+   if(x.reserve.includes(a)||(!a.paintLoanAllocation&&!a.commonStockAllocationV89)){a.qty=left;a.cantidad=left;}a.pendingQty=left;a.qtyPending=left;a.updatedAt=now;
+   a.lastFabricacionPaintOperationId=op;
+   if(from==='pintura')a.consumedQty=n(a.consumedQty)+taken;
+   else a.releasedQty=n(a.releasedQty)+taken;
+   if(left<=EPS){a.status=from==='pintura'?'consumida':'liberada';a.estado=a.status;}
+  }
+  if(from==='fab'){details.push(name+' · liberado '+x.amount.toFixed(3));continue;}
+  if(x.amount<=EPS)continue;
+  const r=x.row,after=Math.max(0,x.before-x.amount);
+  if(t(x.material.type||x.material.tipo).toLowerCase()==='pintura'&&!stock.movements.some(m=>cid(m)===x.companyId&&mid(m)===x.materialId&&!['recepcion_preparacion','stock_recibido_ok','prep_ok','traza_recepcion','traza','reserva','reservado','asignacion','asignado'].includes(t(m.type||m.tipo).toLowerCase()))&&x.before>EPS){
+   const id='mov_fab_paint_base_r197_'+normId(x.companyId)+'_'+normId(x.materialId);
+   stock.movements.push({id,movementId:id,companyId:x.companyId,materialId:x.materialId,type:'entrada',tipo:'entrada',qty:x.before,cantidad:x.before,date:now,source:'fabricacion_pintura_base_r197'});
+  }
+  const id='mov_fab_pc_r197_'+normId(op)+'_'+normId(x.companyId)+'_'+normId(x.materialId);
+  stock.movements.push({id,movementId:id,companyId:x.companyId,empresaId:x.companyId,materialId:x.materialId,matId:x.materialId,material:name,materialName:name,type:'consumo',tipo:'consumo',qty:x.amount,cantidad:x.amount,date:now,ref:jobRef,jobRef,operationId:op,paintedUnits:qty,source:'fabricacion_pintura_pc_r197',consumableKind:x.type,note:'Consumo desde PC al pasar Pintura → Almacén'});
+  for(const k of ['qty','cantidad','stock','real','fisico','physicalQty','qtyPhysical','realQty','stockFisico','stockReal','stockActual','existencias','actualQty'])if(k in r)r[k]=after;
+  r.qty=after;r.cantidad=after;r.physicalQty=after;r.updatedAt=now;
+  const extra=x.type==='paint'?{physicalCountMode:'equivalente_4l',physicalLiters:after*4,equivalent4LBotes:after,physicalPackageBreakdown:[],packageBreakdown:[],packageBreakdownText:''}:{};
+  Object.assign(r,extra);
+  const mirrorId=t(r.id||x.companyId+'_'+x.materialId).replace(/[\/#?\[\]]/g,'_');
+  mirrors.push({id:mirrorId,stockId:t(r.id||mirrorId),companyId:x.companyId,materialId:x.materialId,name,family:t(x.material.family||x.material.familia||'Sin familia'),type:t(x.material.type||x.material.tipo||(x.type==='paint'?'pintura':'consumible')),unit:t(x.material.unit||x.material.unidad||'ud'),location:t(r.location||r.ubicacion),min:n(r.min||x.material.min),qty:after,...extra,source:'fabricacion_pintura_pc_r197'});
+  details.push(name+' · consumido '+x.amount.toFixed(3));
+ }
+ stock.paintPcOperationsR197[op]={ref:jobRef,qty,from,details,at:now};
+ return {already:false,mirrors,details};
 }
-async function consume(jobRef,flow,qty,op){
+async function consume(jobRef,flow,qty,op,from,preview=false){
  const {db,f}=await sdk(),metaRef=f.doc(db,'taller_data','stock');
  const result=await f.runTransaction(db,async tx=>{
   const metaSnapshot=await tx.get(metaRef);
@@ -3446,39 +3527,59 @@ async function consume(jobRef,flow,qty,op){
   const data=JSON.parse(serialized),raw=data[STOCK_KEY]??data.payload??data.stock??data;
   const stock=typeof raw==='string'?JSON.parse(raw):raw;
   if(!stock||!Array.isArray(stock.assignments))throw Error('Formato de Stock no válido');
-  const result=process(stock,jobRef,flow,qty,op);
+  if(preview){stock.movements=Array.isArray(stock.movements)?stock.movements:[];calculate(stock,jobRef,flow,qty,from);return {preview:true};}
+  const result=process(stock,jobRef,flow,qty,op,from);
   if(result.already)return {...result,stock};
   const now=new Date().toISOString();stock.updatedAt=now;
   const payload=JSON.stringify({[STOCK_KEY]:JSON.stringify(stock),updatedAt:now,schema:'ldh_stock_chunked_v2_full'});
   const parts=[];for(let i=0;i<payload.length;i+=CHUNK_SIZE)parts.push(payload.slice(i,i+CHUNK_SIZE));
   for(let i=0;i<parts.length;i++)tx.set(f.doc(db,'taller_data','stock','chunks',String(i)),{part:parts[i],index:i,updatedAt:f.serverTimestamp()});
-  tx.set(metaRef,{totalChunks:parts.length,chunkSize:CHUNK_SIZE,updatedAt:f.serverTimestamp(),updatedAtISO:now,key:STOCK_KEY,rawCompanies:(stock.companies||[]).length,rawMaterials:stock.materials.length,rawStock:stock.stock.length,rawMovements:stock.movements.length,rawReservations:(stock.reservations||[]).length,rawAssignments:stock.assignments.length,source:'fabricacion_pintura_adjudicada_v26'},{merge:true});
+  tx.set(metaRef,{totalChunks:parts.length,chunkSize:CHUNK_SIZE,updatedAt:f.serverTimestamp(),updatedAtISO:now,key:STOCK_KEY,rawCompanies:(stock.companies||[]).length,rawMaterials:stock.materials.length,rawStock:stock.stock.length,rawMovements:stock.movements.length,rawReservations:(stock.reservations||[]).length,rawAssignments:stock.assignments.length,rawReservationDebts:(stock.reservationDebts||[]).length,source:'fabricacion_pintura_pc_r197'},{merge:true});
   for(const mirror of result.mirrors)tx.set(f.doc(db,'stock_materials',mirror.id),{...mirror,updatedAt:f.serverTimestamp()},{merge:true});
   return {...result,stock};
  });
- try{localStorage.setItem(STOCK_KEY,JSON.stringify(result.stock));}catch(_){}
+ if(!preview)try{localStorage.setItem(STOCK_KEY,JSON.stringify(result.stock));}catch(_){}
  return result;
 }
-async function mover(refEnc){
- if(active){alert('Hay un consumo en curso');return;}
+async function mover(refEnc,from){
+ if(active){alert('Hay una salida en curso');return;}
  const item=window.App?.itemByRef?.(refEnc);
  if(!item){alert('OT no encontrada. Actualiza Fabricación.');return;}
- const flow=window.App.ensureFlow(item),fab=n(flow.fab??flow.fabricacion),paint=n(flow.pintura),alm=n(flow.almacen),ent=n(flow.entregado);
- if(paint<=EPS){window.App.move(refEnc,'fab','almacen');return;}
- const qty=window.App.askQty('Pintura → Almacén · consumir pintura adjudicada',paint);
- if(qty===null)return;
- if(!confirm('Consumir la pintura ya adjudicada correspondiente a '+qty+' unidad(es) y mover a Almacén. ¿Continuar?'))return;
- const jobRef=ref(item),op='fab_paint_v26_'+normId(jobRef)+'_'+normId([fab,paint,alm,ent,qty].join('_'));
+ const reference=t(item.technical_ref||item.technicalRef||item.composite_part_reference||ref(item));
+ if(!reference||!['fab','pintura'].includes(from)){alert('Selecciona el origen de la salida.');return;}
+ if(!window.LDH_fabricacionPaintPendingR197||!window.LDH_fabricacionPaintPrepareR197||!window.LDH_fabricacionCommitPhaseFlowV19){alert('Sin conexión verificada con Fabricación. Actualiza.');return;}
  active=true;
+ let p=null,stockDone=false;
  try{
-  const result=await consume(jobRef,{fab,pintura:paint,almacen:alm,entregado:ent},qty,op);
-  const updated=window.App?.itemByRef?.(refEnc);
-  if(!updated||n(window.App.ensureFlow(updated).pintura)+EPS<qty)throw Error('El consumo quedó registrado, pero la fase ha cambiado. Revisa esta OT.');
-  window.App.move(refEnc,'pintura','almacen',qty);
-  window.App.toast?.('Pintura consumida y unidades enviadas a Almacén');
-  console.info('[Fabricación pintura adjudicada]',jobRef,result.details);
- }catch(e){console.error('[Fabricación pintura adjudicada]',e);alert('No se ha movido a Almacén: '+(e?.message||e));}
- finally{active=false;}
+  p=await window.LDH_fabricacionPaintPendingR197(reference);
+  if(p){
+   if(p.from!==from)throw Error('Existe una salida pendiente desde '+p.from+'. Reintenta esa misma acción.');
+   if(!confirm('Reanudar la salida pendiente de '+p.qty+' unidades. No se repetirá el consumo.'))return;
+  }else{
+   const f=window.App.ensureFlow(item),before={fab:n(f.fab??f.fabricacion),pintura:n(f.pintura),almacen:n(f.almacen),entregado:n(f.entregado)};
+   const qty=window.App.askQty(from==='pintura'?'Pintura → Almacén · consumo adjudicado':'Fabricación → Almacén · SIN consumo',before[from]);
+   if(qty===null)return;
+   if(!Number.isInteger(qty)||qty<=0||qty>before[from])throw Error('Indica unidades enteras válidas.');
+   if(!confirm(from==='pintura'?'Consumir la pintura y disolvente adjudicados a '+qty+' unidades y enviar a Almacén.':'Enviar '+qty+' unidades directamente a Almacén sin consumir pintura y liberar su reserva.'))return;
+   await consume(reference,before,qty,'',from,true);
+   p=await window.LDH_fabricacionPaintPrepareR197({ref:reference,from,to:'almacen',qty,before,operationId:'pc197_'+crypto.randomUUID(),paintPcR197:true});
+  }
+  const result=await consume(reference,p.before,p.qty,p.operationId,from);stockDone=true;
+  const confirmed=await window.LDH_fabricacionCommitPhaseFlowV19(p);
+  if(!confirmed)throw Error('La fase no se ha confirmado.');
+  const updated=window.App.itemByRef(refEnc);
+  if(updated){
+   const f=window.App.ensureFlow(updated);
+   const stillBefore=['fab','pintura','almacen','entregado'].every(k=>Math.abs(n(f[k])-n(p.before[k]))<EPS);
+   if(stillBefore)window.App.move(refEnc,from,'almacen',p.qty,'r197-confirmado');
+   else await window.LDH_fabricacionRestoreCloudNow?.();
+  }
+  window.App.toast?.(from==='pintura'?'Pintura consumida · envío a Almacén confirmado':'Enviado a Almacén sin consumo de pintura');
+  console.info('[Fabricación R197]',reference,result.details);
+ }catch(e){
+  console.error('[Fabricación R197]',e);
+  alert((stockDone?'Stock confirmado. Repite esta misma salida para finalizar sin duplicar el consumo.\n':'No se ha confirmado la salida.\n')+(e?.message||e));
+ }finally{active=false;}
 }
 window.LDH_FAB_PINTURA_ADJUDICADA={mover};
 })();
