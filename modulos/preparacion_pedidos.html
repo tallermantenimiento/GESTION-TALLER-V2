@@ -6764,6 +6764,10 @@ function LDH_receiptTraceExplicitV83(trace){
     s.startsWith("stock_asignado_propio_confirmado_v83");
 }
 
+function LDH_pletinaRecibidaSinStockR199(line){
+  return !!(line && (line.pletina_mm===true||line.gestion_mm===true||(String(line.unit||line.unidad||'').toLowerCase()==='mm'&&String(line.mat||line.material||line.name||'').toLowerCase().includes('pletina'))) && Array.isArray(line.trace) && line.trace.some(t=>
+    (t.source==='recepcion_pletina_sin_stock_r199'||(line.shared_v10&&t.source==='recepcion_compartida_sin_stock_v17'))&&Number(t.qty)>0));
+}
 function LDH_receiptPolicyExplicitV83Active(){
   try{
     if(metaActual && metaActual.receipt_policy_explicit_v83) return true;
@@ -7278,7 +7282,7 @@ function renderTabla() {
     }
     // PLETINA/MM tiene dos fuentes explícitas: empresa (barras) y STOCK COMÚN (mm).
     // Ocultamos la pill genérica para no mezclar unidades.
-    if(isPletinaMm) stockPill = "";
+    if(isPletinaMm) stockPill = LDH_pletinaRecibidaSinStockR199(linea) ? `<span class="link-pill ok">Recepción confirmada sin Stock</span>` : "";
     if(isChapaEscalonNoStock){
       stockPill = `<span class="link-pill ok">Material del trabajo · fuera de Stock</span>`;
     }
@@ -7349,7 +7353,9 @@ function renderTabla() {
     const pletinaBuyInfo = (isPletinaMm && typeof window.LDH_pletinaCompraInfo === "function")
       ? window.LDH_pletinaCompraInfo(linea)
       : null;
-    const pletinaDebeComprar = !!(isPletinaMm && falta > 0 && pletinaBuyInfo && toNum(pletinaBuyInfo.barsToBuy) > 0);
+    const pletinaDirectaR199 = isPletinaMm && LDH_pletinaRecibidaSinStockR199(linea);
+    const pletinaConjuntaR199 = isPletinaMm && !!(linea.shared_v10 || linea.compra_conjunta_recepcion_exclusiva_v11);
+    const pletinaDebeComprar = !!(isPletinaMm && falta > 0);
 
     let btnHtml = "";
     if(isChapaEscalonNoStock){
@@ -7357,7 +7363,7 @@ function renderTabla() {
         ? `<button class="btn-mini disabled">✅ OK</button>`
         : `<span style="opacity:0.2">-</span>`;
     }else if(isPletinaMm){
-      if(isComplete) btnHtml += `<button class="btn-mini disabled">✅ ${Math.round(pedida).toLocaleString("es-ES")} mm asignados</button>`;
+      if(isComplete) btnHtml += `<button class="btn-mini disabled">✅ ${Math.round(pedida).toLocaleString("es-ES")} mm ${pletinaDirectaR199?"recibidos":"asignados"}</button>`;
       else if(yaAplicada > 0) btnHtml += `<button class="btn-mini disabled" style="opacity:.75">Asignados ${Math.round(yaAplicada).toLocaleString("es-ES")} mm</button>`;
       else btnHtml += `<span style="opacity:0.2">-</span>`;
     }else if (diff > 0) {
@@ -7370,7 +7376,7 @@ function renderTabla() {
       btnHtml += `<span style="opacity:0.2">-</span>`;
     }
 
-    if (falta > 0 && !isChapaEscalonNoStock) {
+    if (falta > 0 && !isChapaEscalonNoStock && !pletinaDirectaR199 && !pletinaConjuntaR199) {
       if(isPletinaMm){
         const pSrc = (typeof window.LDH_pletinaSourceInfo === "function") ? window.LDH_pletinaSourceInfo(linea) : null;
         const pBuy = pletinaBuyInfo;
@@ -7476,9 +7482,9 @@ function renderTabla() {
         <div class="ldh-recibida-cell">
           <input type="number" value="${linea.shared_v10 && linea.shared_v10_mm>0 ? Math.round(recibida*6000) : recibida}" ${isPletinaMm || linea.shared_v10 && linea.shared_v10_mm>0 ? "readonly" : `oninput="updateQty(${index}, this)"`}>
           ${linea.shared_v10 && linea.shared_v10_mm>0 ? `<span class="link-pill ok">mm · ${isComplete?'Adjudicada':'Pendiente de recepción común'}</span>` : isPletinaMm
-            ? (pletinaDebeComprar
-                ? `<button type="button" class="btn-mini ldh-recibido-btn" onclick="LDH_marcarRecibidoCompleto(${index})" title="Registrar la recepción física de 1 barra completa y elegir si entra en la empresa del pedido o en STOCK COMÚN">Recibir 1 barra</button>`
-                : ``)
+            ? (pletinaConjuntaR199
+                ? `<span class="link-pill">Recepción desde compra conjunta</span>`
+                : pletinaDebeComprar ? `<button type="button" class="btn-mini ldh-recibido-btn" onclick="LDH_pletinaRecibirDirectaR199(${index},true)" title="Confirmar una barra física para el trabajo, sin modificar Stock">Recibir 1 barra · sin Stock</button><button type="button" class="btn-mini" onclick="LDH_pletinaRecibirDirectaR199(${index},false)">Confirmar mm</button>${pletinaDirectaR199?'':`<button type="button" class="btn-mini" onclick="LDH_marcarRecibidoCompleto(${index})" title="Registro de entrada en Stock según sus existencias y reservas">Recibir en Stock</button>`}` : ``)
             : `<button type="button" class="btn-mini ldh-recibido-btn${isComplete ? " disabled" : ""}" onclick="LDH_marcarRecibidoCompleto(${index})" ${isComplete ? "disabled" : ""} title="${isCabinaDeferredV122 ? "Registrar una entrada física de compra en Stock; no consume, el consumo será en Cabina" : "Completar automáticamente la cantidad recibida de esta fila"}">${isCabinaDeferredV122 ? "RECIBIR COMPRA" : "Recibido"}</button>`}
         </div>
       </td>
@@ -23862,7 +23868,7 @@ async function LDH_prepRepairCurrentHistoricalNegativesV99() {
     const repairs=[];
 
     lines.forEach((line,index)=>{
-      if (!LDH_prepV99IsBarLine(line)) return;
+      if (!LDH_prepV99IsBarLine(line)||LDH_pletinaRecibidaSinStockR199(line)) return;
       const requested=Math.max(0,LDH_prepV99Num(line?.qty_pedida ?? line?.pedida ?? line?.qty));
       const received=Math.max(0,LDH_prepV99Num(line?.qty_recibida ?? line?.recibida));
       const applied=Math.max(0,LDH_prepV99Num(line?.aplicado_qty ?? line?.aplicado));
@@ -25222,10 +25228,15 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
         }
         function isLocked(line, ref = currentRef()){
           if(!line) return false;
-          if(line._ldh_cleanup_tombstone_v62_at) return true;
           const registry = readRegistry();
           const group = registry[s(ref)] || {};
-          return keysFor(line).some(key => !!group[key]);
+          const stamps=[line._ldh_cleanup_tombstone_v62_at,...keysFor(line).map(key=>group[key])].filter(Boolean);
+          if(stamps.length && LDH_pletinaRecibidaSinStockR199(line)){
+            const cutoff=Math.max(...stamps.map(v=>Date.parse(String(v))||Infinity));
+            const newest=Math.max(0,...line.trace.filter(t=>t.source==='recepcion_pletina_sin_stock_r199'||t.source==='recepcion_compartida_sin_stock_v17').map(t=>Date.parse(t.at)||0));
+            if(newest>cutoff){clearLock(line,ref);return false;}
+          }
+          return stamps.length>0;
         }
         function setLock(line, ref = currentRef()){
           if(!line || !ref) return;
@@ -25277,7 +25288,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
            y cuya adjudicacion es posterior a Limpiar prueba. No crear Stock,
            no tocar reservas y no rehabilitar adjudicaciones canceladas. */
         function confirmPletinaCommonV30(line, ref){
-          if(!line || !ref || String(line.unit||line.unidad||'').trim().toLowerCase()!=='mm')return false;
+          if(!line || !ref || String(line.unit||line.unidad||'').trim().toLowerCase()!=='mm'||LDH_pletinaRecibidaSinStockR199(line))return false;
           const cloud=window.__LDH_PREP_STOCK_CLOUD_DB;
           if(!cloud || !Array.isArray(cloud.assignments))return false;
           const requested=n(line.qty_pedida);
@@ -27485,7 +27496,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   async function cleanupLegacyPletinaOrderV93(){
     const reference = referenceNow();
     if(!reference) return;
-    const lines = linesNow().filter(isPletinaMmLineV93);
+    const lines = linesNow().filter(l=>isPletinaMmLineV93(l)&&!LDH_pletinaRecibidaSinStockR199(l));
     if(!lines.length) return;
     const orderKey = norm(reference);
     if(legacyPletinaCleanupDoneV93.has(orderKey) || legacyPletinaCleanupRunningV93.has(orderKey)) return;
@@ -29290,7 +29301,7 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
     if(!pack) return false;
     let changed=false;
     lines.forEach((line,index)=>{
-      if(!isPletinaMmLine(line)) return;
+      if(!isPletinaMmLine(line)||LDH_pletinaRecibidaSinStockR199(line)) return;
       const src=sourceInfo(line);
       const barMm=Math.max(1,src.barMm||6000);
       const rows=pletinaReceiptAssignmentsV156(line,pack,barMm);
@@ -29389,6 +29400,11 @@ window.LDH_compoundActualStageV30=LDH_compoundActualStageV30;
   function purchaseInfo(line,neededOverride){
     const src=sourceInfo(line);
     const pack=(src.company&&src.company.pack)||(src.common&&src.common.pack)||stockPack();
+    const direct=LDH_pletinaRecibidaSinStockR199(line);
+    if(direct){
+      const need=neededOverride===undefined?Math.max(0,n(line.qty_pedida)-n(line.qty_recibida)):Math.max(0,n(neededOverride));
+      return {need,commonFree:0,commonOwnReservedMm:0,companyFreeMm:0,ownReservedMm:0,availableMm:0,deficitMm:need,barsToBuy:Math.ceil(need/src.barMm),barMm:src.barMm,common:src.common,company:src.company};
+    }
     const confirmedCloud=Math.min(Math.max(0,n(line&&line.qty_pedida)),pletinaReceiptAssignedMmV156(line,pack,src.barMm));
     const effectiveReceived=Math.max(Math.max(0,n(line&&line.qty_recibida)),confirmedCloud);
     const need=neededOverride===undefined?Math.max(0,n(line&&line.qty_pedida)-effectiveReceived):Math.max(0,n(neededOverride));
@@ -35631,7 +35647,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 #ldhGroupV10 textarea{background:#061528;color:#fff;border:1px solid #416783;border-radius:9px;padding:9px;width:100%;resize:vertical}
 @media(max-width:850px){#ldhGroupV10 .grp-row{min-width:720px}#ldhGroupV10{padding:9px}}
 </style>
-<script src="compra_conjunta_v16.js?v=20261121"></script>
+<script src="compra_conjunta_v16.js?v=20261222-r199"></script>
 <script id="LDH_GROUP_V10_NATIVE_BRIDGE">
 (function(){
 'use strict';
@@ -35773,46 +35789,20 @@ function ledgerAllocated(s,m){return Object.values(s.allocated[m.key]||{}).reduc
 /* V19: la pletina retirada de STOCK COMUN en una ficha individual ya esta
  * recibida alli. Contarla en el resumen, SIN volver a descontarla del stock,
  * SIN crear una segunda recepcion y SIN reescribir los registros originales. */
-function partCommonStockMmV19(g,plan,s,m,p){
- if(!m?.pletina)return 0;
- const part=plan.parts.find(x=>x.reference===p.ref);
- if(!part)return 0;
- const requested=portion(m,part.partId),assigned=num(s.allocated?.[m.key]?.[p.ref]);
- if(requested<=assigned+1e-8)return 0;
- // V26: preferir la recepción trazada y confirmada en nube, aunque
- // localStorage conserve una copia anterior con cero recibido.
- const rows=get('prep_recepcion_'+p.ref)||p.lines||[];
- const hit=findLine({...p,lines:Array.isArray(rows)?rows:[]},m);
- const line=hit?.l;
- const traced=line?(Array.isArray(line.trace)?line.trace:[])
-   .filter(x=>nn(x?.source)==='stock_comun')
-   .reduce((v,x)=>v+num(x.qty),0):0;
- let result=Math.max(0,Math.min(traced,requested-assigned,num(line?.qty_recibida)-assigned));
- const cloud=window.__LDH_PREP_STOCK_CLOUD_DB;
- if(cloud&&Array.isArray(cloud.assignments)){
-  const activeIds=new Set(cloud.assignments.filter(a=>
-   ['activa','active'].includes(nn(a?.status||a?.estado||'activa')) &&
-   t(a?.consumerRef||a?.ref||a?.jobRef)===p.ref &&
-   t(a?.materialId||a?.matId)===t(m.linked) &&
-   (nn(a?.source)==='preparacion_pedidos_stock_comun'||nn(a?.assignmentType)==='stock_comun_pletina_mm')
-  ).map(a=>t(a.id)));
-  for(const st of [sessionStorage,localStorage]){
-   let candidate=null;
-   try{candidate=JSON.parse(st.getItem('prep_recepcion_'+p.ref)||'null')}catch(_){}
-   if(!Array.isArray(candidate))continue;
-   const found=findLine({...p,lines:candidate},m);
-   if(!found)continue;
-   const l=found.l,matching=(Array.isArray(l.trace)?l.trace:[])
-    .filter(x=>nn(x?.source)==='stock_comun'&&activeIds.has(t(x?.assignmentId)));
-   const confirmed=matching.reduce((sum,x)=>sum+num(x.qty),0);
-   result=Math.max(result,Math.max(0,Math.min(confirmed,requested-assigned,num(l.qty_recibida)-assigned)));
-  }
+ function partCommonStockMmV19(g,plan,s,m,p){
+  if(!m?.pletina)return 0;
+  const part=plan.parts.find(x=>x.reference===p.ref);
+  if(!part)return 0;
+  const required=portion(m,part.partId),assigned=num(s.allocated?.[m.key]?.[p.ref]);
+  const rows=get('prep_recepcion_'+p.ref)||p.lines||[];
+  const line=findLine({...p,lines:Array.isArray(rows)?rows:[]},m)?.l;
+  if(!line)return 0;
+  return Math.max(0,Math.min(required-assigned,num(line.qty_recibida)-assigned));
  }
- return result;
-}
 function groupCommonStockMmV19(g,plan,s,m){return m?.pletina?g.parts.reduce((total,p)=>total+partCommonStockMmV19(g,plan,s,m,p),0):0}
 function groupReceivedV19(g,plan,s,m){
  const ledger=Math.max(0,ledgerReceived(s,m)+groupCommonStockMmV19(g,plan,s,m));
+  if(m.pletina)return Math.min(desired(m),ledger);
  // Las OT antiguas ya tenían recepciones en las fichas hijas antes de existir
  // la compra conjunta. Conciliar en la vista, NO volver a recibir ni adjudicar.
  let individual=0;
@@ -36392,7 +36382,7 @@ function allocationAvailabilityV28(plan,s,m,p){
   const compatible=linked&&t(m.linked)?linked===t(m.linked):same;
   return compatible&&!l.shared_v10;
  });
- const originalReceived=p.ref.startsWith('OT-260817-001-')?originals.reduce((sum,l)=>sum+Math.max(0,num(l.qty_recibida)),0):0;
+  const originalReceived=m.pletina?partCommonStockMmV19(null,plan,s,m,p):p.ref.startsWith('OT-260817-001-')?originals.reduce((sum,l)=>sum+Math.max(0,num(l.qty_recibida)),0):0;
  const already=Math.min(required,joint+originalReceived);
  const missing=Math.max(0,required-already);
  const free=Math.max(0,ledgerReceived(s,m)-ledgerAllocated(s,m));
@@ -36406,7 +36396,7 @@ function renderMother(gid){const g=findGroups().find(x=>x.gid===gid);if(!g)retur
  const commonAvailability=commonStockAvailabilityV27(g,plan,s,m);
  const insufficient=!!(commonAvailability?.insufficient&&left>1e-7);
  const shortageHint=insufficient?`<small class="grp-stock-hint">${esc(commonAvailability.reason||('Disponibles '+fmt(commonAvailability.free)+' mm; necesarios '+fmt(left)+' mm. No se puede adjudicar.'))}</small>`:'';
- const originText=m.pletina?`<small style="display:block;color:#a7f3d0">Stock común: ${fmt(groupCommonStockMmV19(g,plan,s,m))} mm · Compra conjunta: ${fmt(ledgerReceived(s,m))} mm</small>`:'';
+ const originText=m.pletina?`<small style="display:block;color:#a7f3d0">Recepción individual: ${fmt(groupCommonStockMmV19(g,plan,s,m))} mm · Compra conjunta: ${fmt(ledgerReceived(s,m))} mm</small>`:'';
  const wasteText=waste?(waste.scrap?`<small class="grp-merma-v13">Merma incluida: ${fmt(waste.scrap)} mm · no se devuelve a Stock como retal</small>`:`<small class="grp-merma-v13">Sin retales recuperables</small>`):'';
  return `<div class="grp-row ${cls}"><div><b>${esc(m.name)}</b><small style="display:block">${esc(unit(m))} · ${esc(m.ironType||'')} ${m.estimated?'· barras teóricas':''}${groupCommonStockMmV19(g,plan,s,m)>0?' · desde Stock común':''}</small>${originText}${wasteText}</div><span>${fmt(needed)}</span><span>${fmt(rec)}</span><span>${fmt(left)}</span><div class="grp-actions"><input type="number" min="0" step="${isBar(m)?1:'any'}" value="${Number(left.toPrecision(12))}" data-qty="${esc(encodeURIComponent(m.key))}" ${problem?'disabled':''}><button data-receive-v10="${esc(encodeURIComponent(m.key))}" ${problem||left<=0||(!window.LDH_COMP_NO_STOCK_V17&&m.pletina)?'disabled':''}>${m.pletina?'Recibir compra':'Recibir'}</button>${m.pletina?`<button type="button" data-common-v21="${esc(encodeURIComponent(m.key))}" class="${insufficient?'grp-stock-shortage':''}" title="${insufficient?'No hay suficiente Stock común para adjudicar todo el pendiente':'Adjudicar desde Stock común'}" ${problem||left<=0?'disabled':''}>${insufficient?'Stock insuficiente':'Stock común'}</button>${shortageHint}`:''}</div></div>`}).join('');
  const groupRefs=g.parts.map(p=>{const part=plan.parts.find(x=>x.reference===p.ref),need=plan.materials.filter(m=>part&&portion(m,part.partId)>0);
