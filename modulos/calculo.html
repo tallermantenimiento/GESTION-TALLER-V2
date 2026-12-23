@@ -336,7 +336,13 @@ window.LDHFabricationMetricsV1=(()=>{
    if(entries.length>250||entries.some(([name,n])=>!name||name.length>250||['__proto__','constructor','prototype'].includes(name)||!integer(n)||n<1)||entries.reduce((sum,[,n])=>sum+n,0)>p.pieces)return null;
    prefab={pieces:p.pieces,bodies:p.bodies,linkedUnits:Object.fromEntries(entries)};
   }
-  return {...(prefab?{prefabricatedV1:prefab}:{}),version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
+  let encounterTypes;
+  if(Object.hasOwn(m,'encounterTypesV1')){
+   const e=m.encounterTypesV1;
+   if(!e||e.version!==1||!['welded','bolted','unjoined'].every(k=>integer(e[k]))||e.welded+e.bolted+e.unjoined!==j.contactPairs+(j.fusedCandidates||0))return null;
+   encounterTypes={version:1,welded:e.welded,bolted:e.bolted,unjoined:e.unjoined};
+  }
+  return {...(encounterTypes?{encounterTypesV1:encounterTypes}:{}),...(prefab?{prefabricatedV1:prefab}:{}),version:1,status:m.status,independentPiecesCount:m.independentPiecesCount,cutPiecesCount:m.cutPiecesCount,verifiedCutEnds:m.verifiedCutEnds,squareEnds:m.squareEnds,angledEnds:m.angledEnds,jointsSummaryV1:{contactPairs:j.contactPairs,fusedCandidates:j.fusedCandidates,unresolvedPairs:j.unresolvedPairs,testedPairs:j.testedPairs}};
  };
  const bind=(m,r)=>{const v=validate(m);const count=Object.values(r?.cutsV1||{}).reduce((n,a)=>n+(Array.isArray(a)?a.reduce((s,x)=>s+Number(x?.qty||0),0):0),0);if(!v||v.cutPiecesCount!==count)return null;
   if(v.prefabricatedV1){
@@ -383,7 +389,7 @@ window.LDHFabricationEstimateV1=(()=>{
   return Math.max(cut,sequential-saving);
  }
  function estimate(parts,rows,opts={}){
-  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
+  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,bolted:0,unjoined:0,classifiedParts:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
   let validParts=0;
   const prepFactor=num(opts.preparationFactor)||num(opts.factor)||1,assemblyFactor=num(opts.assemblyFactor)||num(opts.factor)||1;
   const cutFactor=num(opts.cutFactor)||prepFactor;
@@ -461,19 +467,21 @@ window.LDHFabricationEstimateV1=(()=>{
    const handling=(linePieces?linePieces+other:Math.max(ordinaryBodies,other))+prefabPieces;
    if(!handling)continue;validParts++;c.pieces+=predicted;c.accessories+=other;
    const j=m?.jointsSummaryV1;
-   let joints=0;
+   let joints=0,bolted=0;
    if(m&&j){
     c.fusionParts++;c.fusionBodies+=bodyCount;
     const contacts=j.contactPairs*q,candidates=(j.fusedCandidates||0)*q;
     c.contactPairs+=contacts;c.fusedCandidates+=candidates;c.unresolvedPairs+=j.unresolvedPairs*q;
-    joints=contacts+candidates;
+    const detected=contacts+candidates,types=m.encounterTypesV1;
+    joints=types?types.welded*q:detected;
+    if(types){bolted=types.bolted*q;c.bolted+=bolted;c.unjoined+=types.unjoined*q;c.classifiedParts++;}
     const incomplete=m.status!=='estimated'||j.fusedCandidates===null||j.unresolvedPairs>0;
     if(incomplete)c.incompleteFusion++;
-    if(incomplete||(!joints&&predicted>q))c.unknown++;
+    if(incomplete||(!detected&&predicted>q))c.unknown++;
     // Use Fusion's measured contacts/candidates as received, never inflate them
     // to pieces minus one. For no evidence only, retain an explicitly separate
     // time approximation if a multi-piece structure may require assembly.
-    if(!prefab&&!joints&&predicted>q){const rough=Math.max(0,predicted-q);c.approxJoints+=rough;joints=rough;}
+    if(!prefab&&!detected&&predicted>q){const rough=Math.max(0,predicted-q);c.approxJoints+=rough;joints=rough;}
    }else{
     c.missingFusion++;c.unknown++;const reason=compatible?api.diagnose(r):'variables de geometría no proporcionales';c.metricIssues[reason]=(c.metricIssues[reason]||0)+1;
     // Legacy recipes: approximate from structural pieces, not accessory units.
@@ -491,7 +499,7 @@ window.LDHFabricationEstimateV1=(()=>{
     if(size&&quantity){sectionSum+=size*quantity;sectionQty+=quantity;}
    }
    const sizeFactor=sectionQty?Math.max(.65,Math.min(2.5,Math.sqrt(sectionSum/sectionQty/40))):1;
-   const work=handling*1.6*handlingSeries+joints*7.5*sizeFactor;
+   const work=handling*1.6*handlingSeries+joints*7.5*sizeFactor+bolted*2.5;
    weightedAssembly+=work*f.assemblyFactor;
    cutWeight+=linePieces;weightedCut+=linePieces*f.cutFactor;
    weightedPlate+=(c.plates-plateBefore)*f.preparationFactor;
@@ -749,6 +757,7 @@ window.LDHFabricationEstimateV1=(()=>{
     c.estimatedPieces?fmt(c.estimatedPieces)+' piezas estimadas por longitud':'',
     c.accessories?fmt(c.accessories)+' unidades de receta aparte (sin asignarles soldaduras automáticamente)':'',
     c.fusionParts?'Fusion: '+fmt(c.fusionBodies)+' cuerpos sólidos visibles · '+fmt(c.contactPairs)+' contactos detectados · '+fmt(c.fusedCandidates)+' candidatos de unión dentro de cuerpos':'',
+    c.classifiedParts?fmt(c.joints)+' uniones soldadas (incluidas las aproximadas) · '+fmt(c.bolted)+' atornilladas · '+fmt(c.unjoined)+' sin unión · montaje atornillado estimado 2,5 min/encuentro, sin taladros adicionales automáticos':'',
     c.unresolvedPairs?fmt(c.unresolvedPairs)+' pares pendientes de comprobar':'',
     c.approxJoints?fmt(c.approxJoints)+' uniones aproximadas solo para estimar tiempo, sin evidencia geométrica suficiente':'',
     c.incompleteFusion?'Análisis de contactos Fusion incompleto; posibles uniones no detectadas':'',
