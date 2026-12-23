@@ -2228,15 +2228,16 @@ window.LDHFabricationEstimateV1=(()=>{
  // Read-only saw-event accounting for all three printed plans.
  // Ordinary (non-shared) pieces need a real entry trim whenever either
  // the specified entry or the previous cut leaves an angled stock end.
- function scheduleCuts(rows){
+ function scheduleCuts(rows,geometryOf){
    const cuts=[],tailByBar=new Map(),square={slopeY:0,slopeZ:0,angleDeg:90};
-   let extraCuts=0,sharedCuts=0,rotations=0,angled=0,angles=0,unknown=0,previousAngle=null;
+   let extraCuts=0,sharedCuts=0,rotations=0,angled=0,angles=0,unknown=0,previousAngle=null,firstAngle=null,events=0;
    const verified=e=>!!e&&finite(e.slopeY)&&finite(e.slopeZ)&&finite(e.angleDeg);
    const isAngled=e=>verified(e)&&Math.abs(e.angleDeg-90)>.1;
    const angleKey=e=>JSON.stringify([Number(e.slopeY.toFixed(3))||0,Number(e.slopeZ.toFixed(3))||0]);
    const saw=e=>{
-     if(!verified(e)){previousAngle=null;return;}
-     const setting=angleKey(e);
+     const setting=verified(e)?angleKey(e):null;
+     if(events++===0)firstAngle=setting;
+     if(setting===null){previousAngle=null;return;}
      if(previousAngle!==null&&setting!==previousAngle)angles++;
      previousAngle=setting;
      if(isAngled(e))angled++;
@@ -2246,7 +2247,7 @@ window.LDHFabricationEstimateV1=(()=>{
      let tail=r.origin?(tailByBar.get(bar)||null):square;
      if(r.layout)sharedCuts+=r.layout.shared;
      for(const [i,c] of r.cuts.entries()){
-       const segment=r.layout?.segments[i],p=segment?.pose,g=c.geometry||segment?.geometry;
+       const segment=r.layout?.segments[i],p=segment?.pose,g=c.geometry||segment?.geometry||geometryOf?.(c);
        const normal=e=>endOK(e)?(straightEnd(e,g)?square:e):null;
        const entry=p?.a||normal(g?.endA),exit=p?.b||normal(g?.endB);
        if(!entry||!exit)unknown++;
@@ -2260,7 +2261,7 @@ window.LDHFabricationEstimateV1=(()=>{
      }
      if(bar!=null)tailByBar.set(bar,tail);
    }
-   return {cuts,extraCuts,sharedCuts,rotations,angled,angles,unknown};
+   return {cuts,extraCuts,sharedCuts,rotations,angled,angles,unknown,firstAngle,lastAngle:previousAngle};
  }
  function estimateSchedule(row){
    const m=prepare([row],[])[0],w=compactWorkshop(m);
@@ -2268,7 +2269,67 @@ window.LDHFabricationEstimateV1=(()=>{
  }
  // Use the same cutting-time coefficients as the fabrication estimator.
  // Patterns are only a final tie-breaker, not the optimization target.
+ // Score the actual executable saw events, including entry trims, shared
+ // cuts, angular settings and both types of orientation. Uses the same
+ // schedule as the estimator and does not infer a joint from length alone.
  function seriesExecution(buckets,identity,geometryOf){
+   const id=identity||patternKey,gof=geometryOf||(c=>c.geometry),length=c=>nominalLength(c.mm);
+   const costs=(ops,angled,bars,stops,angles,rotations)=>ops*.85+angled*.65+bars*1.25+stops*.9+angles*.75+rotations*.75;
+   const stopCount=cs=>{
+     let last=null,n=0;for(const c of cs){const l=length(c);if(last===null)last=l;else if(Math.abs(last-l)>.050000001){n++;last=l;}}return n;
+   };
+   const rows=bs=>bs.map((b,i)=>({cuts:b.cuts,layout:b.layoutV1,count:1,indices:[i]}));
+   const signature=b=>JSON.stringify([b.cuts.map(id),b.layoutV1?.segments.map(s=>[s.start,s.pose,s.sharedBefore])||null]);
+   const score=bs=>{
+     const x=scheduleCuts(rows(bs),gof),stops=stopCount(x.cuts);
+     return [Math.round(costs(x.cuts.length+x.extraCuts,x.angled,bs.length,stops,x.angles,x.rotations)*1000000)/1000000,stops,bs.length,x.angles,x.rotations,new Set(bs.map(signature)).size];
+   };
+   const variant=(b,cs)=>{
+     const x=scheduleCuts([{cuts:cs,layout:b.layoutV1,count:1,indices:[0]}],gof);
+     return {cs,entry:length(cs[0]),exit:length(cs.at(-1)),a:x.firstAngle,z:x.lastAngle,
+       cost:costs(cs.length+x.extraCuts,x.angled,0,stopCount(cs),x.angles,x.rotations)};
+   };
+   const make=b=>{
+     if(b.layoutV1)return {b,variants:[variant(b,b.cuts)]};
+     const cs=b.cuts.slice().sort((a,b)=>length(b)-length(a)||id(a).localeCompare(id(b)));
+     const groups=new Map();for(const c of cs){const l=length(c);if(!groups.has(l))groups.set(l,[]);groups.get(l).push(c);}
+     const gs=[...groups.values()],variants=[variant(b,cs)];
+     if(gs.length>1)variants.push(variant(b,gs.slice().reverse().flat()));
+     // Equal lengths with different end geometry can also be made in
+     // reverse order, without changing the piece orientation.
+     if(cs.length>1&&cs.some(c=>id(c)!==id(cs[0])))variants.push(variant(b,cs.slice().reverse()));
+     return {b,groups:gs,variants};
+   };
+   const queue=buckets.map(make),ordered=[];
+   const entries=item=>item.groups?item.groups.map(g=>length(g[0])):[item.variants[0].entry];
+   const available=new Map();for(const item of queue)for(const l of entries(item))available.set(l,(available.get(l)||0)+1);
+   let last=null,angle=null;
+   while(queue.length){
+     let winner=null;
+     for(let i=0;i<Math.min(queue.length,300);i++){
+       const item=queue[i],variants=item.variants;
+       const baseline=Math.min(...variants.map(v=>v.cost));
+       for(const v of variants){
+         const matching=(available.get(v.exit)||0)>(entries(item).includes(v.exit)?1:0);
+         // Compare additional real work above the cheapest way to cut
+         // this bar, plus the adjustments on entering the bar.
+         const rank=v.cost-baseline+(last!==null&&Math.abs(last-v.entry)>.050000001?.9:0)+(angle!==null&&v.a!==null&&angle!==v.a?.75:0)+(queue.length>1&&!matching?.3:0);
+         if(!winner||rank<winner.rank-1e-8)winner={i,v,rank};
+       }
+       if(winner?.rank<=1e-8)break;
+     }
+     const item=queue.splice(winner.i,1)[0],v=winner.v;
+     for(const l of entries(item))available.set(l,(available.get(l)||0)-1);
+     ordered.push({...item.b,cuts:v.cs,cutOrder:'series'});
+     last=v.exit;angle=v.z;
+   }
+   const original=buckets.map(b=>({...b,cutOrder:'series'}));
+   const a=score(ordered),b=score(original);
+   const better=(x,y)=>{for(let i=0;i<x.length;i++){if(x[i]!==y[i])return x[i]<y[i];}return false;};
+   return better(b,a)?{buckets:original,metric:b}:{buckets:ordered,metric:a};
+ }
+
+ function legacySeriesOrder(buckets,identity,geometryOf){
    const id=identity||patternKey,gof=geometryOf||(c=>c.geometry);
    const length=c=>nominalLength(c.mm);
    const make=b=>{
@@ -2318,7 +2379,17 @@ window.LDHFabricationEstimateV1=(()=>{
    const minutes=operations*.85+angled*.65+ordered.length*1.25+stops*.9+angles*.75+rotations*.75;
    return {buckets:ordered,metric:[Math.round(minutes*1000000)/1000000,stops,ordered.length,angles,rotations,patterns.size]};
  }
- window.LDHCutViewR1={annotate,mount,improveDescendingPlan,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule,seriesExecution};
+ // Offer Serie the exact whole-bar execution already shown by Ahorro.
+ // Preserve each bar's own traceability, even when its visual pattern repeats.
+ function materialExecutionForSeries(plan){
+   const m=prepare([{buckets:plan.buckets}],[])[0],w=compactWorkshop(m);
+   const order=(a,b)=>b.mm-a.mm||patternKey(a).localeCompare(patternKey(b));
+   return w.stock.flatMap(row=>row.indices.map(i=>{
+     const b=plan.buckets[i-1];
+     return {...b,cuts:b.layoutV1?b.cuts:b.cuts.slice().sort(order),cutOrder:'series'};
+   }));
+ }
+ window.LDHCutViewR1={annotate,mount,legacySeriesOrder,materialExecutionForSeries,improveDescendingPlan,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule,seriesExecution};
 })();
 </script>
 
@@ -2416,13 +2487,35 @@ window.LDHFabricationEstimateV1=(()=>{
       const identify=identity||window.LDHCutViewR1?.patternKey;
       const material=reduceBarCount(cuts,barMm,kerf,repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length),identify);
       const physical=window.LDHCutViewR1?.improveMaterialPlan?.(cuts,material,barMm,kerf,identify,geometryOf)||material;
-      let series=null;
+      let series=null,enhancedDescending=null;
       try{
         const limit=seriesBarLimit(physical.buckets.length);
         const improved=seriesPlan(cuts,barMm,kerf,material,identify,geometryOf,limit);
         const normal=repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,limit,geometryOf);
-        const candidates=[physical,normal].filter(p=>p.buckets.length<=limit);
-        const ranked=candidates.map(p=>({p,...window.LDHCutViewR1.seriesExecution(p.buckets,identify,geometryOf)}));
+        const view=window.LDHCutViewR1;
+        const candidates=[physical,normal,improved,material,base];
+        // Optimize already-repeated patterns as physical bars. They remain
+        // full-bar executions (no intermediate retal reloads in Serie).
+        if(cuts.length<=1400)try{
+          const staged=view.improveDescendingPlan(cuts,normal,barMm,kerf,identify,geometryOf);
+          candidates.push(staged);
+          if(normal.buckets!==material.buckets)candidates.push(view.improveMaterialPlan(cuts,normal,barMm,kerf,identify,geometryOf));
+          if(descending&&!descending.rejected.length){
+            enhancedDescending=view.improveDescendingPlan(cuts,descending,barMm,kerf,identify,geometryOf);
+            candidates.push(enhancedDescending);
+          }
+        }catch(e){console.warn('[LDH ingletes Serie: conservar candidatos verificados]',e);}
+        const demand=new Map();for(const c of cuts)demand.set(c,(demand.get(c)||0)+1);
+        const verified=p=>{
+          if(p.rejected.length||!p.buckets.length||p.buckets.length>limit)return false;
+          const left=new Map(demand);
+          for(const b of p.buckets){if(!view.validStockLayout(b,barMm,kerf))return false;for(const c of b.cuts)left.set(c,(left.get(c)||0)-1);}
+          return [...left.values()].every(n=>n===0);
+        };
+        const ranked=candidates.filter(verified).flatMap(p=>[
+          {p,...view.seriesExecution(p.buckets,identify,geometryOf)},
+          {p,...view.seriesExecution(view.legacySeriesOrder(p.buckets,identify,geometryOf).buckets,identify,geometryOf)}
+        ]);
         ranked.sort((a,b)=>metricCompare(a.metric,b.metric));
         const best=ranked[0];series={...best.p,buckets:best.buckets};
       }catch(e){if(mode==='series')throw e;console.warn('[LDH alternativa serie]',e);}
@@ -2444,7 +2537,7 @@ window.LDHFabricationEstimateV1=(()=>{
       // Keep the existing Ahorro/Serie ranking. Adopt the enhanced descending
       // allocation for Ahorro only if it proves fewer purchased bars.
       if(descending)try{
-        const improved=window.LDHCutViewR1.improveDescendingPlan(cuts,descending,barMm,kerf,identify,geometryOf);
+        const improved=enhancedDescending||window.LDHCutViewR1.improveDescendingPlan(cuts,descending,barMm,kerf,identify,geometryOf);
         if(valid(improved)){
           descending=improved;
           if(descending.buckets.length<saving.buckets.length){
@@ -2453,6 +2546,19 @@ window.LDHFabricationEstimateV1=(()=>{
           }
         }
       }catch(e){console.warn('[LDH ingletes por longitud: plan ordinario conservado]',e);}
+      // A better material alternative can lower the permitted bar count.
+      // Compare a full-bar schedule of that allocation, without imposing
+      // the descending retal stages, and respect the final allowance.
+      if(series){
+        const limit=seriesBarLimit(saving.buckets.length);
+        const view=window.LDHCutViewR1;
+        const ref=barMm===6000&&kerf===2?view.materialExecutionForSeries(saving):saving.buckets;
+        const alternative=view.seriesExecution(ref,identify,geometryOf);
+        const current=view.seriesExecution(series.buckets,identify,geometryOf);
+        if(series.buckets.length>limit||metricCompare(alternative.metric,current.metric)<0){
+          series={...saving,buckets:alternative.buckets};
+        }else series={...series,buckets:current.buckets};
+      }
       const plans={material:saving,series,descending};
       comparedPlans.set(cuts,{plans});
       return plans[mode]||saving;
