@@ -389,13 +389,13 @@ window.LDHFabricationEstimateV1=(()=>{
   return Math.max(cut,sequential-saving);
  }
  function estimate(parts,rows,opts={}){
-  const c={pieces:0,joints:0,cuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,bolted:0,unjoined:0,classifiedParts:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
+  const c={pieces:0,joints:0,cuts:0,sharedCuts:0,angled:0,bars:0,stops:0,angles:0,unknown:0,setups:0,retals:0,exactPieces:0,estimatedPieces:0,accessories:0,fusionBodies:0,fusionParts:0,missingFusion:0,incompleteFusion:0,contactPairs:0,fusedCandidates:0,unresolvedPairs:0,bolted:0,unjoined:0,classifiedParts:0,approxJoints:0,prefabs:0,prefabBodies:0,plates:0,estimatedPlates:0,plateCuts:0,holes:0,metricIssues:{}};
   let validParts=0;
   const prepFactor=num(opts.preparationFactor)||num(opts.factor)||1,assemblyFactor=num(opts.assemblyFactor)||num(opts.factor)||1;
   const cutFactor=num(opts.cutFactor)||prepFactor;
   const general={cutFactor,preparationFactor:prepFactor,assemblyFactor};
   const factorFor=item=>opts.fixed?.[item.calibrationKey]||general;
-  let weightedCut=0,cutWeight=0,weightedPlate=0,weightedSetup=0,weightedAssembly=0;
+  let weightedCut=0,cutWeight=0,weightedPlate=0,weightedSetup=0,weightedAssembly=0,plannedPieces=0;
   // Planned bars are counted exactly once, across matching materials and finishes.
   for(const row of rows||[]){
    const bs=row.buckets||[];if(!bs.length)continue;
@@ -405,8 +405,9 @@ window.LDHFabricationEstimateV1=(()=>{
    let schedule=null;
    try{schedule=window.LDHCutViewR1?.estimateSchedule?.(row);}catch(_){}
    c.retals+=schedule?schedule.retals:descending?bs.reduce((n,b)=>n+Math.max(0,new Set((b.cuts||[]).map(c=>c.mm)).size-1),0):0;
+   c.cuts+=schedule?.extraCuts||0;c.sharedCuts+=schedule?.sharedCuts||0;
    for(const cut of schedule?schedule.cuts:bs.flatMap(b=>b.cuts||[])){
-    c.cuts++;const l=window.LDHCutViewR1?.stopLength?.(cut)||cut.mm;lengths.add(l);
+    plannedPieces++;c.cuts++;const l=window.LDHCutViewR1?.stopLength?.(cut)||cut.mm;lengths.add(l);
     if(last===null)last=l;
     else if((schedule||!descending)&&Math.abs(last-l)>.050000001){c.stops++;last=l;}
     if(cut.geometry?.endA&&cut.geometry?.endB){
@@ -518,7 +519,7 @@ window.LDHFabricationEstimateV1=(()=>{
    }
   }
   if(!validParts)return null;
-  const fallbackCuts=Math.max(0,expectedCuts-c.cuts);
+  const fallbackCuts=Math.max(0,expectedCuts-plannedPieces);
   if(fallbackCuts){c.cuts+=fallbackCuts;c.bars+=Math.max(1,Math.ceil(missingMm/6000));c.stops+=Math.ceil(fallbackCuts*.5);c.unknown++;}
   // Pletinas are kept in real millimeters by the materials module, not packed in bar rows.
   // Their cut is still exclusive to the one saw; do not invent bar purchases.
@@ -750,7 +751,7 @@ window.LDHFabricationEstimateV1=(()=>{
    const exportBar=document.createElement('div');times.append(exportBar);window.LDHMaterialListsR1?.reportActions(exportBar,()=>report,'tiempos_fabricacion');results.append(times);
    if(e.overlapHours>0){const overlap=document.createElement('p');overlap.textContent='Solapamiento estimado de corte, preparación y montaje: '+hours(e.overlapHours)+' de reducción de plazo (disponibilidad progresiva de piezas).';results.append(overlap);}else if(settings.workers>1){const overlap=document.createElement('p');overlap.className='muted';overlap.textContent='Sin solapamiento aplicado: '+(e.release>=1?'sin varias piezas de corte disponibles progresivamente.':'no hay trabajo posterior aprovechable durante el corte.');results.append(overlap);}
    const metrics=document.createElement('p');const c=e.counts;
-   metrics.textContent=[['piezas del despiece',c.pieces],['cortes',c.cuts],['barras estimadas',c.bars],['ajustes iniciales de tope',c.setups],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
+   metrics.textContent=[['piezas del despiece',c.pieces],['operaciones de sierra',c.cuts],['ingletes compartidos',c.sharedCuts],['barras estimadas',c.bars],['ajustes iniciales de tope',c.setups],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
    const evidence=document.createElement('p');evidence.textContent=[
     c.exactPieces?fmt(c.exactPieces)+' piezas con despiece exacto':'',
     c.prefabs?fmt(c.prefabs)+' prefabricados ('+fmt(c.prefabBodies)+' cuerpos) · sin corte, taladro ni soldadura interna; se tienen en cuenta sus contactos exteriores':'',
@@ -941,6 +942,273 @@ window.LDHFabricationEstimateV1=(()=>{
      return {...c,mm:nominal>0?nominal:c.mm,originalMm:c.mm,geometry:entry.g,source:String(concept.name||'')};
    });
  }
+ // R210: physical envelope planning for verified, single-plane mitres.
+ // Geometry is preserved on the cut. Only proper rotations of the stock
+ // section are allowed. A shared cut is a parallel plane displaced by
+ // the thickness of the blade, measured perpendicular to that plane.
+ function stockPoses(c,g){
+   if(!g||!['rect','round'].includes(g.section)||!finite(g.widthMm)||!finite(g.heightMm)||g.widthMm<=0||g.heightMm<=0||!endOK(g.endA)||!endOK(g.endB)||g.endA.offsetMm>=0||g.endB.offsetMm<=0||!finite(g.mm)||Math.abs(g.mm-c.mm)>.011)return [];
+   // Compound mitres are not inferred from the 2D shop diagram.
+   if([g.endA,g.endB].some(e=>Math.abs(e.slopeY)>1e-7&&Math.abs(e.slopeZ)>1e-7))return [];
+   if(g.section==='round'&&Math.abs(g.widthMm-g.heightMm)>.001)return [];
+   const ext=(e,w,h)=>g.section==='round'?Math.hypot(e.slopeY,e.slopeZ)*w/2:(Math.abs(e.slopeY)*w+Math.abs(e.slopeZ)*h)/2;
+   const len=g.endB.offsetMm-g.endA.offsetMm+ext(g.endA,g.widthMm,g.heightMm)+ext(g.endB,g.widthMm,g.heightMm);
+   if(!finite(len)||len<=0||Math.abs(len-g.mm)>.035||Math.abs(len-c.mm)>.035)return [];
+   const delta={slopeY:g.endB.slopeY-g.endA.slopeY,slopeZ:g.endB.slopeZ-g.endA.slopeZ};
+   if(g.endB.offsetMm-g.endA.offsetMm-ext(delta,g.widthMm,g.heightMm)<=1e-6)return [];
+   const out=[],seen=new Set();
+   for(const reverse of [false,true])for(const roll of [0,90,180,270]){
+     // Reverse with a proper 180° rotation about Y, then roll about X.
+     // x'=-x, y'=y, z'=-z; slopes transform to (-sy,+sz).
+     const rot=e=>{
+       let y=reverse?-e.slopeY:e.slopeY,z=e.slopeZ;
+       if(roll===90)[y,z]=[-z,y];
+       if(roll===180)[y,z]=[-y,-z];
+       if(roll===270)[y,z]=[z,-y];
+       return {slopeY:y||0,slopeZ:z||0,angleDeg:e.angleDeg};
+     };
+     const w=roll%180?g.heightMm:g.widthMm,h=roll%180?g.widthMm:g.heightMm;
+     // Canonical stock frame: Y is the wider side. For a square/round all
+     // quarter turns are permitted; for a rectangle the swap is explicit.
+     if(w<h-1e-6)continue;
+     const a=rot(reverse?g.endB:g.endA),b=rot(reverse?g.endA:g.endB);
+     const state={a,b,w,h,section:g.section,len,ea:ext(a,w,h),eb:ext(b,w,h),reverse,roll};
+     const key=JSON.stringify([a.slopeY,a.slopeZ,b.slopeY,b.slopeZ]);
+     if(!seen.has(key)){seen.add(key);out.push(state);}
+   }
+   return out;
+ }
+ const planeKerf=(e,k)=>k*Math.hypot(1,e.slopeY,e.slopeZ);
+ const tilted=e=>Math.hypot(e.slopeY,e.slopeZ)>1e-7;
+ function samePlane(a,b){
+   return !!a&&!!b&&a.section===b.section&&Math.abs(a.w-b.w)<1e-6&&Math.abs(a.h-b.h)<1e-6&&Math.abs(a.b.slopeY-b.a.slopeY)<1e-8&&Math.abs(a.b.slopeZ-b.a.slopeZ)<1e-8;
+ }
+ function sharedPlane(a,b){return samePlane(a,b)&&tilted(a.b);}
+ function physicalStockLayout(cuts,states,joins,kerf=2){
+   if(!cuts.length||states.length!==cuts.length||joins.length!==cuts.length||joins[0])return null;
+   let used=0,shared=0,operations=0,previous=null;
+   const segments=[];
+   for(let i=0;i<cuts.length;i++){
+     const c=cuts[i],p=states[i],join=!!joins[i];
+     if(!p||!finite(c.mm)||c.mm<=0||Math.abs(p.len-c.mm)>.035||!finite(p.ea)||!finite(p.eb))return null;
+     // With a separate cut, start at a complete square envelope beyond
+     // the previous blade. With a shared cut, align BOTH cap planes.
+     if(join&&(!previous||!sharedPlane(previous.pose,p)))return null;
+     const start=join?previous.start+previous.pose.len-previous.pose.eb-p.ea+planeKerf(previous.pose.b,kerf):used;
+     if(!finite(start)||start< -1e-7)return null;
+     if(join)shared++;
+     const tailKerf=planeKerf(p.b,kerf);
+     // A new angled entry (or a square entry following a mitre) is a real
+     // trim operation. Do not count it as a fictitious material saving.
+     const trim=i===0?tilted(p.a):!join&&(tilted(p.a)||tilted(previous.pose.b));
+     operations+=1+(trim?1:0);
+     const segment={start,pose:p,sharedBefore:join,tailKerf,trim:!!trim};
+     segments.push(segment);previous=segment;used=start+p.len+tailKerf;
+   }
+   return {v:1,segments,shared,operations,used};
+ }
+ function validStockLayout(b,cap=6000,kerf=2){
+   if(!b||!finite(b.used)||b.used<0||b.used>cap+1e-7||!Array.isArray(b.cuts)||!b.cuts.length)return false;
+   if(!b.layoutV1)return Math.abs(b.cuts.reduce((s,c)=>s+Number(c.mm)+kerf,0)-b.used)<1e-5;
+   const l=b.layoutV1;
+   if(l.v!==1||!Array.isArray(l.segments)||l.segments.length!==b.cuts.length||!Number.isSafeInteger(l.shared)||l.shared<1)return false;
+   const states=[];
+   for(const [i,s] of l.segments.entries()){
+     const c=b.cuts[i],g=c.geometry||s.geometry;
+     // Retained source geometry also allows the serialized compound-order
+     // summary to independently validate the layout before quoting retals.
+     const p=stockPoses(c,g).find(v=>v.reverse===s.pose?.reverse&&v.roll===s.pose?.roll);
+     if(!p||JSON.stringify(p)!==JSON.stringify(s.pose))return false;
+     states.push(p);
+   }
+   const r=physicalStockLayout(b.cuts,states,l.segments.map(s=>s.sharedBefore),kerf);
+   return !!r&&r.shared===l.shared&&r.operations===l.operations&&Math.abs(r.used-b.used)<1e-5&&Math.abs(r.used-l.used)<1e-5&&r.segments.every((s,i)=>Math.abs(s.start-l.segments[i].start)<1e-5&&Math.abs(s.tailKerf-l.segments[i].tailKerf)<1e-5&&s.trim===l.segments[i].trim);
+ }
+ // Concentrate the same demand into fuller bars, retaining all pieces.
+ // Works with either ordinary cut lengths or indivisible mitre chains.
+ function concentrateBins(bins,cap,size){
+   if(bins.length<2||bins.length>180)return bins;
+   let budget=80000;
+   for(let pass=0;pass<16&&budget>0;pass++){
+     let changed=false;
+     const ordered=bins.slice().sort((a,b)=>b.used-a.used);
+     // Fill packed bars using pieces from bars with more remaining stock.
+     // Never increase stock or move a piece to a less full bar.
+     for(let i=0;i<ordered.length&&budget>0;i++){
+       const dest=ordered[i];
+       for(let j=ordered.length-1;j>i&&budget>0;j--){
+         const src=ordered[j];if(dest.used+1e-7<src.used)continue;
+         let best=-1,amount=0;
+         for(let k=0;k<src.items.length&&budget-->0;k++){
+           const v=size(src.items[k]);
+           if(v>amount&&dest.used+v<=cap+1e-8){best=k;amount=v;}
+         }
+         if(best>=0){dest.items.push(src.items.splice(best,1)[0]);dest.used+=amount;src.used-=amount;changed=true;}
+       }
+     }
+     // One-for-one swaps can release space without changing demand.
+     if(!changed){
+       for(let i=0;i<ordered.length&&!changed&&budget>0;i++)for(let j=i+1;j<ordered.length&&!changed&&budget>0;j++){
+         const a=ordered[i],b=ordered[j];if(a.used+1e-7<b.used)continue;
+         for(let u=0;u<a.items.length&&!changed&&budget>0;u++)for(let v=0;v<b.items.length&&budget-->0;v++){
+           const delta=size(b.items[v])-size(a.items[u]);
+           if(delta<=1e-7||a.used+delta>cap+1e-8)continue;
+           [a.items[u],b.items[v]]=[b.items[v],a.items[u]];a.used+=delta;b.used-=delta;changed=true;break;
+         }
+       }
+     }
+     if(!changed)break;
+   }
+   return bins.filter(b=>b.items.length);
+ }
+ function materialPlanScore(p,cap){
+   const shared=p.buckets.reduce((n,b)=>n+(b.layoutV1?.shared||0),0);
+   const rest=p.buckets.map(b=>Math.max(0,cap-b.used)).sort((a,b)=>b-a);
+   return {bars:p.buckets.length,shared,rest,total:rest.reduce((a,b)=>a+b,0)};
+ }
+ function betterMaterial(a,b){
+   if(a.bars!==b.bars)return a.bars<b.bars;
+   if(a.shared!==b.shared)return a.shared>b.shared;
+   if(Math.abs(a.total-b.total)>1e-6)return a.total>b.total;
+   for(let i=0;i<a.rest.length;i++)if(Math.abs(a.rest[i]-b.rest[i])>1e-6)return a.rest[i]>b.rest[i];
+   return false;
+ }
+ function improveMaterialPlan(cuts,base,cap=6000,kerf=2,identity,geometryOf){
+   if(base.rejected.length||!base.buckets.length)return base;
+   const id=identity||patternKey,gof=geometryOf||(c=>c.geometry);
+   const checked=bs=>{
+     const remaining=new Map();for(const c of cuts)remaining.set(c,(remaining.get(c)||0)+1);
+     for(const b of bs){
+       if(!validStockLayout(b,cap,kerf))return null;
+       for(const c of b.cuts)remaining.set(c,(remaining.get(c)||0)-1);
+     }
+     if([...remaining.values()].some(n=>n!==0))return null;
+     return {...base,buckets:bs,remainder:bs.reduce((s,b)=>s+Math.max(0,cap-b.used),0)};
+   };
+   let best=base,score=materialPlanScore(base,cap);
+   const consider=bs=>{const p=checked(bs);if(!p)return;const s=materialPlanScore(p,cap);if(betterMaterial(s,score)){best=p;score=s;}};
+   const order=(a,b)=>b.mm-a.mm||id(a).localeCompare(id(b));
+   const ordinary=concentrateBins(base.buckets.map(b=>({items:b.cuts.slice(),used:b.used})),cap,c=>c.mm+kerf).map(b=>({cuts:b.items.sort(order),used:b.items.reduce((s,c)=>s+c.mm+kerf,0)}));
+   consider(ordinary);
+   // Exact geometry only. Bound the search on very large orders; keep the
+   // already-validated ordinary plan as the fallback.
+   if(cuts.length>1400)return best;
+   const entries=cuts.map((c,i)=>({c,i,g:gof(c),poses:stockPoses(c,gof(c))}));
+   if(!entries.some(e=>e.poses.some(p=>tilted(p.a)||tilted(p.b))))return best;
+   // Independently improve verified existing bars as a fallback. This
+   // preserves the feasible packing even if a global chain allocation
+   // would require more bars (for example with unresolved pieces elsewhere).
+   const within=b=>{
+     if(b.layoutV1||b.cuts.length<2||b.cuts.length>120)return b;
+     const byCut=new Map(b.cuts.map(c=>[c,stockPoses(c,gof(c))]));
+     if([...byCut.values()].some(ps=>!ps.length))return b;
+     let winner=b;
+     for(const sequence of [b.cuts.slice(),b.cuts.slice().sort(order),b.cuts.slice().reverse()]){
+       let paths=byCut.get(sequence[0]).map(p=>({p,states:[p],joins:[false],shared:0,used:p.len+planeKerf(p.b,kerf)}));
+       for(let i=1;i<sequence.length;i++){
+         const candidates=[];
+         for(const p of byCut.get(sequence[i])){
+           let selected=null;
+           for(const prev of paths){
+             const join=sharedPlane(prev.p,p)&&prev.p.eb+p.ea+kerf-planeKerf(prev.p.b,kerf)>1e-6;
+             const used=prev.used+p.len+planeKerf(p.b,kerf)-(join?prev.p.eb+p.ea:0);
+             const candidate={p,states:prev.states.concat(p),joins:prev.joins.concat(join),shared:prev.shared+Number(join),used};
+             if(!selected||candidate.shared>selected.shared||candidate.shared===selected.shared&&candidate.used<selected.used-1e-8)selected=candidate;
+           }
+           if(selected)candidates.push(selected);
+         }
+         paths=candidates;
+       }
+       for(const path of paths){
+         if(!path.shared||path.used>cap+1e-8)continue;
+         const l=physicalStockLayout(sequence,path.states,path.joins,kerf);
+         if(!l||l.used>cap+1e-8)continue;
+         l.segments.forEach((v,i)=>v.geometry=gof(sequence[i]));
+         const candidate={cuts:sequence,used:l.used,layoutV1:l};
+         if(validStockLayout(candidate,cap,kerf)&&(!winner.layoutV1||l.shared>winner.layoutV1.shared||l.shared===winner.layoutV1.shared&&l.used<winner.used))winner=candidate;
+       }
+     }
+     return winner;
+   };
+   consider(base.buckets.map(within));consider(best.buckets.map(within));
+   // Each chain is an indivisible block, so packing cannot silently break
+   // a shared plane. Rebuild and validate every resulting physical bar.
+   for(let attempt=0;attempt<5;attempt++){
+     const left=new Set(entries),blocks=[];
+     const sorted=entries.slice().sort((a,b)=>attempt===1?a.c.mm-b.c.mm:attempt===2?Number(!b.poses.some(p=>tilted(p.a)&&tilted(p.b)))-Number(!a.poses.some(p=>tilted(p.a)&&tilted(p.b)))||b.c.mm-a.c.mm: b.c.mm-a.c.mm||a.i-b.i);
+     // Index both possible entry planes. Confirm exact slopes & section
+     // afterwards; bucket rounding is only a search accelerator.
+     const pkey=(p,e)=>JSON.stringify([p.section,p.w.toFixed(5),p.h.toFixed(5),e.slopeY.toFixed(7),e.slopeZ.toFixed(7)]);
+     const index=new Map();
+     for(const e of entries)for(const p of e.poses)if(tilted(p.a)){
+       const k=pkey(p,p.a);if(!index.has(k))index.set(k,[]);index.get(k).push({e,p});
+     }
+     for(const list of index.values())list.sort((a,b)=>attempt===1?a.e.c.mm-b.e.c.mm:b.e.c.mm-a.e.c.mm||a.e.i-b.e.i);
+     const partner=(entry,p,used)=>{
+       if(!tilted(p.b))return null;
+       let tries=0,winner=null,bestRank=-Infinity;
+       for(const item of index.get(pkey(p,p.b))||[]){
+         if(item.e===entry||!left.has(item.e))continue;
+         if(++tries>36)break;
+         if(!sharedPlane(p,item.p))continue;
+         const overlap=p.eb+item.p.ea;
+         const next=used-planeKerf(p.b,kerf)+item.p.len-overlap+planeKerf(p.b,kerf)+planeKerf(item.p.b,kerf);
+         if(next>cap+1e-8||overlap+kerf-planeKerf(p.b,kerf)<=1e-6)continue;
+         const rank=attempt===1?-item.e.c.mm:attempt===3?overlap*50+item.e.c.mm:attempt===4?(tilted(item.p.b)?10000:0)+item.e.c.mm:item.e.c.mm;
+         if(rank>bestRank){bestRank=rank;winner={...item,next,rank};}
+       }
+       return winner;
+     };
+     for(const e of sorted){
+       if(!left.delete(e))continue;
+       let p0=null,choice=null;
+       for(const p of e.poses){
+         const q=partner(e,p,p.len+planeKerf(p.b,kerf));
+         if(q&&(!choice||q.rank>choice.rank)){p0=p;choice=q;}
+       }
+       if(!choice){
+         const p=e.poses[0];
+         blocks.push({entries:[e],states:p?[p]:[],joins:[false],shared:0,used:p?p.len+planeKerf(p.b,kerf):e.c.mm+kerf,ordinary:e.c.mm+kerf});
+         continue;
+       }
+       const es=[e],ps=[p0],js=[false];let last=e,lastPose=p0,used=p0.len+planeKerf(p0.b,kerf);
+       while(choice&&es.length<64){
+         left.delete(choice.e);es.push(choice.e);ps.push(choice.p);js.push(true);used=choice.next;last=choice.e;lastPose=choice.p;
+         choice=partner(last,lastPose,used);
+       }
+       const layout=physicalStockLayout(es.map(x=>x.c),ps,js,kerf);
+       if(!layout||layout.used>cap+1e-8){for(const x of es)blocks.push({entries:[x],states:x.poses.slice(0,1),joins:[false],shared:0,used:x.c.mm+kerf,ordinary:x.c.mm+kerf});}
+       else blocks.push({entries:es,states:ps,joins:js,shared:layout.shared,used:layout.used,ordinary:es.reduce((s,x)=>s+x.c.mm+kerf,0)});
+     }
+     if(!blocks.some(b=>b.shared))continue;
+     // Unsupported/unknown geometries never participate in a shared bar.
+     // Pack them separately with the safe, original length budget.
+     const eligible=blocks.filter(b=>b.states.length===b.entries.length),unknown=blocks.filter(b=>b.states.length!==b.entries.length);
+     const packed=[];
+     for(const [set,physical] of [[eligible,true],[unknown,false]]){
+       const bins=[];
+       for(const block of set.slice().sort((a,b)=>(physical?b.used:b.ordinary)-(physical?a.used:a.ordinary))){
+         const size=physical?block.used:block.ordinary;
+         if(size>cap+1e-8){bins.length=0;break;}
+         let target=bins.filter(b=>b.used+size<=cap+1e-8).sort((a,b)=>b.used-a.used)[0];
+         if(!target){target={items:[],used:0};bins.push(target);}
+         target.items.push(block);target.used+=size;
+       }
+       if(set.length&&!bins.length){packed.length=0;break;}
+       for(const bin of concentrateBins(bins,cap,b=>physical?b.used:b.ordinary)){
+         const es=bin.items.flatMap(b=>b.entries),cs=es.map(e=>e.c);
+         if(!bin.items.some(b=>b.shared)){packed.push({cuts:cs.sort(order),used:cs.reduce((s,c)=>s+c.mm+kerf,0)});continue;}
+         const states=bin.items.flatMap(b=>b.states),joins=bin.items.flatMap(b=>b.joins);
+         const l=physicalStockLayout(cs,states,joins,kerf);
+         if(!l){packed.length=0;break;}
+         for(let i=0;i<l.segments.length;i++)l.segments[i].geometry=es[i].g;
+         packed.push({cuts:cs,used:l.used,layoutV1:l});
+       }
+     }
+     if(packed.length)consider(packed);
+   }
+   return best;
+ }
  function shape(g,mono,color){
    if(!g)return '';
    const projections=[['Y',g.widthMm,'slopeY'],['Z',g.heightMm,'slopeZ']];
@@ -1004,7 +1272,7 @@ window.LDHFabricationEstimateV1=(()=>{
    for(const [index,b] of (buckets||[]).entries()){
      // Group identical known geometry and identical unresolved length slots.
      // Unknown ends remain unknown; this is a purchasing/length pattern only.
-     const signature=JSON.stringify(b.cuts.map(patternKey).sort());
+     const signature=b.layoutV1?JSON.stringify([b.cuts.map(patternKey),b.layoutV1.segments.map(s=>[s.start,s.pose,s.sharedBefore])]):JSON.stringify(b.cuts.map(patternKey).sort());
      // Descending execution is scheduled by length, not by final pattern.
      let p=known.get(signature);
      if(!p){p={bar:b,indices:[],members:[],signature};patterns.push(p);known.set(signature,p);}
@@ -1124,6 +1392,7 @@ window.LDHFabricationEstimateV1=(()=>{
        }
      }
      const pending=groupPatterns(m.buckets),patterns=[];let last=null,number=0;
+     if(m.buckets.some(b=>b.layoutV1))return {...m,ids,physicalTags,patterns:pending,previews:previewContexts(contexts)};
      if(m.buckets.every(b=>b.cutOrder==='descending')){
        for(const p of pending){
          p.bar={...p.bar,cuts:p.bar.cuts.slice().sort((a,b)=>a.mm-b.mm||patternKey(a).localeCompare(patternKey(b)))};
@@ -1362,9 +1631,9 @@ window.LDHFabricationEstimateV1=(()=>{
    const lengthKey=v=>Math.round(v*1e8)/1e8; // numerical noise only; never change a cut length
    const consumed=cs=>cs.reduce((sum,c)=>sum+c.mm+2,0);
    const stock=new Map(),retalRows=new Map(),retals=new Map(),final=new Map();
-   const add=(target,input,cuts,out,barNumber,retal='',origin='')=>{
-     const k=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin]);
-     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,count:0,indices:[]};target.set(k,row);}row.count++;row.indices.push(barNumber);
+   const add=(target,input,cuts,out,barNumber,retal='',origin='',layout=null)=>{
+     const k=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin,layout?.segments.map(s=>[s.start,s.pose,s.sharedBefore])||null]);
+     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,layout,count:0,indices:[]};target.set(k,row);}row.count++;row.indices.push(barNumber);
    };
    const retalClass=(mm,last)=>{
      const g=last.geometry;
@@ -1374,10 +1643,10 @@ window.LDHFabricationEstimateV1=(()=>{
      return retals.get(k);
    };
    for(const [barIndex,b] of m.buckets.entries()){
-     const cuts=b.cuts.slice().sort(order),rest=Math.max(0,6000-consumed(cuts));
-     if(Math.abs(consumed(cuts)-b.used)>1e-6||consumed(cuts)>6000+1e-7)throw Error('Plan de corte incoherente');
+     const cuts=b.layoutV1?b.cuts.slice():b.cuts.slice().sort(order),rest=Math.max(0,6000-b.used);
+     if(!validStockLayout(b)||b.layoutV1&&m.descending)throw Error('Plan de corte incoherente');
      if(rest>1e-7){const k=lengthKey(rest),f=final.get(k)||{mm:rest,count:0};f.count++;final.set(k,f);}
-     if(!m.descending){add(stock,6000,cuts,rest,barIndex+1);continue;}
+     if(!m.descending){add(stock,6000,cuts,rest,barIndex+1,'','',b.layoutV1||null);continue;}
      // First pass: homogeneous longest length on every new bar. Smaller
      // assigned pieces are deferred to the bank of generated offcuts.
      const longest=cuts[0].mm,primary=cuts.filter(c=>c.mm===longest),tail=cuts.filter(c=>c.mm!==longest);
@@ -1428,15 +1697,17 @@ window.LDHFabricationEstimateV1=(()=>{
      const rgb=[0,2,4].map(i=>parseInt(v.slice(i,i+2),16)/255).map(k=>k<=.04045?k/12.92:((k+.055)/1.055)**2.4);
      return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2]>.179?'#111':'#fff';
    };
-   for(const c of row.cuts){
-     const x=pos*scale,w=c.mm*scale,g=c.geometry,tag=cutTag(m,c),fill=colorFor(tag);
+   for(const [i,c] of row.cuts.entries()){
+     const seg=row.layout?.segments[i],pose=seg?.pose;
+     const x=(seg?seg.start:pos)*scale,w=(pose?pose.len:c.mm)*scale,g=c.geometry,tag=cutTag(m,c),fill=colorFor(tag);
      const verified=g&&endOK(g.endA)&&endOK(g.endB);
-     const ends=verified?graphicEnd(g.endA,g)+' / '+graphicEnd(g.endB,g):'Extremos sin verificar';
+     const ends=verified?graphicEnd(pose?{...pose.a,offsetMm:0}:g.endA,g)+' / '+graphicEnd(pose?{...pose.b,offsetMm:0}:g.endB,g):'Extremos sin verificar';
      let part;
      if(verified){
        const slope=e=>straightEnd(e,g)?0:Math.abs(e.slopeY)>=Math.abs(e.slopeZ)?e.slopeY:e.slopeZ;
-       const a=slope(g.endA),b=slope(g.endB),inset=k=>Math.min(w*.42,Math.abs(k)*h,22);
-       const pts=[[x+(a<0?inset(a):0),y],[x+w-(b>0?inset(b):0),y],[x+w-(b<0?inset(b):0),y+h],[x+(a>0?inset(a):0),y+h]];
+       const a=slope(pose?.a||g.endA),b=slope(pose?.b||g.endB),inset=k=>Math.min(w*.42,Math.abs(k)*h,22);
+       const ia=pose?2*pose.ea*scale:inset(a),ib=pose?2*pose.eb*scale:inset(b);
+       const pts=[[x+(a<0?ia:0),y],[x+w-(b>0?ib:0),y],[x+w-(b<0?ib:0),y+h],[x+(a>0?ia:0),y+h]];
        part='<polygon points="'+pts.map(p=>p.join(',')).join(' ')+'" fill="'+fill+'" stroke="#25313b" stroke-width=".7"/>';
      }else part=rect(x,w,fill,'stroke="#25313b" stroke-width=".9" stroke-dasharray="4 2"');
      const label=compactMm(c.mm),short=tag.id;
@@ -1446,9 +1717,18 @@ window.LDHFabricationEstimateV1=(()=>{
      const usable=w-(mitre?Math.min(w*.60,44):0);
      const text=usable>=label.length*9.5+9?label:usable>=short.length*9.5+7?short:'';
      body+='<g data-cut-mm="'+c.mm+'" data-cut-ref="'+E(tag.id)+'"><title>'+E(tag.id+' · '+label+' mm · '+ends)+'</title>'+part+(text?'<text x="'+(x+w/2)+'" y="'+(y+h/2+5.5)+'" text-anchor="middle" fill="'+ink(fill)+'" font-size="16" font-weight="700">'+E(text)+'</text>':'')+'</g>';
-     pos+=c.mm;
-     body+=rect(pos*scale,2*scale,'#fff','data-kerf-mm="2"');
-     pos+=2;
+     if(seg){
+       const end=seg.pose.b,span=2*seg.pose.eb*scale,k=seg.tailKerf*scale;
+       const positive=(Math.abs(end.slopeY)>=Math.abs(end.slopeZ)?end.slopeY:end.slopeZ)>0;
+       const top=x+w-(positive?span:0),bottom=x+w-(positive?0:span);
+       body+='<polygon data-kerf-mm="'+seg.tailKerf+'" points="'+[[top,y],[top+k,y],[bottom+k,y+h],[bottom,y+h]].map(a=>a.join(',')).join(' ')+'" fill="#fff"/>';
+       if(row.layout.segments[i+1]?.sharedBefore)body+='<path d="M'+(top+k/2)+' '+y+' L'+(bottom+k/2)+' '+(y+h)+'" stroke="#111" stroke-width="1.25" data-common-cut="1"><title>Corte común de inglete</title></path>';
+       pos=seg.start+seg.pose.len+seg.tailKerf;
+     }else{
+       pos+=c.mm;
+       body+=rect(pos*scale,2*scale,'#fff','data-kerf-mm="2"');
+       pos+=2;
+     }
    }
    if(row.out>1e-7){
      const x=pos*scale,w=row.out*scale;
@@ -1458,11 +1738,15 @@ window.LDHFabricationEstimateV1=(()=>{
    }
    return '<svg class="cw-stock-strip" viewBox="0 0 1000 37" role="img" aria-label="'+E('Distribución de '+compactMm(row.input)+' mm · escala común de 6.000 mm')+'"><defs><pattern id="'+uid+'" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#f3f4f4"/><path d="M0 0V7" stroke="#aab1b5" stroke-width="1"/></pattern></defs>'+rect(0,row.input*scale,'none','stroke="#68747c" stroke-width=".7"')+body+'</svg>';
  }
- function compactCutLegend(m,cuts){
-   return '<div class="cw-cut-legend">'+compactRuns(cuts).map(({c,n})=>{
+ function compactCutLegend(m,cuts,layout=null){
+   const runs=layout?cuts.map((c,i)=>({c,n:1,seg:layout.segments[i]})):compactRuns(cuts);
+   return '<div class="cw-cut-legend">'+runs.map(({c,n,seg})=>{
      const tag=cutTag(m,c),g=c.geometry,valid=g&&endOK(g.endA)&&endOK(g.endB);
-     const ends=valid?(straightEnd(g.endA,g)&&straightEnd(g.endB,g)?'':' · A '+graphicEnd(g.endA,g)+' / B '+graphicEnd(g.endB,g)):' · extremos sin verificar';
-     return '<span class="cw-cut-entry">'+swatch(colorFor(tag))+'<b>'+E(tag.id)+'</b> '+(n>1?n+' × ':'')+E(compactMm(c.mm))+' mm'+E(ends)+'</span>';
+     const a=seg?{...seg.pose.a,offsetMm:0}:g?.endA,b=seg?{...seg.pose.b,offsetMm:0}:g?.endB;
+     const ends=valid?(straightEnd(a,g)&&straightEnd(b,g)?'':' · A '+graphicEnd(a,g)+' / B '+graphicEnd(b,g)):' · extremos sin verificar';
+     const turn=seg?(seg.pose.reverse?' · invertir A/B (giro 180° Y)':'')+(seg.pose.roll?' · rotar '+seg.pose.roll+'° X':''):'';
+     const common=seg?.sharedBefore?' · corte común anterior':'';
+     return '<span class="cw-cut-entry">'+swatch(colorFor(tag))+'<b>'+E(tag.id)+'</b> '+(n>1?n+' × ':'')+E(compactMm(c.mm))+' mm'+E(ends+turn+common)+'</span>';
    }).join('')+'</div>';
  }
  function compactTable(m,rows,isRetal,mono){
@@ -1475,7 +1759,7 @@ window.LDHFabricationEstimateV1=(()=>{
        const origin=isRetal?E(row.origin)+' · '+E(compactMm(row.input))+' mm':'· B'+E(compactIndices(indices));
        const remaining=E(compactMm(row.out))+' mm';
        blocks.push('<section class="cw-pattern"><div class="cw-pattern-head"><div class="cw-pattern-id"><strong>'+total+' ×</strong> '+(isRetal?(total===1?'retal':'retales'):(total===1?'barra':'barras'))+' <small>'+origin+'</small></div><div class="cw-pattern-rest">'+(row.retal?'Guardar '+E(row.retal)+': ':'Sobrante: ')+'<b>'+remaining+'</b></div></div>'+
-         compactBarGraphic(m,row)+compactCutLegend(m,row.cuts)+
+         (row.layout?'<div class="cw-common"><b>'+row.layout.shared+' '+(row.layout.shared===1?'inglete compartido':'ingletes compartidos')+'</b> · '+row.layout.operations+' operaciones de sierra por barra</div>':'')+compactBarGraphic(m,row)+compactCutLegend(m,row.cuts,row.layout)+
          '<div class="cw-bar-checks" aria-label="Control de '+(isRetal?'retales':'barras')+'">'+indices.map(n=>'<label><input class="cw-check" type="checkbox" aria-label="'+(isRetal?'Retal de barra ':'Barra ')+n+' cortada"> B'+String(n).padStart(2,'0')+'</label>').join('')+'</div></section>');
      }
      return blocks;
@@ -1521,7 +1805,7 @@ window.LDHFabricationEstimateV1=(()=>{
  .cw-pattern{padding:7px 0 8px;border-bottom:1px solid #aeb9c1;break-inside:avoid;page-break-inside:avoid}
  .cw-pattern-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px}
  .cw-pattern-id strong{font-size:19px}.cw-pattern-id small{font-size:11px;margin-left:5px}
- .cw-pattern-rest{font-size:12px}
+ .cw-pattern-rest{font-size:12px}.cw-common{font-size:11px;margin:2px 0;color:inherit}
  .cw-stock-strip{display:block;width:100%;height:auto;margin:3px 0;color:#172734;overflow:visible}
  .cw-cut-legend{display:flex;flex-wrap:wrap;gap:3px 11px;font-size:11px;line-height:1.35;align-items:center}
  .cw-cut-entry{display:inline-flex;align-items:center;gap:4px;max-width:100%;flex-wrap:wrap}
@@ -1560,7 +1844,7 @@ window.LDHFabricationEstimateV1=(()=>{
  function printCompact(materials,title,warning){
    const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir.');return;}
    const body=materials.map(m=>compactProfile(m,true)).join('');
-   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C27</p><p class="cw-note">Barras de 6.000 mm · 2 mm por corte · izquierda → derecha. Longitudes a escala; extremos esquemáticos. A/B: extremos; Y/Z: plano y sentido del inglete. Sin descuento por corte común. Verificar extremos y retales. Fusion: ±0,01 mm al entero más próximo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C28</p><p class="cw-note">Barras de 6.000 mm · disco de 2 mm · izquierda → derecha. Longitudes a escala; A/B: extremos, Y/Z: plano y sentido. Ingletes compartidos señalados en el patrón; giro indicado respecto a la geometría de Fusion. Verificar extremos y retales. Fusion: ±0,01 mm al entero más próximo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
    w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
  }
 
@@ -1728,23 +2012,36 @@ window.LDHFabricationEstimateV1=(()=>{
        block.querySelector('.cut-progress').textContent=done+' de '+all.length+' barras completadas';
      });
      const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR HOJA VISUAL A4';btn.onclick=()=>printCompact(materials,title,warning);holder.append(btn);
-     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C27';
+     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C28';
      diag.onclick=()=>{
-       const report={revision:'R20261223-C27',title,profiles:materials.map(m=>{
+       const report={revision:'R20261223-C28',title,profiles:materials.map(m=>{
          if(m.pletina)return {name:m.name,ironType:m.ironType,pletina:true,totalMm:m.mm,unavailable:!!m.unavailable,entries:flatRuns(m).map(({c,n})=>({cut:c,qty:n}))};
          const entries=new Map();
          for(const b of m.buckets)for(const cut of b.cuts){
            const k=key(cut);if(!entries.has(k))entries.set(k,{cut,displayKey:displayKey(cut),patternKey:patternKey(cut),qty:0});entries.get(k).qty++;
          }
-         return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts})),realBars:m.buckets.map((b,i)=>({bar:i+1,used:b.used,cutOrder:b.cutOrder||'pattern',cuts:b.cuts})),stages:m.descending?m.stages.map(s=>({mm:s.mm,total:s.total,newBars:s.newBars,reusedBars:s.reusedBars,rows:s.rows})):undefined};
+         return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts})),realBars:m.buckets.map((b,i)=>({bar:i+1,used:b.used,cutOrder:b.cutOrder||'pattern',cuts:b.cuts,layoutV1:b.layoutV1})),stages:m.descending?m.stages.map(s=>({mm:s.mm,total:s.total,newBars:s.newBars,reusedBars:s.reusedBars,rows:s.rows})):undefined};
        })};
        const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C27.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C28.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
      };holder.append(diag);
    });
  }
  // Read-only schedule for fabrication time estimation; does not affect the report.
  function estimateSchedule(row){
+   if(row.buckets.some(b=>b.layoutV1)){
+     const cuts=[];let extraCuts=0,sharedCuts=0;
+     for(const b of row.buckets){
+       if(!b.layoutV1){cuts.push(...b.cuts);continue;}
+       if(!validStockLayout(b))throw Error('Plan físico inválido');
+       extraCuts+=b.layoutV1.operations-b.cuts.length;sharedCuts+=b.layoutV1.shared;
+       for(const [i,c] of b.cuts.entries()){
+         const p=b.layoutV1.segments[i].pose;
+         cuts.push({...c,geometry:{...c.geometry,endA:p.a,endB:p.b}});
+       }
+     }
+     return {cuts,retals:0,extraCuts,sharedCuts};
+   }
    const m=prepare([row],[])[0];
    if(m.descending)return {cuts:m.stages.flatMap(stage=>stage.groups.flatMap(g=>g.allCuts)),retals:m.stages.reduce((n,t)=>n+t.reusedBars,0)};
    const cuts=[];
@@ -1754,7 +2051,7 @@ window.LDHFabricationEstimateV1=(()=>{
    }
    return {cuts,retals:0};
  }
- window.LDHCutViewR1={annotate,mount,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule};
+ window.LDHCutViewR1={annotate,mount,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule};
 })();
 </script>
 
@@ -1849,7 +2146,7 @@ window.LDHFabricationEstimateV1=(()=>{
       const identify=identity||window.LDHCutViewR1?.patternKey;
       const series=window.LDHSeriesMode==='series';
       const material=reduceBarCount(cuts,barMm,kerf,repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length),identify);
-      if(!series)return material;
+      if(!series)return window.LDHCutViewR1?.improveMaterialPlan?.(cuts,material,barMm,kerf,identify,geometryOf)||material;
       const improved=seriesPlan(cuts,barMm,kerf,material,identify);
       return repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,seriesBarLimit(material.buckets.length));
     }
@@ -3440,7 +3737,7 @@ window.LDHFabricationEstimateV1=(()=>{
             estimationInputs.push({name:row.name,cuts:recipeCuts,unavailable:!plan||invalid});
           }
           const entry={...base,barras_necesarias:bars,qty:q,qty_pedida:q,cutPlanVerified:!!plan&&!invalid,
-            cutPlanInvalid:invalid,cutPlanMissing:missing,offcut_mm:plan&&!invalid?plan.remainder:null};
+            cutPlanInvalid:invalid,cutPlanMissing:missing,sharedMitres:plan&&!invalid?plan.buckets.reduce((n,b)=>n+(b.layoutV1?.shared||0),0):0,offcut_mm:plan&&!invalid?plan.remainder:null};
           if(!row.pletina_mm&&plan&&!invalid)retalBuckets.set(entry,plan.buckets);
           return entry;
         }));
@@ -3551,7 +3848,7 @@ window.LDHFabricationEstimateV1=(()=>{
         const bars = info?.barras_necesarias ?? Math.ceil(mm / BAR_MM);
         const known=info?.cutPlanVerified&&bars>0&&info.offcut_mm!=null;
         const merma=known?fmt(info.offcut_mm,2):'—';
-        const utilization=known?fmt(100*mm/(bars*BAR_MM),2)+' %':'—';
+        const utilization=known?fmt(100*(info.sharedMitres?bars*BAR_MM-info.offcut_mm:mm)/(bars*BAR_MM),2)+' %'+(info.sharedMitres?' (ocupación)':''):'—';
         const lower=known?Math.ceil((bars*BAR_MM-info.offcut_mm-1e-8)/BAR_MM):0;
         return `<tr><td>${esc(k)}</td><td class="right">${fmt(mm/1000,2)}</td><td class="right"><span class="pill">${bars}</span> ${info?.cutPlanVerified?'por despiece':'mín. teórico'}${known&&lower<bars?'<div class="muted">Mín. teórico: '+lower+' · encaje no garantizado</div>':''}</td><td class="right">${merma}</td><td class="right">${utilization}</td></tr>`;
       }).join("") : `<tr><td colspan="5"><div class="empty">Sin barras para optimizar.</div></td></tr>`;
@@ -3579,7 +3876,7 @@ window.LDHFabricationEstimateV1=(()=>{
           accesorios.push({name,mat:name,material:name,qty:m.qty,qty_pedida:m.qty,unit:m.unit||'ud',unidad:m.unit||'ud',tipo:'unidad',type:'unidad',stockMatId:id,matId:id,linked_matId:id,linked_matName:mat?stockMaterialName(mat):'',color:isPaint?ral:'',paintQuery:isPaint?ral:name,stockLinkEmpresa:solvent?'STOCK COMÚN':'',sharedStock:!!solvent,sharedPool:!!solvent});
         }else{
           const q=m.pletina?m.mm:m.bars;lineales[name]=(lineales[name]||0)+m.mm;
-          barras.push({name,mat:name,material:name,qty:q,qty_pedida:q,total_mm:m.mm,mm:m.mm,barras_necesarias:m.bars,gestion_mm:!!m.pletina,pletina_mm:!!m.pletina,measureMode:m.pletina?'mm_real':'barra',commercial_bar_mm:6000,cutPlanVerified:!m.pletina&&m.buckets.length>0,cutPlanInvalid:false,cutPlanMissing:false,offcut_mm:m.pletina?null:m.remainder,unit:m.pletina?'mm':'barra',unidad:m.pletina?'mm':'barra',tipo:m.pletina?'pletina_mm':'barra',type:m.pletina?'pletina_mm':'barra',stockMatId:id,matId:id,linked_matId:id,linked_matName:mat?stockMaterialName(mat):'',ironType:handoff.ironType});
+          barras.push({name,mat:name,material:name,qty:q,qty_pedida:q,total_mm:m.mm,mm:m.mm,barras_necesarias:m.bars,gestion_mm:!!m.pletina,pletina_mm:!!m.pletina,measureMode:m.pletina?'mm_real':'barra',commercial_bar_mm:6000,cutPlanVerified:!m.pletina&&m.buckets.length>0,cutPlanInvalid:false,cutPlanMissing:false,sharedMitres:m.buckets.reduce((n,b)=>n+(b.layoutV1?.shared||0),0),offcut_mm:m.pletina?null:m.remainder,unit:m.pletina?'mm':'barra',unidad:m.pletina?'mm':'barra',tipo:m.pletina?'pletina_mm':'barra',type:m.pletina?'pletina_mm':'barra',stockMatId:id,matId:id,linked_matId:id,linked_matName:mat?stockMaterialName(mat):'',ironType:handoff.ironType});
         }
       }
       return {ref:handoff.reference,identification:handoff.identification,concept:handoff.masterConcept,empresa:company,vars:{cantidad:handoff.quantity},lineales,unidades,barras,accesorios,ral,ironType:handoff.ironType,paintMaterialId:paint?stockMaterialId(paint):'',paintMaterialName:paint?stockMaterialName(paint):'',componentCutPlanV1:plan};
@@ -4383,8 +4680,9 @@ function rows(plan,kind){
   const bars=m.pletina?'mm reales':m.requiredMissing?'Despiece pendiente':m.cutPlanInvalid?'Revisar despiece':m.estimated?'Mín. '+m.bars+' (teóricas)':m.bars+(m.bars===1?' barra':' barras');
   const linear=kind!=='units'&&!m.pletina;
   const capacity=Number(m.bars)*6000,mm=Number(m.mm),rest=Number(m.remainder);
-  const known=linear&&!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&capacity>0&&m.remainder!=null&&Number.isFinite(rest)&&rest>=0&&Number.isFinite(mm)&&mm>=0&&mm<=capacity-rest+.01;
-  const use=known?(100*mm/capacity).toLocaleString('es-ES',{minimumFractionDigits:2,maximumFractionDigits:2})+' %':'';
+  const physical=m.buckets?.some(b=>b.layoutV1);
+  const known=linear&&!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&capacity>0&&m.remainder!=null&&Number.isFinite(rest)&&rest>=0&&Number.isFinite(mm)&&mm>=0&&(physical?m.buckets.every(b=>window.LDHCutViewR1.validStockLayout(b)):mm<=capacity-rest+.01);
+  const use=known?(100*(physical?capacity-rest:mm)/capacity).toLocaleString('es-ES',{minimumFractionDigits:2,maximumFractionDigits:2})+' %'+(physical?' (ocupación)':''):'';
   const lower=known?Math.ceil((capacity-rest-1e-8)/6000):0;
   return {name:m.name,finish:m.ironType||'',amount,bars:kind==='units'?'':bars,remainder:linear?(known?fmt(rest)+' mm':'No calculable'):'',utilization:linear?(use||'—'):'',review:known&&lower<m.bars?'Mín. teórico: '+lower+' barras; encaje no garantizado':'',sources};
  });
@@ -4396,7 +4694,7 @@ function retalSummary(plan){
   if(m.kind==='unit'||m.pletina)continue;
   const name=[m.name,m.ironType].filter(Boolean).join(' · ');
   const buckets=m.buckets,kerf=Number(plan.kerf??2);
-  const known=!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&Array.isArray(buckets)&&buckets.length>0&&buckets.length===Number(m.bars)&&buckets.every(b=>Number.isFinite(b.used)&&b.used>=0&&b.used<=6000+1e-7&&Array.isArray(b.cuts)&&b.cuts.length>0&&Math.abs(b.cuts.reduce((sum,c)=>sum+Number(c.mm)+kerf,0)-b.used)<1e-5)&&m.remainder!=null&&Math.abs(buckets.reduce((sum,b)=>sum+Math.max(0,6000-b.used),0)-Number(m.remainder))<1e-5;
+  const known=!m.estimated&&!m.requiredMissing&&!m.cutPlanInvalid&&Array.isArray(buckets)&&buckets.length>0&&buckets.length===Number(m.bars)&&buckets.every(b=>b.layoutV1?window.LDHCutViewR1.validStockLayout(b,6000,kerf):Number.isFinite(b.used)&&b.used>=0&&b.used<=6000+1e-7&&Array.isArray(b.cuts)&&b.cuts.length>0&&Math.abs(b.cuts.reduce((sum,c)=>sum+Number(c.mm)+kerf,0)-b.used)<1e-5)&&m.remainder!=null&&Math.abs(buckets.reduce((sum,b)=>sum+Math.max(0,6000-b.used),0)-Number(m.remainder))<1e-5;
   if(!known){unknown++;groups.push({name,detail:'No calculable (sin distribución verificada)',count:0,mm:0,known:false});continue;}
   const lengths=new Map();let count=0,mm=0;
   for(const b of buckets){
@@ -4421,7 +4719,7 @@ function retalTable(summary){
 function report(plan,kind){
  const title=kind==='units'?'ACCESORIOS / UNIDADES':'MATERIAL / PERFILERÍA';
  const items=rows(plan,kind);
- return {title,retals:kind==='bars'?retalSummary(plan):null,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',foot:kind==='bars'?'Sobrante total = suma de retales después de cortar (no un único retal). Aprovechamiento = longitud de piezas / longitud de barras compradas. El mínimo teórico incluye el ancho de corte y no garantiza que las piezas encajen.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
+ return {title,retals:kind==='bars'?retalSummary(plan):null,meta:[plan.masterReference,plan.masterConcept,plan.company].filter(Boolean).join(' · '),items,warning:plan.errors?.length?'Cálculo con errores pendientes. Revisar antes de utilizar.':'',foot:kind==='bars'?'Sobrante total = suma de retales después de cortar (no un único retal). Aprovechamiento = longitud de piezas / longitud comprada; con ingletes compartidos se indica ocupación real de barra. El mínimo teórico incluye el ancho de corte y no garantiza que las piezas encajen.':'',total:kind==='bars'?'Total: '+plan.materials.filter(m=>m.kind!=='unit'&&!m.pletina).reduce((s,m)=>s+Number(m.bars||0),0)+' barras (ver estado por material)':''};
 }
 function lines(r){if(r.customLines)return r.customLines;return ['LDH PLATFORM | '+r.title,r.meta,r.warning,'',...r.items.flatMap(x=>[[x.name,x.finish,x.amount,x.bars].filter(Boolean).join(' | '),...(x.remainder||x.utilization?['    '+[x.remainder&&'Sobrante total: '+x.remainder,x.utilization&&'Aprovechamiento: '+x.utilization].filter(Boolean).join(' | ')]:[]),...(x.review?['    '+x.review]:[]),...x.sources.map(s=>'    '+s.concept+' — '+s.quantity),'']),r.total,r.foot,...retalLines(r.retals)].filter(x=>x!==undefined);}
 function txt(r){return lines(r).join('\n');}
