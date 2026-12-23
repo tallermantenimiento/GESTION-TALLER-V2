@@ -1343,9 +1343,15 @@ window.LDHFabricationEstimateV1=(()=>{
  
  function compactWorkshop(m){
    const order=(a,b)=>b.mm-a.mm||patternKey(a).localeCompare(patternKey(b));
-   const flat=m.buckets.flatMap(b=>b.cuts),types=new Map();
+   const flat=m.buckets.flatMap(b=>b.cuts),types=new Map(),usedColors=new Set();
+   let nextColor=0;
+   function chooseColor(c){
+     const old=cutTag(m,c);let color=old?colorFor(old):null;
+     if(!color||usedColors.has(color)){while(nextColor<sharedPalette.length&&usedColors.has(sharedPalette[nextColor]))nextColor++;color=sharedPalette[nextColor++]||palette[types.size%palette.length];}
+     usedColors.add(color);return color;
+   }
    for(const c of flat.slice().sort(order)){
-     const k=patternKey(c);if(!types.has(k))types.set(k,{c,qty:0,tag:{id:'P'+String(types.size+1).padStart(2,'0'),index:types.size},refs:new Map()});
+     const k=patternKey(c);if(!types.has(k))types.set(k,{c,qty:0,tag:{id:'P'+String(types.size+1).padStart(2,'0'),index:types.size,color:chooseColor(c)},refs:new Map()});
      const t=types.get(k);t.qty++;
      const label=[c.source,c.ref,c.geometry?.ref].filter(Boolean).join(' · ');
      if(label)t.refs.set(label,(t.refs.get(label)||0)+1);
@@ -1356,9 +1362,9 @@ window.LDHFabricationEstimateV1=(()=>{
    const lengthKey=v=>Math.round(v*1e8)/1e8; // numerical noise only; never change a cut length
    const consumed=cs=>cs.reduce((sum,c)=>sum+c.mm+2,0);
    const stock=new Map(),retalRows=new Map(),retals=new Map(),final=new Map();
-   const add=(target,input,cuts,out,retal='',origin='')=>{
+   const add=(target,input,cuts,out,barNumber,retal='',origin='')=>{
      const k=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin]);
-     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,count:0};target.set(k,row);}row.count++;
+     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,count:0,indices:[]};target.set(k,row);}row.count++;row.indices.push(barNumber);
    };
    const retalClass=(mm,last)=>{
      const g=last.geometry;
@@ -1367,21 +1373,21 @@ window.LDHFabricationEstimateV1=(()=>{
      if(!retals.has(k))retals.set(k,{id:'R'+String(retals.size+1).padStart(2,'0'),mm,count:0,used:0,checkEnd:!square});
      return retals.get(k);
    };
-   for(const b of m.buckets){
+   for(const [barIndex,b] of m.buckets.entries()){
      const cuts=b.cuts.slice().sort(order),rest=Math.max(0,6000-consumed(cuts));
      if(Math.abs(consumed(cuts)-b.used)>1e-6||consumed(cuts)>6000+1e-7)throw Error('Plan de corte incoherente');
      if(rest>1e-7){const k=lengthKey(rest),f=final.get(k)||{mm:rest,count:0};f.count++;final.set(k,f);}
-     if(!m.descending){add(stock,6000,cuts,rest);continue;}
+     if(!m.descending){add(stock,6000,cuts,rest,barIndex+1);continue;}
      // First pass: homogeneous longest length on every new bar. Smaller
      // assigned pieces are deferred to the bank of generated offcuts.
      const longest=cuts[0].mm,primary=cuts.filter(c=>c.mm===longest),tail=cuts.filter(c=>c.mm!==longest);
      const remaining=Math.max(0,6000-consumed(primary));
      let bank=null;
      if(remaining>1e-7){bank=retalClass(remaining,primary[primary.length-1]);bank.count++;}
-     add(stock,6000,primary,remaining,bank?.id||'');
+     add(stock,6000,primary,remaining,barIndex+1,bank?.id||'');
      if(tail.length){
        if(!bank||consumed(tail)>remaining+1e-7)throw Error('Retal insuficiente');
-       bank.used++;add(retalRows,remaining,tail,rest,'',bank.id);
+       bank.used++;add(retalRows,remaining,tail,rest,barIndex+1,'',bank.id);
      }
    }
    const sortRows=rows=>[...rows.values()].sort((a,b)=>b.cuts[0].mm-a.cuts[0].mm||b.count-a.count||b.input-a.input);
@@ -1399,29 +1405,85 @@ window.LDHFabricationEstimateV1=(()=>{
    const axes=[Math.abs(e.slopeY)>1e-6?'Y'+(e.slopeY>0?'+':'−'):'',Math.abs(e.slopeZ)>1e-6?'Z'+(e.slopeZ>0?'+':'−'):''].filter(Boolean).join('/');
    return compactMm(e.angleDeg)+'° '+axes;
  }
- function graphicPiece(c,n,mono){
+ function graphicPiece(c,n,mono,color){
    const g=c.geometry,ok=g&&endOK(g.endA)&&endOK(g.endB);
    const slope=e=>Math.abs(e.slopeY)>=Math.abs(e.slopeZ)?e.slopeY:e.slopeZ;
    const a=ok&&!straightEnd(g.endA,g)?slope(g.endA):0,b=ok&&!straightEnd(g.endB,g)?slope(g.endB):0;
    const inset=v=>v?Math.min(11,Math.max(3,Math.abs(v)*9)):0;
    const points=[[2+(a<0?inset(a):0),2],[118-(b>0?inset(b):0),2],[118-(b<0?inset(b):0),28],[2+(a>0?inset(a):0),28]].map(p=>p.join(',')).join(' ');
-   const fill=mono?'#e1e6e9':'#d0e0ec',stroke=mono?'#52616a':'#69879d';
+   const fill=color||'#dce5eb',stroke='#52616a';
    const ends=ok?(straightEnd(g.endA,g)&&straightEnd(g.endB,g)?'Recto':graphicEnd(g.endA,g)+' / '+graphicEnd(g.endB,g)):'Extremos sin verificar';
    return '<div class="cw-piece" title="'+E(ends)+'"><div class="cw-piece-body"><svg viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true"><polygon points="'+points+'" fill="'+fill+'" stroke="'+stroke+'" stroke-width="1" '+(!ok?'stroke-dasharray="3 2"':'')+'/></svg><b>'+(n>1?n+' × ':'')+E(compactMm(c.mm))+'</b></div><div class="cw-ends">'+E(ends)+'</div></div>';
  }
+ // The stock strip uses a single longitudinal scale: 1000 drawing units =
+ // 6000 mm. Even a very small piece or the 2 mm kerf gets its real width.
+ // Only the transverse depth and cap slopes are schematic for legibility.
+ let compactSvgSerial=0;
+ function compactBarGraphic(m,row){
+   const scale=1000/6000,y=3,h=31,uid='cw-hatch-'+(++compactSvgSerial);
+   let pos=0,body='';
+   const rect=(x,w,fill,extra='')=>'<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" fill="'+fill+'" '+extra+'/>';
+   const ink=color=>{
+     const v=color.replace('#','');if(!/^[a-f0-9]{6}$/i.test(v))return '#111';
+     const rgb=[0,2,4].map(i=>parseInt(v.slice(i,i+2),16)/255).map(k=>k<=.04045?k/12.92:((k+.055)/1.055)**2.4);
+     return .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2]>.179?'#111':'#fff';
+   };
+   for(const c of row.cuts){
+     const x=pos*scale,w=c.mm*scale,g=c.geometry,tag=cutTag(m,c),fill=colorFor(tag);
+     const verified=g&&endOK(g.endA)&&endOK(g.endB);
+     const ends=verified?graphicEnd(g.endA,g)+' / '+graphicEnd(g.endB,g):'Extremos sin verificar';
+     let part;
+     if(verified){
+       const slope=e=>straightEnd(e,g)?0:Math.abs(e.slopeY)>=Math.abs(e.slopeZ)?e.slopeY:e.slopeZ;
+       const a=slope(g.endA),b=slope(g.endB),inset=k=>Math.min(w*.42,Math.abs(k)*h,22);
+       const pts=[[x+(a<0?inset(a):0),y],[x+w-(b>0?inset(b):0),y],[x+w-(b<0?inset(b):0),y+h],[x+(a>0?inset(a):0),y+h]];
+       part='<polygon points="'+pts.map(p=>p.join(',')).join(' ')+'" fill="'+fill+'" stroke="#25313b" stroke-width=".7"/>';
+     }else part=rect(x,w,fill,'stroke="#25313b" stroke-width=".9" stroke-dasharray="4 2"');
+     const label=compactMm(c.mm),short=tag.id;
+     // Small segments retain their actual width, with full labels in the
+     // ordered colour key below the graphic. Never enlarge a segment.
+     const mitre=verified&&(!straightEnd(g.endA,g)||!straightEnd(g.endB,g));
+     const usable=w-(mitre?Math.min(w*.60,44):0);
+     const text=usable>=label.length*9.5+9?label:usable>=short.length*9.5+7?short:'';
+     body+='<g data-cut-mm="'+c.mm+'" data-cut-ref="'+E(tag.id)+'"><title>'+E(tag.id+' · '+label+' mm · '+ends)+'</title>'+part+(text?'<text x="'+(x+w/2)+'" y="'+(y+h/2+5.5)+'" text-anchor="middle" fill="'+ink(fill)+'" font-size="16" font-weight="700">'+E(text)+'</text>':'')+'</g>';
+     pos+=c.mm;
+     body+=rect(pos*scale,2*scale,'#fff','data-kerf-mm="2"');
+     pos+=2;
+   }
+   if(row.out>1e-7){
+     const x=pos*scale,w=row.out*scale;
+     body+='<g data-retal-mm="'+row.out+'"><title>'+E('Sobrante: '+compactMm(row.out)+' mm')+'</title>'+rect(x,w,'url(#'+uid+')','stroke="#68747c" stroke-width=".7"')+'</g>';
+     const label=compactMm(row.out);
+     if(w>=Math.max(62,label.length*9+8))body+='<text x="'+(x+w/2)+'" y="'+(y+h/2+5)+'" text-anchor="middle" fill="#26313b" font-size="14" font-weight="700">'+E(label)+'</text>';
+   }
+   return '<svg class="cw-stock-strip" viewBox="0 0 1000 37" role="img" aria-label="'+E('Distribución de '+compactMm(row.input)+' mm · escala común de 6.000 mm')+'"><defs><pattern id="'+uid+'" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#f3f4f4"/><path d="M0 0V7" stroke="#aab1b5" stroke-width="1"/></pattern></defs>'+rect(0,row.input*scale,'none','stroke="#68747c" stroke-width=".7"')+body+'</svg>';
+ }
+ function compactCutLegend(m,cuts){
+   return '<div class="cw-cut-legend">'+compactRuns(cuts).map(({c,n})=>{
+     const tag=cutTag(m,c),g=c.geometry,valid=g&&endOK(g.endA)&&endOK(g.endB);
+     const ends=valid?(straightEnd(g.endA,g)&&straightEnd(g.endB,g)?'':' · A '+graphicEnd(g.endA,g)+' / B '+graphicEnd(g.endB,g)):' · extremos sin verificar';
+     return '<span class="cw-cut-entry">'+swatch(colorFor(tag))+'<b>'+E(tag.id)+'</b> '+(n>1?n+' × ':'')+E(compactMm(c.mm))+' mm'+E(ends)+'</span>';
+   }).join('')+'</div>';
+ }
  function compactTable(m,rows,isRetal,mono){
    if(!rows.length)return '<p class="cw-note">Ningún corte pendiente en este bloque.</p>';
-   return '<div class="cw-rows">'+rows.map(row=>{
-     const pieces=compactRuns(row.cuts).map(({c,n})=>graphicPiece(c,n,mono)).join('');
-     const total=row.count;
-     const origin=isRetal?E(row.origin)+' · '+E(compactMm(row.input))+' mm':'Barra de 6.000 mm';
-     const remaining=row.out>1e-7?E(compactMm(row.out))+' mm':'0 mm';
-     return '<section class="cw-row"><div class="cw-repeat"><strong>'+total+' ×</strong><small>'+(isRetal?'retal'+(total===1?'':'es'):'barra'+(total===1?'':'s'))+'</small><small>'+origin+'</small></div><div class="cw-pieces">'+pieces+'</div><div class="cw-result"><small>'+(row.retal?'Guardar '+E(row.retal):'Sobrante')+'</small><b>'+remaining+'</b><label><input class="cw-check" type="checkbox" aria-label="Grupo terminado"> OK</label></div></section>';
+   return '<div class="cw-rows">'+rows.flatMap(row=>{
+     // Limit checklist size without ever cutting a graphic across pages.
+     const blocks=[];
+     for(let i=0;i<row.indices.length;i+=36){
+       const indices=row.indices.slice(i,i+36),total=indices.length;
+       const origin=isRetal?E(row.origin)+' · '+E(compactMm(row.input))+' mm':'· B'+E(compactIndices(indices));
+       const remaining=E(compactMm(row.out))+' mm';
+       blocks.push('<section class="cw-pattern"><div class="cw-pattern-head"><div class="cw-pattern-id"><strong>'+total+' ×</strong> '+(isRetal?(total===1?'retal':'retales'):(total===1?'barra':'barras'))+' <small>'+origin+'</small></div><div class="cw-pattern-rest">'+(row.retal?'Guardar '+E(row.retal)+': ':'Sobrante: ')+'<b>'+remaining+'</b></div></div>'+
+         compactBarGraphic(m,row)+compactCutLegend(m,row.cuts)+
+         '<div class="cw-bar-checks" aria-label="Control de '+(isRetal?'retales':'barras')+'">'+indices.map(n=>'<label><input class="cw-check" type="checkbox" aria-label="'+(isRetal?'Retal de barra ':'Barra ')+n+' cortada"> B'+String(n).padStart(2,'0')+'</label>').join('')+'</div></section>');
+     }
+     return blocks;
    }).join('')+'</div>';
  }
  function compactInventory(rows,bank=false){
    if(!rows.length)return '<span class="cw-note">Ninguno.</span>';
-   return '<div class="cw-inventory">'+rows.map(r=>'<span>'+(bank?'<b>'+E(r.id)+'</b> · ':'')+E(compactMm(r.mm))+' mm <b>× '+r.count+'</b>'+(bank?' · usar '+r.used+(r.checkEnd?' · verificar extremo':''):'')+'</span>').join('')+'</div>';
+   return '<div class="cw-inventory">'+rows.map(r=>'<div class="cw-retal-card">'+(bank?'<small>'+E(r.id)+'</small>':'')+'<b>'+E(compactMm(r.mm))+' mm</b><small>'+r.count+' '+(r.count===1?'retal':'retales')+'</small>'+(bank?'<small>Usar '+r.used+(r.checkEnd?' · verificar extremo':'')+'</small>':'')+'</div>').join('')+'</div>';
  }
  function flatRuns(m){
    const groups=new Map();
@@ -1432,13 +1494,20 @@ window.LDHFabricationEstimateV1=(()=>{
    const rows=flatRuns(m),n=rows.reduce((s,r)=>s+r.n,0);
    return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>PLETINA · '+E(compactMm(m.mm))+' mm netos'+(n?' · '+n+' piezas':'')+'</small></h2>'+
       '<p class="cw-note">Cortes por longitud. Comprobar material disponible y añadir merma de corte; compra y retales se gestionan en milímetros reales.</p>'+
-      (m.unavailable||!n?'<p class="cw-note"><b>Despiece pendiente: no cortar a partir del total.</b></p>':rows.map(({c,n})=>'<section class="cw-row"><div class="cw-repeat"><strong>'+n+' ×</strong><small>piezas</small></div><div class="cw-pieces">'+graphicPiece(c,1,mono)+'</div><div class="cw-result"><label><input class="cw-check" type="checkbox" aria-label="Grupo terminado"> OK</label></div></section>').join(''))+'</section>';
+      (m.unavailable||!n?'<p class="cw-note"><b>Despiece pendiente: no cortar a partir del total.</b></p>':rows.map(({c,n},i)=>'<section class="cw-row"><div class="cw-repeat"><strong>'+n+' ×</strong><small>piezas</small></div><div class="cw-pieces">'+graphicPiece(c,1,mono,palette[i%palette.length])+'</div><div class="cw-result"><label><input class="cw-check" type="checkbox" aria-label="Grupo terminado"> OK</label></div></section>').join(''))+'</section>';
+ }
+ function compactMiniature(w){
+   const m=w.view;
+   if(!m.previews?.size||m.previews.size>2)return '';
+   const html=assemblyHtml(m,{cuts:m.buckets.flatMap(b=>b.cuts)},true);
+   if(!html.includes('class="cut-assembly-svg"')||!html.includes('class="cut-swatch"'))return '';
+   return '<div class="cw-miniature">'+html+'</div>';
  }
  function compactProfile(m,mono){
    if(m.pletina)return compactFlat(m,mono);
    const w=compactWorkshop(m),v=w.view;
    return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>'+m.buckets.length+' barras · '+w.pieces+' piezas · '+E(m.descending?'Largas + retales':m.cutMode==='series'?'Serie':'Ahorro')+'</small></h2>'+
-      (m.descending?'<h3>1. Cortar barras nuevas</h3>':'<h3>Cortar cada barra como se indica · repetir la cantidad de la izquierda</h3>')+
+      compactMiniature(w)+(m.descending?'<h3>1. Cortar barras nuevas</h3>':'')+
       compactTable(v,w.stock,false,mono)+
       (m.descending?'<h3>2 · Guardar estos retales (marcar código y longitud)</h3>'+compactInventory(w.retals,true)+'<h3>3 · Al finalizar las barras nuevas, cortar los retales</h3>'+compactTable(v,w.retalRows,true,mono):'')+
       '<h3>Sobrantes finales</h3>'+compactInventory(w.final)+'</section>';
@@ -1449,29 +1518,49 @@ window.LDHFabricationEstimateV1=(()=>{
  .cw-profile h2{font-size:19px;margin:6px 0 8px;padding:5px 0;border-bottom:2px solid currentColor;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px;break-after:avoid}
  .cw-profile h2 small{font-size:12px;font-weight:600}
  .cw-profile h3{font-size:13px;margin:10px 0 5px;break-after:avoid}
+ .cw-pattern{padding:7px 0 8px;border-bottom:1px solid #aeb9c1;break-inside:avoid;page-break-inside:avoid}
+ .cw-pattern-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px}
+ .cw-pattern-id strong{font-size:19px}.cw-pattern-id small{font-size:11px;margin-left:5px}
+ .cw-pattern-rest{font-size:12px}
+ .cw-stock-strip{display:block;width:100%;height:auto;margin:3px 0;color:#172734;overflow:visible}
+ .cw-cut-legend{display:flex;flex-wrap:wrap;gap:3px 11px;font-size:11px;line-height:1.35;align-items:center}
+ .cw-cut-entry{display:inline-flex;align-items:center;gap:4px;max-width:100%;flex-wrap:wrap}
+ .cw-cut-entry .cut-swatch,.cw-miniature .cut-swatch{display:inline-block;width:11px;height:11px;flex:none;margin:0 2px 0 0;vertical-align:-1px}
+ .cw-bar-checks{display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:5px}
+ .cw-bar-checks label{display:inline-flex;align-items:center;gap:3px;font-size:10px;color:inherit;margin:0;white-space:nowrap;font-weight:400}
+ .cw-inventory{display:flex;flex-wrap:wrap;gap:5px 7px;font-size:11px}
+ .cw-retal-card{display:flex;flex-direction:column;gap:2px;min-width:76px;text-align:center;border:1px solid #aab4bb;padding:5px 9px;break-inside:avoid;border-radius:3px}
+ .cw-retal-card b{font-size:12px}.cw-retal-card small{font-size:10px}
+ .cw-miniature{break-inside:avoid;page-break-inside:avoid;margin:3px 0 5px}
+ .cw-miniature .cut-assembly{margin:0;padding:0;border:0}
+ .cw-miniature .cut-assembly-grid{display:flex;gap:8px;justify-content:center}
+ .cw-miniature .cut-assembly-model{flex:1;min-width:0;text-align:center}
+ .cw-miniature .cut-assembly-svg{height:110px;width:100%;display:block}
+ .cw-miniature .cut-assembly-name{font-size:10px;font-weight:600}
+ .cw-miniature .cut-assembly-label,.cw-miniature .cut-assembly-legend,.cw-miniature .cut-assembly-caption{display:none}
  .cw-row{display:grid;grid-template-columns:104px minmax(0,1fr) 92px;align-items:center;gap:7px;padding:5px 0;border-bottom:1px solid #8797a4;break-inside:avoid}
  .cw-repeat{line-height:1.05}.cw-repeat strong{display:block;font-size:23px;letter-spacing:-.7px}.cw-repeat small{display:block;font-size:10px;margin-top:3px}
  .cw-pieces{display:flex;flex-wrap:wrap;gap:4px;align-items:flex-start}
  .cw-piece{flex:1 1 92px;min-width:80px;text-align:center;max-width:100%}
  .cw-piece-body{position:relative;display:grid;place-items:center;min-height:25px;padding:4px 9px;color:#172734;isolation:isolate}
  .cw-piece-body svg{position:absolute;inset:0;width:100%;height:100%;z-index:-1}
- .cw-piece-body b{font-size:12px;white-space:nowrap;line-height:1.1}
+ .cw-piece-body b{font-size:12px;white-space:nowrap;line-height:1.1;background:#ffffffd8;padding:1px 3px}
  .cw-ends{font-size:10px;line-height:1.15;padding:2px 0;overflow-wrap:anywhere}
  .cw-result{text-align:right}.cw-result small,.cw-result b{display:block}.cw-result small{font-size:10px}.cw-result b{font-size:12px}.cw-result label{display:flex;justify-content:flex-end;align-items:center;gap:4px;font-size:10px;margin-top:3px}
- .cw-inventory{display:flex;flex-wrap:wrap;gap:4px 6px;font-size:11px}.cw-inventory span{border:1px solid #8797a4;padding:3px 5px;break-inside:avoid;border-radius:3px}
- .cw-note{font-size:11px}.cw-check{width:13px!important;height:13px!important;min-width:0!important;margin:0!important}
+ .cw-note{font-size:11px}.cw-check{width:13px!important;height:13px!important;min-width:0!important;margin:0!important;flex:none}
  .cw-ref-table{font-size:11px;line-height:1.4}.cw-ref-table td{vertical-align:top;padding:4px;border-bottom:1px solid #8797a4}
  body.cw-print-page{font:12px Arial,sans-serif;color:#14202b;background:#fff;margin:12px auto;width:min(192mm,calc(100% - 24px))}
+ .cw-print-page *{box-sizing:border-box}
  .cw-print-page .cw-intro{border-bottom:1px solid #8797a4;padding-bottom:4px}.cw-print-actions{padding:5px 0}
  .cw-print-page .cw-row{grid-template-columns:76px minmax(0,1fr) 76px;gap:5px}
  .cw-print-page .cw-piece{flex-basis:86px;min-width:76px}
  @media(max-width:550px){.cw-row{grid-template-columns:58px minmax(0,1fr) 65px;gap:4px}.cw-repeat strong{font-size:19px}.cw-piece{flex-basis:75px;min-width:68px}.cw-piece-body b{font-size:11px}}
- @media print{body.cw-print-page{margin:0;width:auto;font:11px Arial,sans-serif;color:#111;background:#fff;print-color-adjust:exact;-webkit-print-color-adjust:exact}.cw-print-actions{display:none}.cw-intro{break-inside:avoid}.cw-profile{margin:6px 0 12px}.cw-profile h2{font-size:15px;margin:4px 0 5px}.cw-profile h3{font-size:11px;margin:6px 0 3px}.cw-profile h2 small{font-size:10px}.cw-row{padding:3px 0;gap:5px}.cw-repeat strong{font-size:19px}.cw-repeat small,.cw-ends,.cw-result small{font-size:9px}.cw-piece-body{min-height:21px;padding:3px 7px}.cw-piece-body b{font-size:11px}.cw-result b{font-size:11px}.cw-check{appearance:none;border:1px solid #444}.cw-inventory{font-size:10px}.cw-inventory span{padding:2px 4px}.cw-profile h2,.cw-profile h3{break-after:avoid}}
+ @media print{body.cw-print-page{margin:0;width:auto;font:11px Arial,sans-serif;color:#111;background:#fff;print-color-adjust:exact;-webkit-print-color-adjust:exact}.cw-print-actions{display:none}.cw-intro{break-inside:avoid}.cw-profile{margin:6px 0 12px}.cw-profile h2{font-size:15px;margin:4px 0 5px}.cw-profile h3{font-size:11px;margin:6px 0 3px}.cw-profile h2 small{font-size:10px}.cw-pattern{padding:5px 0 6px}.cw-pattern-id strong{font-size:17px}.cw-pattern-head,.cw-pattern-rest{font-size:11px}.cw-pattern-id small,.cw-cut-legend{font-size:11px}.cw-miniature .cut-assembly-svg{height:95px}.cw-row{padding:3px 0;gap:5px}.cw-repeat strong{font-size:19px}.cw-repeat small,.cw-ends,.cw-result small{font-size:9px}.cw-piece-body{min-height:21px;padding:3px 7px}.cw-piece-body b,.cw-result b{font-size:11px}.cw-check{appearance:none;display:inline-grid;place-content:center;border:1px solid #444}.cw-check:checked:after{content:"✓";font-size:11px}.cw-retal-card{padding:3px 7px}.cw-profile h2,.cw-profile h3{break-after:avoid}}
  `;
  function printCompact(materials,title,warning){
    const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir.');return;}
    const body=materials.map(m=>compactProfile(m,true)).join('');
-   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C26</p><p class="cw-note">6.000 mm por barra · 2 mm por corte. Leer de izquierda a derecha. Dibujos esquemáticos, no a escala; las medidas en mm son las válidas. A/B: extremos de la pieza; Y/Z y +/−: plano y sentido del inglete. Comprobar extremos y longitud útil de los retales. Tolerancia Fusion: ±0,01 mm al entero más próximo, solo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C27</p><p class="cw-note">Barras de 6.000 mm · 2 mm por corte · izquierda → derecha. Longitudes a escala; extremos esquemáticos. A/B: extremos; Y/Z: plano y sentido del inglete. Sin descuento por corte común. Verificar extremos y retales. Fusion: ±0,01 mm al entero más próximo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
    w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
  }
 
@@ -1620,7 +1709,7 @@ window.LDHFabricationEstimateV1=(()=>{
    const outer=document.createElement('details');outer.className='ldh-cut-view';outer.innerHTML='<summary>✂ VER DISTRIBUCIÓN DE CORTES</summary><div class="cut-content"></div>';node.append(outer);
    outer.addEventListener('toggle',()=>{
      const holder=outer.querySelector('.cut-content');if(!outer.open||holder.dataset.loaded)return;holder.dataset.loaded='1';
-     if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}const legend=document.createElement('p');legend.className='ldh-cut-note';legend.textContent='Hoja visual: repetir la cantidad de barras de la izquierda; cortar las piezas de izquierda a derecha. Medidas y extremos en cada dibujo esquemático. Referencias y montaje aparte. Fusion: ±0,01 mm al entero más próximo con geometría verificada.';holder.append(legend);
+     if(warning){const p=document.createElement('p');p.className='ldh-cut-note';p.textContent=warning;holder.append(p);}const legend=document.createElement('p');legend.className='ldh-cut-note';legend.textContent='Longitudes a escala; extremos esquemáticos. Cortar de izquierda a derecha. Cada patrón indica cuántas barras repetir. Los colores y referencias coinciden con la hoja de montaje.';holder.append(legend);
      for(const m of materials){
        const d=document.createElement('details');d.innerHTML='<summary>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' — '+(m.pletina?'PLETINA · '+compactMm(m.mm)+' mm':m.buckets.length+' barras')+' · HOJA VISUAL</summary><div></div>';holder.append(d);
        d.addEventListener('toggle',()=>{if(d.open&&!d.dataset.loaded){d.dataset.loaded='1';const host=d.lastElementChild;
@@ -1639,9 +1728,9 @@ window.LDHFabricationEstimateV1=(()=>{
        block.querySelector('.cut-progress').textContent=done+' de '+all.length+' barras completadas';
      });
      const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR HOJA VISUAL A4';btn.onclick=()=>printCompact(materials,title,warning);holder.append(btn);
-     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C26';
+     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C27';
      diag.onclick=()=>{
-       const report={revision:'R20261223-C26',title,profiles:materials.map(m=>{
+       const report={revision:'R20261223-C27',title,profiles:materials.map(m=>{
          if(m.pletina)return {name:m.name,ironType:m.ironType,pletina:true,totalMm:m.mm,unavailable:!!m.unavailable,entries:flatRuns(m).map(({c,n})=>({cut:c,qty:n}))};
          const entries=new Map();
          for(const b of m.buckets)for(const cut of b.cuts){
@@ -1650,7 +1739,7 @@ window.LDHFabricationEstimateV1=(()=>{
          return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts})),realBars:m.buckets.map((b,i)=>({bar:i+1,used:b.used,cutOrder:b.cutOrder||'pattern',cuts:b.cuts})),stages:m.descending?m.stages.map(s=>({mm:s.mm,total:s.total,newBars:s.newBars,reusedBars:s.reusedBars,rows:s.rows})):undefined};
        })};
        const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C26.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C27.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
      };holder.append(diag);
    });
  }
