@@ -405,7 +405,7 @@ window.LDHFabricationEstimateV1=(()=>{
    let schedule=null;
    try{schedule=window.LDHCutViewR1?.estimateSchedule?.(row);}catch(_){}
    c.retals+=schedule?schedule.retals:descending?bs.reduce((n,b)=>n+Math.max(0,new Set((b.cuts||[]).map(c=>c.mm)).size-1),0):0;
-   c.cuts+=schedule?.extraCuts||0;c.sharedCuts+=schedule?.sharedCuts||0;
+   c.cuts+=schedule?.extraCuts||0;c.sharedCuts+=schedule?.sharedCuts||0;c.rotations=(c.rotations||0)+(schedule?.rotations||0);
    for(const cut of schedule?schedule.cuts:bs.flatMap(b=>b.cuts||[])){
     plannedPieces++;c.cuts++;const l=window.LDHCutViewR1?.stopLength?.(cut)||cut.mm;lengths.add(l);
     if(last===null)last=l;
@@ -530,7 +530,7 @@ window.LDHFabricationEstimateV1=(()=>{
   if(c.plates)c.unknown++;
   // Prefabricated/assembly-only recipes can legitimately have no saw cuts.
   if(!c.cuts)c.unknown++;
-  const cut=c.cuts*.85+c.angled*.65+c.bars*1.25+c.stops*.9+c.angles*.75+c.setups*3+c.retals*1.5;
+  const cut=c.cuts*.85+c.angled*.65+c.bars*1.25+c.stops*.9+c.angles*.75+c.setups*3+c.retals*1.5+(c.rotations||0)*.75;
   // Shared saw work is allocated by estimated cut-piece counts, preserving the
   // combined plan and its savings. Plate work and assembly use their own recipe.
   const effectiveCut=cutWeight?weightedCut/cutWeight:cutFactor;
@@ -751,7 +751,7 @@ window.LDHFabricationEstimateV1=(()=>{
    const exportBar=document.createElement('div');times.append(exportBar);window.LDHMaterialListsR1?.reportActions(exportBar,()=>report,'tiempos_fabricacion');results.append(times);
    if(e.overlapHours>0){const overlap=document.createElement('p');overlap.textContent='Solapamiento estimado de corte, preparación y montaje: '+hours(e.overlapHours)+' de reducción de plazo (disponibilidad progresiva de piezas).';results.append(overlap);}else if(settings.workers>1){const overlap=document.createElement('p');overlap.className='muted';overlap.textContent='Sin solapamiento aplicado: '+(e.release>=1?'sin varias piezas de corte disponibles progresivamente.':'no hay trabajo posterior aprovechable durante el corte.');results.append(overlap);}
    const metrics=document.createElement('p');const c=e.counts;
-   metrics.textContent=[['piezas del despiece',c.pieces],['operaciones de sierra',c.cuts],['ingletes compartidos',c.sharedCuts],['barras estimadas',c.bars],['ajustes iniciales de tope',c.setups],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
+   metrics.textContent=[['piezas del despiece',c.pieces],['operaciones de sierra',c.cuts],['ingletes compartidos',c.sharedCuts],['barras estimadas',c.bars],['ajustes iniciales de tope',c.setups],['cambios de tope estimados',c.stops],['cambios de ángulo detectados',c.angles],['retales intermedios reutilizados',c.retals],['giros de pieza',c.rotations||0]].map(([label,n])=>fmt(n)+' '+label).join(' · ');results.append(metrics);
    const evidence=document.createElement('p');evidence.textContent=[
     c.exactPieces?fmt(c.exactPieces)+' piezas con despiece exacto':'',
     c.prefabs?fmt(c.prefabs)+' prefabricados ('+fmt(c.prefabBodies)+' cuerpos) · sin corte, taladro ni soldadura interna; se tienen en cuenta sus contactos exteriores':'',
@@ -1272,9 +1272,9 @@ window.LDHFabricationEstimateV1=(()=>{
    for(const [index,b] of (buckets||[]).entries()){
      // Group identical known geometry and identical unresolved length slots.
      // Unknown ends remain unknown; this is a purchasing/length pattern only.
-     const signature=b.layoutV1?JSON.stringify([b.cuts.map(patternKey),b.layoutV1.segments.map(s=>[s.start,s.pose,s.sharedBefore])]):JSON.stringify(b.cuts.map(patternKey).sort());
+     const signature=b.layoutV1?JSON.stringify([b.cuts.map(patternKey),b.layoutV1.segments.map(s=>[s.start,s.pose,s.sharedBefore])]):JSON.stringify(b.cutOrder==='series'?b.cuts.map(patternKey):b.cuts.map(patternKey).sort());
      // Descending execution is scheduled by length, not by final pattern.
-     let p=known.get(signature);
+     let p=b.cutOrder==='series'?(patterns.at(-1)?.signature===signature?patterns.at(-1):null):known.get(signature);
      if(!p){p={bar:b,indices:[],members:[],signature};patterns.push(p);known.set(signature,p);}
      p.indices.push(index+1);p.members.push(b);
    }
@@ -1392,7 +1392,7 @@ window.LDHFabricationEstimateV1=(()=>{
        }
      }
      const pending=groupPatterns(m.buckets),patterns=[];let last=null,number=0;
-     if(m.buckets.some(b=>b.layoutV1))return {...m,ids,physicalTags,patterns:pending,previews:previewContexts(contexts)};
+     if(m.buckets.some(b=>b.layoutV1||b.cutOrder==='series'))return {...m,ids,physicalTags,patterns:pending,previews:previewContexts(contexts)};
      if(m.buckets.every(b=>b.cutOrder==='descending')){
        for(const p of pending){
          p.bar={...p.bar,cuts:p.bar.cuts.slice().sort((a,b)=>a.mm-b.mm||patternKey(a).localeCompare(patternKey(b)))};
@@ -1630,10 +1630,12 @@ window.LDHFabricationEstimateV1=(()=>{
    const view={...m,ids,physicalTags};
    const lengthKey=v=>Math.round(v*1e8)/1e8; // numerical noise only; never change a cut length
    const consumed=cs=>cs.reduce((sum,c)=>sum+c.mm+2,0);
-   const stock=new Map(),retalRows=new Map(),retals=new Map(),final=new Map();
+   const stock=new Map(),retalRows=new Map(),retals=new Map(),final=new Map(),series=m.buckets.some(b=>b.cutOrder==='series');
    const add=(target,input,cuts,out,barNumber,retal='',origin='',layout=null)=>{
-     const k=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin,layout?.segments.map(s=>[s.start,s.pose,s.sharedBefore])||null]);
-     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,layout,count:0,indices:[]};target.set(k,row);}row.count++;row.indices.push(barNumber);
+     const signature=JSON.stringify([lengthKey(input),cuts.map(patternKey),lengthKey(out),retal,origin,layout?.segments.map(s=>[s.start,s.pose,s.sharedBefore])||null]);
+     // Serie: only group consecutive identical executions, never reorder them.
+     let k=signature; if(series){const previous=[...target.values()].at(-1);k=previous?.signature===signature?previous.key:signature+'@'+barNumber;}
+     let row=target.get(k);if(!row){row={input,cuts,out,retal,origin,layout,count:0,indices:[],signature,key:k};target.set(k,row);}row.count++;row.indices.push(barNumber);
    };
    const retalClass=(mm,last)=>{
      const g=last.geometry;
@@ -1643,7 +1645,7 @@ window.LDHFabricationEstimateV1=(()=>{
      return retals.get(k);
    };
    for(const [barIndex,b] of m.buckets.entries()){
-     const cuts=b.layoutV1?b.cuts.slice():b.cuts.slice().sort(order),rest=Math.max(0,6000-b.used);
+     const cuts=b.layoutV1||series?b.cuts.slice():b.cuts.slice().sort(order),rest=Math.max(0,6000-b.used);
      if(!validStockLayout(b)||b.layoutV1&&m.descending)throw Error('Plan de corte incoherente');
      if(rest>1e-7){const k=lengthKey(rest),f=final.get(k)||{mm:rest,count:0};f.count++;final.set(k,f);}
      if(!m.descending){add(stock,6000,cuts,rest,barIndex+1,'','',b.layoutV1||null);continue;}
@@ -1656,11 +1658,20 @@ window.LDHFabricationEstimateV1=(()=>{
      add(stock,6000,primary,remaining,barIndex+1,bank?.id||'');
      if(tail.length){
        if(!bank||consumed(tail)>remaining+1e-7)throw Error('Retal insuficiente');
-       bank.used++;add(retalRows,remaining,tail,rest,barIndex+1,'',bank.id);
+       bank.used++;
+       let available=remaining;
+       const groups=new Map();
+       for(const c of tail){if(!groups.has(c.mm))groups.set(c.mm,[]);groups.get(c.mm).push(c);}
+       for(const [j,cs] of [...groups.values()].entries()){
+         const after=Math.max(0,available-consumed(cs));
+         add(retalRows,available,cs,after,barIndex+1,j<groups.size-1?bank.id:'',bank.id);
+         available=after;
+       }
+       if(Math.abs(available-rest)>1e-6)throw Error('Retal incoherente');
      }
    }
    const sortRows=rows=>[...rows.values()].sort((a,b)=>b.cuts[0].mm-a.cuts[0].mm||b.count-a.count||b.input-a.input);
-   return {view,types:[...types.values()],stock:sortRows(stock),retalRows:sortRows(retalRows),retals:[...retals.values()].sort((a,b)=>b.mm-a.mm),final:[...final.values()].sort((a,b)=>b.mm-a.mm),pieces:flat.length};
+   return {view,types:[...types.values()],stock:series?[...stock.values()]:sortRows(stock),retalRows:sortRows(retalRows),retals:[...retals.values()].sort((a,b)=>b.mm-a.mm),final:[...final.values()].sort((a,b)=>b.mm-a.mm),pieces:flat.length};
  }
  function compactMm(v){return Number(v).toLocaleString('es-ES',{maximumFractionDigits:6});}
  function compactRuns(cuts){
@@ -1790,8 +1801,8 @@ window.LDHFabricationEstimateV1=(()=>{
  function compactProfile(m,mono){
    if(m.pletina)return compactFlat(m,mono);
    const w=compactWorkshop(m),v=w.view;
-   return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>'+m.buckets.length+' barras · '+w.pieces+' piezas · '+E(m.descending?'Largas + retales':m.cutMode==='series'?'Serie':'Ahorro')+'</small></h2>'+
-      compactMiniature(w)+(m.descending?'<h3>1. Cortar barras nuevas</h3>':'')+
+   return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>'+m.buckets.length+' barras · '+w.pieces+' piezas · '+E(m.descending?'Largas + retales':(m.cutMode==='series'||m.buckets.some(b=>b.cutOrder==='series'))?'Serie':'Ahorro')+'</small></h2>'+
+      compactMiniature(w)+(m.buckets.some(b=>b.cutOrder==='series')?'<p class="cw-note">Seguir el orden de las barras y los tramos de izquierda a derecha. Completar cada barra antes de cargar la siguiente.</p>':'')+(m.descending?'<h3>1. Cortar barras nuevas</h3>':'')+
       compactTable(v,w.stock,false,mono)+
       (m.descending?'<h3>2 · Guardar estos retales (marcar código y longitud)</h3>'+compactInventory(w.retals,true)+'<h3>3 · Al finalizar las barras nuevas, cortar los retales</h3>'+compactTable(v,w.retalRows,true,mono):'')+
       '<h3>Sobrantes finales</h3>'+compactInventory(w.final)+'</section>';
@@ -1844,7 +1855,7 @@ window.LDHFabricationEstimateV1=(()=>{
  function printCompact(materials,title,warning){
    const w=window.open('','_blank');if(!w){alert('Permite ventanas emergentes para imprimir.');return;}
    const body=materials.map(m=>compactProfile(m,true)).join('');
-   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C28</p><p class="cw-note">Barras de 6.000 mm · disco de 2 mm · izquierda → derecha. Longitudes a escala; A/B: extremos, Y/Z: plano y sentido. Ingletes compartidos señalados en el patrón; giro indicado respecto a la geometría de Fusion. Verificar extremos y retales. Fusion: ±0,01 mm al entero más próximo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
+   w.document.open();w.document.write('<!doctype html><html lang="es"><meta charset="utf-8"><title>LDH · Hoja compacta de taller</title><style>'+compactCSS+'</style><body class="cw-print-page"><div class="cw-print-actions"><button id="printNow">Imprimir / Guardar PDF</button></div><div class="cw-intro"><h1 style="font-size:17px;margin:0 0 4px">LDH · HOJA VISUAL DE CORTE</h1><p style="margin:2px 0">'+E(title)+' · R20261223-C29</p><p class="cw-note">Barras de 6.000 mm · disco de 2 mm · izquierda → derecha. Longitudes a escala; A/B: extremos, Y/Z: plano y sentido. Ingletes compartidos señalados en el patrón; giro indicado respecto a la geometría de Fusion. Verificar extremos y retales. Fusion: ±0,01 mm al entero más próximo con geometría verificada.</p>'+(warning?'<p class="cw-note"><b>'+E(warning)+'</b></p>':'')+'</div>'+body+'</body></html>');w.document.close();
    w.document.getElementById('printNow').onclick=()=>w.print();w.focus();
  }
 
@@ -2012,9 +2023,9 @@ window.LDHFabricationEstimateV1=(()=>{
        block.querySelector('.cut-progress').textContent=done+' de '+all.length+' barras completadas';
      });
      const btn=document.createElement('button');btn.type='button';btn.className='btn';btn.textContent='IMPRIMIR HOJA VISUAL A4';btn.onclick=()=>printCompact(materials,title,warning);holder.append(btn);
-     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C28';
+     const diag=document.createElement('button');diag.type='button';diag.className='btn';diag.textContent='DESCARGAR DIAGNÓSTICO DE CORTES · C29';
      diag.onclick=()=>{
-       const report={revision:'R20261223-C28',title,profiles:materials.map(m=>{
+       const report={revision:'R20261223-C29',title,profiles:materials.map(m=>{
          if(m.pletina)return {name:m.name,ironType:m.ironType,pletina:true,totalMm:m.mm,unavailable:!!m.unavailable,entries:flatRuns(m).map(({c,n})=>({cut:c,qty:n}))};
          const entries=new Map();
          for(const b of m.buckets)for(const cut of b.cuts){
@@ -2023,35 +2034,81 @@ window.LDHFabricationEstimateV1=(()=>{
          return {name:m.name,ironType:m.ironType,bars:m.buckets.length,patterns:m.patterns.length,entries:[...entries.values()],distribution:m.patterns.map(p=>({bars:p.indices,cuts:p.bar.cuts})),realBars:m.buckets.map((b,i)=>({bar:i+1,used:b.used,cutOrder:b.cutOrder||'pattern',cuts:b.cuts,layoutV1:b.layoutV1})),stages:m.descending?m.stages.map(s=>({mm:s.mm,total:s.total,newBars:s.newBars,reusedBars:s.reusedBars,rows:s.rows})):undefined};
        })};
        const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C28.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+       const a=document.createElement('a');a.href=url;a.download='LDH_DIAGNOSTICO_CORTES_C29.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
      };holder.append(diag);
    });
  }
- // Read-only schedule for fabrication time estimation; does not affect the report.
- function estimateSchedule(row){
-   if(row.buckets.some(b=>b.layoutV1)){
-     const cuts=[];let extraCuts=0,sharedCuts=0;
-     for(const b of row.buckets){
-       if(!b.layoutV1){cuts.push(...b.cuts);continue;}
-       if(!validStockLayout(b))throw Error('Plan físico inválido');
-       extraCuts+=b.layoutV1.operations-b.cuts.length;sharedCuts+=b.layoutV1.shared;
-       for(const [i,c] of b.cuts.entries()){
-         const p=b.layoutV1.segments[i].pose;
-         cuts.push({...c,geometry:{...c.geometry,endA:p.a,endB:p.b}});
-       }
+ // The printed rows are the execution schedule, including retal reloads.
+ function scheduleCuts(rows){
+   const cuts=[];let extraCuts=0,sharedCuts=0,rotations=0;
+   for(const r of rows)for(let repeat=0;repeat<r.count;repeat++){
+     if(!r.layout){cuts.push(...r.cuts);continue;}
+     extraCuts+=r.layout.operations-r.cuts.length;sharedCuts+=r.layout.shared;
+     for(const [i,c] of r.cuts.entries()){
+       const p=r.layout.segments[i].pose;
+       if(p.reverse)rotations++;
+       cuts.push({...c,geometry:{...c.geometry,endA:p.a,endB:p.b}});
      }
-     return {cuts,retals:0,extraCuts,sharedCuts};
    }
-   const m=prepare([row],[])[0];
-   if(m.descending)return {cuts:m.stages.flatMap(stage=>stage.groups.flatMap(g=>g.allCuts)),retals:m.stages.reduce((n,t)=>n+t.reusedBars,0)};
-   const cuts=[];
-   for(const p of m.patterns)for(let i=0;i<p.indices.length;i++){
-     const sequence=p.alternate&&i%2?p.bar.cuts:p.bar.cuts.slice().reverse();
-     for(const c of sequence)cuts.push(c);
-   }
-   return {cuts,retals:0};
+   return {cuts,extraCuts,sharedCuts,rotations};
  }
- window.LDHCutViewR1={annotate,mount,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule};
+ function estimateSchedule(row){
+   const m=prepare([row],[])[0],w=compactWorkshop(m);
+   return {...scheduleCuts(w.stock.concat(w.retalRows)),retals:w.retalRows.reduce((n,r)=>n+r.count,0)};
+ }
+ // Use the same cutting-time coefficients as the fabrication estimator.
+ // Patterns are only a final tie-breaker, not the optimization target.
+ function seriesExecution(buckets,identity,geometryOf){
+   const id=identity||patternKey,gof=geometryOf||(c=>c.geometry);
+   const length=c=>nominalLength(c.mm);
+   const make=b=>{
+     if(b.layoutV1)return {b,variants:[b.cuts],key:JSON.stringify(b.cuts.map(id))};
+     const cs=b.cuts.slice().sort((a,b)=>length(b)-length(a)||id(a).localeCompare(id(b)));
+     const groups=new Map();for(const c of cs){const l=length(c);if(!groups.has(l))groups.set(l,[]);groups.get(l).push(c);}
+     const gs=[...groups.values()],variants=[cs,gs.slice().reverse().flat()];
+     return {b,groups:gs,variants,key:JSON.stringify(cs.map(id).sort())};
+   };
+   const queue=buckets.map(make),ordered=[],patterns=new Set(queue.map(x=>x.key));
+   const entries=item=>item.groups?item.groups.map(g=>length(g[0])):[length(item.variants[0][0])];
+   const available=new Map();for(const item of queue)for(const l of entries(item))available.set(l,(available.get(l)||0)+1);
+   let last=null,angle=null,stops=0,angles=0,angled=0,operations=0,rotations=0;
+   const akey=e=>JSON.stringify([Number((Number(e.slopeY)||0).toFixed(3)),Number((Number(e.slopeZ)||0).toFixed(3))]);
+   const startAngle=(item,c)=>{const e=item.b.layoutV1?.segments[0]?.pose.a||gof(c)?.endA;return e?akey(e):null;};
+   while(queue.length){
+     let winner=null;
+     // Bound look-ahead on very large orders. Never change geometry or split a bar.
+     for(let i=0;i<Math.min(queue.length,300);i++){
+       const item=queue[i],variants=item.variants.slice();
+       if(last!==null&&item.groups?.length>2){
+         const g=item.groups.find(g=>length(g[0])===last);
+         if(g)variants.push(g.concat(item.groups.filter(x=>x!==g).flat()),g.concat(item.groups.filter(x=>x!==g).reverse().flat()));
+       }
+       for(const cs of variants){
+         if(!cs.length)continue;
+         const entry=length(cs[0]),exit=length(cs.at(-1)),a=startAngle(item,cs[0]);
+         const matching=(available.get(exit)||0)>(entries(item).includes(exit)?1:0);
+         const rank=(last!==null&&Math.abs(last-entry)>.050000001?.9:0)+(angle!==null&&a!==null&&angle!==a?.75:0)+(queue.length>1&&!matching?.3:0);
+         if(!winner||rank<winner.rank)winner={i,cs,rank};
+       }
+       if(winner?.rank===0)break;
+     }
+     const item=queue.splice(winner.i,1)[0],b={...item.b,cuts:winner.cs,cutOrder:'series'};
+     for(const l of entries(item))available.set(l,(available.get(l)||0)-1);
+     ordered.push(b);operations+=b.layoutV1?.operations??b.cuts.length;
+     for(const [i,c] of b.cuts.entries()){
+       const l=length(c);if(last===null)last=l;else if(Math.abs(last-l)>.050000001){stops++;last=l;}
+       const pose=b.layoutV1?.segments[i]?.pose,g=pose?{endA:pose.a,endB:pose.b}:gof(c);
+       if(pose?.reverse)rotations++;
+       if(g?.endA&&g?.endB){
+         for(const e of [g.endA,g.endB]){const a=akey(e);if(angle!==null&&angle!==a)angles++;angle=a;}
+         if([g.endA,g.endB].some(e=>Math.abs(Number(e.angleDeg)-90)>.1))angled++;
+       }else angle=null;
+     }
+   }
+   const minutes=operations*.85+angled*.65+ordered.length*1.25+stops*.9+angles*.75+rotations*.75;
+   return {buckets:ordered,metric:[Math.round(minutes*1000000)/1000000,stops,ordered.length,angles,rotations,patterns.size]};
+ }
+ window.LDHCutViewR1={annotate,mount,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule,seriesExecution};
 })();
 </script>
 
@@ -2147,8 +2204,15 @@ window.LDHFabricationEstimateV1=(()=>{
       const series=window.LDHSeriesMode==='series';
       const material=reduceBarCount(cuts,barMm,kerf,repeatPatternPlan(cuts,barMm,kerf,base,identify,false,base.buckets.length),identify);
       if(!series)return window.LDHCutViewR1?.improveMaterialPlan?.(cuts,material,barMm,kerf,identify,geometryOf)||material;
-      const improved=seriesPlan(cuts,barMm,kerf,material,identify);
-      return repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,seriesBarLimit(material.buckets.length));
+      const physical=window.LDHCutViewR1?.improveMaterialPlan?.(cuts,material,barMm,kerf,identify,geometryOf)||material;
+      const limit=seriesBarLimit(physical.buckets.length);
+      const improved=seriesPlan(cuts,barMm,kerf,material,identify,geometryOf,limit);
+      const normal=repeatPatternPlan(cuts,barMm,kerf,improved,identify,true,limit,geometryOf);
+      const candidates=[physical,normal].filter(p=>p.buckets.length<=limit);
+      const ranked=candidates.map(p=>({p,...window.LDHCutViewR1.seriesExecution(p.buckets,identify,geometryOf)}));
+      ranked.sort((a,b)=>metricCompare(a.metric,b.metric));
+      const best=ranked[0];
+      return {...best.p,buckets:best.buckets};
     }
     const canonicalIdentity=identity||window.LDHCutViewR1?.patternKey;
     const originalIdentity=rawIdentity||(!identity?window.LDHCutViewR1?.rawPatternKey:null);
@@ -2475,7 +2539,8 @@ window.LDHFabricationEstimateV1=(()=>{
     const percent=['0%','2%','5%','10%'].includes(allowance)?parseInt(allowance,10):2;
     return bars+Math.floor(bars*percent/100);
   }
-  function repeatPatternPlan(cuts,cap,kerf,base,identity,series,limit){
+  function metricCompare(a,b){for(let i=0;i<a.length;i++){if(a[i]!==b[i])return a[i]-b[i];}return 0;}
+  function repeatPatternPlan(cuts,cap,kerf,base,identity,series,limit,geometryOf){
     if(cuts.length>5000||base.buckets.length>300)return base;
     const identify=identity||(x=>String(x.mm));
     const keys=new Map(cuts.map(c=>[c,identify(c)])),id=x=>keys.get(x)??identify(x);
@@ -2514,16 +2579,17 @@ window.LDHFabricationEstimateV1=(()=>{
     }
     const patterns=[...pool.values()];
     const score=bs=>{
+      if(series)return window.LDHCutViewR1.seriesExecution(bs,id,geometryOf).metric;
       const unique=new Set();let changes=0;
       for(const b of bs){unique.add(JSON.stringify(b.cuts.map(id).sort()));changes+=Math.max(0,new Set(b.cuts.map(c=>c.mm)).size-1);}
-      return series?[unique.size,changes,bs.length]:[bs.length,unique.size,changes];
+      return [bs.length,unique.size,changes];
     };
-    const better=(a,b)=>a[0]<b[0]||(a[0]===b[0]&&(a[1]<b[1]||(a[1]===b[1]&&a[2]<b[2])));
+    const better=(a,b)=>metricCompare(a,b)<0;
     let best=base.buckets,bm=score(best),work=0,seed=421;
     const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
     function consider(bs){
       if(!bs.length||bs.length>limit||bs.some(b=>!b.cuts.length||b.used>cap+1e-8))return;
-      const s=score(bs);if(better(s,bm)){best=bs;bm=s;}
+      const s=score(bs);if(best.length>limit||better(s,bm)){best=bs;bm=s;}
     }
     const direct=descendingPlan(cuts,cap,kerf,id,false);if(!direct.rejected.length)consider(direct.buckets);
     // Deterministic bounded pattern search, including orders with >24 types.
@@ -2562,34 +2628,29 @@ window.LDHFabricationEstimateV1=(()=>{
     }
     return {...base,buckets:best,remainder:best.reduce((s,b)=>s+Math.max(0,cap-b.used),0)};
   }
-  function seriesPlan(cuts,cap,kerf,base,identity){
+  function seriesPlan(cuts,cap,kerf,base,identity,geometryOf,limit=seriesBarLimit(base.buckets.length)){
     if(cuts.length>1800||base.buckets.length>180)return base;
     const id=identity||(x=>JSON.stringify([x.mm,x.ref||'']));
     const map=new Map();
     for(const x of cuts){const k=id(x);if(!map.has(k))map.set(k,{k,items:[],size:0});const t=map.get(k);t.items.push(x);t.size=Math.max(t.size,x.mm+kerf);}
     const types=[...map.values()].sort((a,b)=>b.size-a.size||a.k.localeCompare(b.k)),n=types.length;
     if(n>24)return base;
-    const demand=types.map(t=>t.items.length),limit=seriesBarLimit(base.buckets.length);
+    const demand=types.map(t=>t.items.length);
     const stop=x=>window.LDHCutViewR1?.stopLength(x)??x.mm;
-    const metric=bs=>{
-      const groups=new Map();
-      for(const b of bs){const k=JSON.stringify(b.cuts.map(id).sort());if(!groups.has(k))groups.set(k,{n:0,stops:[...new Set(b.cuts.map(stop))]});groups.get(k).n++;}
-      // With alternating direction, each repeated pattern needs only
-      // its internal distinct stop changes plus at most one per group.
-      return [groups.size,[...groups.values()].reduce((s,g)=>s+g.n*(g.stops.length-1),0)+Math.max(0,groups.size-1),bs.length];
-    };
+    const metric=bs=>window.LDHCutViewR1.seriesExecution(bs,id,geometryOf).metric;
     let best=base.buckets,bm=metric(best);
-    const initial=bm.slice();
-    // Series: pattern count first, then stop changes, then bar count.
-    // Keep the existing +2% cap and never add bars without a setup benefit.
-    const better=(a,b)=>a[0]<b[0]||(a[0]===b[0]&&(a[1]<b[1]||(a[1]===b[1]&&a[2]<b[2])));
+    const better=(a,b)=>metricCompare(a,b)<0;
     const consider=bs=>{
       if(!bs.length||bs.length>limit||bs.some(b=>!b.cuts.length||b.used>cap+1e-8))return;
       const m=metric(bs);
-      if(!better(m,bm))return;
-      if(bs.length>base.buckets.length&&m[0]>=initial[0]&&m[1]>=initial[1])return;
+      if(best.length<=limit&&!better(m,bm))return;
       best=bs;bm=m;
     };
+    // Explicit homogeneous candidate: a few extra patterns are acceptable
+    // when the same stop can be used across entire consecutive bars.
+    const homogeneous=[];
+    for(const t of types){let b=null;for(const c of t.items){if(!b||b.used+c.mm+kerf>cap+1e-8){b={used:0,cuts:[]};homogeneous.push(b);}b.cuts.push(c);b.used+=c.mm+kerf;}}
+    consider(homogeneous);
     const monotone=descendingPlan(cuts,cap,kerf,id,false);
     if(!monotone.rejected.length)consider(monotone.buckets);
     const patterns=[],q=Array(n).fill(0);let nodes=0;
@@ -2637,7 +2698,7 @@ window.LDHFabricationEstimateV1=(()=>{
     const anchor=document.getElementById('conceptSelect');
     if(!anchor||document.getElementById('ldhSeriesMode'))return;
     const box=document.createElement('div');box.className='no-print';box.style.cssText='margin:10px 0;padding:10px;border:1px solid #38506a;border-radius:8px';
-    box.innerHTML='<label for="ldhSeriesMode">OPTIMIZACIÓN DE CORTES</label><select id="ldhSeriesMode"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhSeriesExtraWrap" hidden><label for="ldhSeriesExtra">Máximo de barras adicionales por perfil</label><select id="ldhSeriesExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small style="display:block">Serie prioriza menos patrones dentro del margen elegido. De mayor a menor: cortar las largas de barras nuevas, guardar y aprovechar los retales al final. La cantidad real de barras se incluye en el cálculo.</small>';
+    box.innerHTML='<label for="ldhSeriesMode">OPTIMIZACIÓN DE CORTES</label><select id="ldhSeriesMode"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos cambios de sierra</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhSeriesExtraWrap" hidden><label for="ldhSeriesExtra">Máximo de barras adicionales por perfil</label><select id="ldhSeriesExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small style="display:block">Serie prioriza el tiempo de sierra: cambios de tope, barras y ángulos dentro del margen elegido. De mayor a menor: cortar las largas de barras nuevas, guardar y aprovechar los retales al final. La cantidad real de barras se incluye en el cálculo.</small>';
     anchor.parentElement.after(box);
     const mode=box.querySelector('#ldhSeriesMode'),extra=box.querySelector('#ldhSeriesExtra'),wrap=box.querySelector('#ldhSeriesExtraWrap');
     extra.value=window.LDHSeriesExtra;
@@ -5135,7 +5196,7 @@ function initQuick(){
   section.id='ldhQuickComposite';section.className='card no-print';
   section.innerHTML='<div class="toolbar"><button class="btn" type="button" id="ldhQuickBack">← Cálculo individual</button></div>'+
    '<h2>'+title+' <span class="pill">R6</span></h2><p class="muted">Sin OT ni envío a Preparación. Las recetas originales no se modifican.</p>'+
-   '<div style="max-width:330px;margin:12px 0"><label for="ldhQuickOpt">Optimización de cortes</label><select id="ldhQuickOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhQuickExtraWrap" hidden><label for="ldhQuickExtra">Máximo adicional por perfil</label><select id="ldhQuickExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div></div>'+
+   '<div style="max-width:330px;margin:12px 0"><label for="ldhQuickOpt">Optimización de cortes</label><select id="ldhQuickOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos cambios de sierra</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhQuickExtraWrap" hidden><label for="ldhQuickExtra">Máximo adicional por perfil</label><select id="ldhQuickExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div></div>'+
    '<div id="ldhQuickParts"></div><p class="muted" id="ldhQuickState" role="status"></p>'+
    '<div class="toolbar"><button class="btn" type="button" id="ldhQuickAdd">'+(mode==='variable'?'+ Añadir variante':'+ Añadir concepto')+'</button><button class="btn green" type="button" id="ldhQuickRun">Calcular</button></div>'+
    '<div id="ldhQuickResult" hidden><h3>Resumen conjunto del material</h3><div id="ldhBulkMaterialLists"></div><div id="ldhBulkErrors"></div><div id="ldhBulkCutView" class="no-print" hidden></div></div>';
@@ -5265,7 +5326,7 @@ function init(){
  const sect=document.createElement('section');sect.className='card';sect.id='ldhBulkCalc';
  sect.innerHTML=`<h2>${payload.standardComponentOrderV1?'Cálculo estándar · Opciones':'🧩 Cálculo conjunto'} · ${esc(payload.masterReference)} <span class="pill">R5</span></h2>
  <p class="muted">${payload.parts.length} ${payload.standardComponentOrderV1?'componentes solicitados · Una OT, una ficha de preparación.':'partidas · Conservamos las recetas sin modificarlas.'}</p>
- <div class="no-print" style="max-width:480px;margin:12px 0"><label for="ldhBulkOpt">Optimización de cortes</label><select id="ldhBulkOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos patrones</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhBulkExtraWrap" hidden><label for="ldhBulkExtra">Máximo adicional por perfil</label><select id="ldhBulkExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small class="muted">De mayor a menor: barras nuevas primero y banco de retales al final.</small></div>
+ <div class="no-print" style="max-width:480px;margin:12px 0"><label for="ldhBulkOpt">Optimización de cortes</label><select id="ldhBulkOpt"><option value="material">Ahorro de material</option><option value="series">Fabricación en serie · menos cambios de sierra</option><option value="descending">De mayor a menor · piezas largas primero</option></select><div id="ldhBulkExtraWrap" hidden><label for="ldhBulkExtra">Máximo adicional por perfil</label><select id="ldhBulkExtra"><option value="0%">Sin barras adicionales</option><option value="2%">Hasta +2% (actual)</option><option value="1bar">Hasta 1 barra adicional</option><option value="5%">Hasta +5%</option><option value="10%">Hasta +10%</option></select></div><small class="muted">De mayor a menor: barras nuevas primero y banco de retales al final.</small></div>
  <label>Margen fijo por corte (mm)</label><input type="number" id="ldhBulkKerf" value="2" readonly style="max-width:140px">
  <div id="ldhBulkParts"></div>
  <p class="muted" id="ldhBulkRestoreStatus" role="status">Buscando despieces guardados y piezas explícitas en los conceptos...</p>
