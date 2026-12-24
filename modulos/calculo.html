@@ -1931,6 +1931,37 @@ window.LDHFabricationEstimateV1=(()=>{
    return legend+(technical?'<details class="cw-technical"><summary>Orientación de cortes</summary><div>'+technical+'</div></details>':'');
 
  }
+ // Show one drawing for consecutive A/B executions of the same bar.
+ // The actual schedule and original bar numbers remain untouched. Reversal
+ // means reverse the order of pieces, NOT mirror their individual mitres.
+ function combineReverseRows(rows){
+   const same=(a,b)=>!!a&&a.input===b.input&&Math.abs(a.out-b.out)<1e-6&&a.origin===b.origin&&a.retal===b.retal&&a.cuts.length===b.cuts.length;
+   const inverse=(a,b)=>{
+     if(!same(a,b)||!!a.layout!==!!b.layout)return false;
+     const n=a.cuts.length;
+     if(!b.cuts.every((c,i)=>c.mm===a.cuts[n-1-i].mm&&patternKey(c)===patternKey(a.cuts[n-1-i])))return false;
+     if(a.layout){
+       if(a.layout.shared!==b.layout.shared||a.layout.operations!==b.layout.operations)return false;
+       for(let i=0;i<n;i++){
+         const x=a.layout.segments[n-1-i],y=b.layout.segments[i];
+         if(JSON.stringify(x.pose)!==JSON.stringify(y.pose))return false;
+         if(!!y.sharedBefore!==(i>0&&!!a.layout.segments[n-i].sharedBefore))return false;
+       }
+     }
+     return true;
+   };
+   const result=[];
+   for(const r of rows){
+     const prev=result.at(-1);
+     if(prev&&same(prev,r)&&(prev.signature===r.signature||inverse(prev,r))){
+       const rev=prev.signature!==r.signature;
+       if(!prev.execution)prev.execution=prev.indices.map(n=>({n,reverse:false}));
+       prev.execution.push(...r.indices.map(n=>({n,reverse:rev})));
+       prev.indices.push(...r.indices);prev.count+=r.count;
+     }else result.push({...r,indices:r.indices.slice()});
+   }
+   return result;
+ }
  function compactTable(m,rows,isRetal,mono){
    if(!rows.length)return '<p class="cw-note">Ningún corte pendiente en este bloque.</p>';
    return '<div class="cw-rows">'+rows.flatMap(row=>{
@@ -1938,11 +1969,14 @@ window.LDHFabricationEstimateV1=(()=>{
      const blocks=[];
      for(let i=0;i<row.indices.length;i+=36){
        const indices=row.indices.slice(i,i+36),total=indices.length;
+       const executions=row.execution?.slice(i,i+36),mixed=row.execution?.some(e=>e.reverse);
+       const modeFor=j=>executions?.[j]?.reverse?'B':'A';
        const origin=isRetal?E(row.origin)+' · '+E(compactMm(row.input))+' mm':'· '+E(indices.map(n=>'B'+String(n).padStart(2,'0')).join(' - '));
        const remaining=E(compactMm(row.out))+' mm';
        blocks.push('<section class="cw-pattern"><div class="cw-pattern-head"><div class="cw-pattern-id"><strong>'+total+' ×</strong> '+(isRetal?(total===1?'retal':'retales'):(total===1?'barra':'barras'))+' <small>'+origin+'</small></div><div class="cw-pattern-rest">'+(row.retal?'Guardar '+E(row.retal)+': ':'Sobrante: ')+'<b>'+remaining+'</b></div></div>'+
          (row.layout?'<div class="cw-common"><b>'+row.layout.shared+' '+(row.layout.shared===1?'inglete compartido':'ingletes compartidos')+'</b> · '+row.layout.operations+' operaciones de sierra por barra</div>':'')+compactBarGraphic(m,row)+compactCutLegend(m,row.cuts,row.layout)+
-         '<div class="cw-bar-checks" aria-label="Control de '+(isRetal?'retales':'barras')+'">'+indices.map(n=>'<label><input class="cw-check" type="checkbox" aria-label="'+(isRetal?'Retal de barra ':'Barra ')+n+' cortada"> B'+String(n).padStart(2,'0')+'</label>').join('')+'</div></section>');
+         (mixed?'<p class="cw-note"><b>A:</b> orden del dibujo · <b>B:</b> orden inverso de las piezas, sobrante al final. Mantener los extremos y la orientación de cada pieza del dibujo.</p>':'')+
+         '<div class="cw-bar-checks" aria-label="Control de '+(isRetal?'retales':'barras')+'">'+indices.map((n,j)=>'<label><input class="cw-check" type="checkbox" aria-label="'+(isRetal?'Retal de barra ':'Barra ')+n+' cortada"> B'+String(n).padStart(2,'0')+(mixed?' · <b>'+modeFor(j)+'</b>':'')+'</label>').join('')+'</div></section>');
      }
      return blocks;
    }).join('')+'</div>';
@@ -1978,11 +2012,11 @@ window.LDHFabricationEstimateV1=(()=>{
  }
  function compactProfile(m,mono){
    if(m.pletina)return compactFlat(m,mono);
-   const w=numberedWorkshopForPrint(compactWorkshop(m)),v=w.view;
+   const w=numberedWorkshopForPrint(compactWorkshop(m)),v=w.view,stockRows=combineReverseRows(w.stock),retalRows=combineReverseRows(w.retalRows),hasReverse=stockRows.some(r=>r.execution?.some(e=>e.reverse));
    return '<section class="cw-profile"><h2>'+E(m.name)+(m.ironType?' · '+E(m.ironType):'')+' <small>'+m.buckets.length+' barras · '+w.pieces+' piezas · '+E(m.descending?'Largas + retales':(m.cutMode==='series'||m.buckets.some(b=>b.cutOrder==='series'))?'Serie':'Ahorro')+'</small></h2>'+
-      compactMiniature(w)+(m.buckets.some(b=>b.cutOrder==='series')?'<p class="cw-note">Seguir el orden de las barras y los tramos de izquierda a derecha. Completar cada barra antes de cargar la siguiente.</p>':'')+(m.descending?'<h3>1. Cortar barras nuevas</h3>':'')+
-      compactTable(v,w.stock,false,mono)+
-      (m.descending?'<h3>2 · Guardar estos retales (marcar código y longitud)</h3>'+compactInventory(w.retals,true)+'<h3>3 · Al finalizar las barras nuevas, cortar los retales</h3>'+compactTable(v,w.retalRows,true,mono):'')+
+      compactMiniature(w)+(m.buckets.some(b=>b.cutOrder==='series')?'<p class="cw-note">Seguir el orden de las barras y los tramos de izquierda a derecha'+(hasReverse?', salvo las barras B indicadas':'')+'. Completar cada barra antes de cargar la siguiente.</p>':'')+(m.descending?'<h3>1. Cortar barras nuevas</h3>':'')+
+      compactTable(v,stockRows,false,mono)+
+      (m.descending?'<h3>2 · Guardar estos retales (marcar código y longitud)</h3>'+compactInventory(w.retals,true)+'<h3>3 · Al finalizar las barras nuevas, cortar los retales</h3>'+compactTable(v,retalRows,true,mono):'')+
       '<h3>Sobrantes finales</h3>'+compactInventory(w.final)+'</section>';
  }
  const compactCSS=`
@@ -2379,6 +2413,80 @@ window.LDHFabricationEstimateV1=(()=>{
    const minutes=operations*.85+angled*.65+ordered.length*1.25+stops*.9+angles*.75+rotations*.75;
    return {buckets:ordered,metric:[Math.round(minutes*1000000)/1000000,stops,ordered.length,angles,rotations,patterns.size]};
  }
+ // Standardize repeated manufacturing patterns after packing, without
+ // changing the allocation, the stock budget or the verified mitre count.
+ function normalizeRepeatedPatterns(plan,mode,cap=6000,kerf=2,geometryOf){
+   if(!plan||plan.rejected.length||plan.buckets.length<2||plan.buckets.length>300||cap!==6000||kerf!==2)return plan;
+   const gof=geometryOf||(c=>c.geometry),roundKey=v=>Math.round(v*1e8)/1e8;
+   const cutKey=(c,g)=>JSON.stringify([c.mm,patternKey(g&&!c.geometry?{...c,geometry:g}:c)]);
+   const keys=b=>b.cuts.map((c,i)=>cutKey(c,c.geometry||b.layoutV1?.segments[i]?.geometry||gof(c)));
+   const shape=b=>JSON.stringify([keys(b).slice().sort(),roundKey(b.used),b.layoutV1?.shared||0]);
+   const strict=b=>JSON.stringify([keys(b),b.layoutV1?.segments.map(s=>[s.start,s.pose,s.sharedBefore])||null]);
+   const groups=new Map();
+   for(const b of plan.buckets){const k=shape(b);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(b);}
+   const repeated=[...groups.values()].some(bs=>bs.length>1&&new Set(bs.map(strict)).size>1);
+   const sequence=mode==='series'?plan.buckets.map(strict):[];
+   const separated=mode==='series'&&sequence.filter((k,i)=>i===0||k!==sequence[i-1]).length>new Set(sequence).size;
+   if(!repeated&&!separated)return plan;
+   function match(b,t){
+     if(strict(b)===strict(t))return b;
+     // Keep the actual cut objects (their origin, reference and geometry).
+     const own=new Map(),bk=keys(b);for(let i=0;i<bk.length;i++){if(!own.has(bk[i]))own.set(bk[i],[]);own.get(bk[i]).push({c:b.cuts[i],g:b.cuts[i].geometry||b.layoutV1?.segments[i]?.geometry||gof(b.cuts[i])});}
+     const es=[];for(const k of keys(t)){const e=own.get(k)?.shift();if(!e)return b;es.push(e);}
+     const cs=es.map(e=>e.c);
+     let next={...b,cuts:cs};
+     if(t.layoutV1){
+       if(!b.layoutV1)return b;
+       const states=es.map((e,i)=>stockPoses(e.c,e.g).find(p=>JSON.stringify(p)===JSON.stringify(t.layoutV1.segments[i].pose)));
+       if(states.some(p=>!p))return b;
+       const layout=physicalStockLayout(cs,states,t.layoutV1.segments.map(s=>s.sharedBefore),kerf);
+       if(!layout||layout.shared!==b.layoutV1.shared||layout.operations>b.layoutV1.operations||Math.abs(layout.used-b.used)>1e-6)return b;
+       layout.segments.forEach((v,i)=>v.geometry=es[i].g);
+       next={...next,layoutV1:layout,used:layout.used};
+     }
+     if(!validStockLayout(next,cap,kerf))return b;
+     if(mode==='descending'&&b.layoutV1){
+       const a=descendingBarStages(b,kerf),z=descendingBarStages(next,kerf);
+       if(a.length!==z.length||a.some((r,i)=>r.cuts[0].mm!==z[i].cuts[0].mm||Math.abs(r.used-z[i].used)>1e-6))return b;
+     }
+     return next;
+   }
+   const assessed=bs=>{
+     const m=prepare([{buckets:bs}],[])[0],w=compactWorkshop(m),x=scheduleCuts(w.stock.concat(w.retalRows),gof);
+     let stops=0,last=null;for(const c of x.cuts){const l=nominalLength(c.mm);if(last===null)last=l;else if(Math.abs(last-l)>.050000001){stops++;last=l;}}
+     const reloads=w.retalRows.reduce((n,r)=>n+r.count,0);
+     const cost=(x.cuts.length+x.extraCuts)*.85+x.angled*.65+bs.length*1.25+stops*.9+x.angles*.75+x.rotations*.75+reloads*1.5;
+     return {cost,blocks:w.stock.length+w.retalRows.length,stops,angles:x.angles,shared:x.sharedCuts,ops:x.cuts.length+x.extraCuts};
+   };
+   let best=plan.buckets,score=assessed(best);
+   const consider=bs=>{
+     const n=assessed(bs);
+     // No loss of shared cuts, no extra saw passes, no slower schedule.
+     if(n.shared!==score.shared||n.ops>score.ops||n.cost>score.cost+1e-7)return;
+     if(n.blocks<score.blocks||n.blocks===score.blocks&&n.cost<score.cost-1e-7){best=bs;score=n;}
+   };
+   for(const choose of ['first','common','last']){
+     const map=new Map();
+     for(const bs of groups.values()){
+       let t=bs[0];
+       if(choose==='last')t=bs.at(-1);
+       if(choose==='common'){
+         const counts=new Map();for(const b of bs){const k=strict(b);if(!counts.has(k))counts.set(k,{b,n:0});counts.get(k).n++;}
+         t=[...counts.values()].sort((a,b)=>b.n-a.n)[0].b;
+       }
+       for(const b of bs)map.set(b,match(b,t));
+     }
+     const next=plan.buckets.map(b=>map.get(b));consider(next);
+     if(mode==='series'){
+       // Also test consecutive batches of an identical physical execution.
+       // Same bar allocation, different order; accept only on real score.
+       const clustered=new Map();
+       for(const b of next){const k=strict(b);if(!clustered.has(k))clustered.set(k,[]);clustered.get(k).push(b);}
+       consider([...clustered.values()].flat());
+     }
+   }
+   return best===plan.buckets?plan:{...plan,buckets:best,remainder:best.reduce((n,b)=>n+Math.max(0,cap-b.used),0)};
+ }
  // Offer Serie the exact whole-bar execution already shown by Ahorro.
  // Preserve each bar's own traceability, even when its visual pattern repeats.
  function materialExecutionForSeries(plan){
@@ -2389,7 +2497,7 @@ window.LDHFabricationEstimateV1=(()=>{
      return {...b,cuts:b.layoutV1?b.cuts:b.cuts.slice().sort(order),cutOrder:'series'};
    }));
  }
- window.LDHCutViewR1={annotate,mount,legacySeriesOrder,materialExecutionForSeries,improveDescendingPlan,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule,seriesExecution};
+ window.LDHCutViewR1={annotate,mount,normalizeRepeatedPatterns,legacySeriesOrder,materialExecutionForSeries,improveDescendingPlan,improveMaterialPlan,validStockLayout,compactFlat,patternKey,rawPatternKey:key,stopLength:c=>nominalLength(c.mm),estimateSchedule,seriesExecution};
 })();
 </script>
 
@@ -2559,6 +2667,10 @@ window.LDHFabricationEstimateV1=(()=>{
           series={...saving,buckets:alternative.buckets};
         }else series={...series,buckets:current.buckets};
       }
+      // Presentation-friendly patterns are candidates, never replacements
+      // that trade material or verified cut time for a shorter report.
+      const normalize=(p,m)=>{try{return window.LDHCutViewR1.normalizeRepeatedPatterns(p,m,barMm,kerf,geometryOf);}catch(e){console.warn('[LDH patrones equivalentes: conservar plan]',e);return p;}};
+      saving=normalize(saving,'material');series=normalize(series,'series');descending=normalize(descending,'descending');
       const plans={material:saving,series,descending};
       comparedPlans.set(cuts,{plans});
       return plans[mode]||saving;
