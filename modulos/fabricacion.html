@@ -1421,7 +1421,7 @@ const firebaseConfig = {
 };
 
 const {initializeApp,getApps} = await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js");
-const {getFirestore,collection,doc,getDoc,getDocs,setDoc,onSnapshot,runTransaction,serverTimestamp} = await import("https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js");
+const {getFirestore,collection,doc,getDoc,getDocs,setDoc,onSnapshot,runTransaction,serverTimestamp} = await import("../ldh-fabricacion-firestore.mjs?v=200");
 
 // V4: este proyecto ya no depende de Auth anonimo. La Informativa lee este
 // mismo documento sin login; Fabricacion usa el mismo acceso directo y deja
@@ -2508,7 +2508,7 @@ setTimeout(hookApp, 1500);
   try{
     const {initializeApp,getApps} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js');
     const {getAuth,onAuthStateChanged,signInAnonymously} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js');
-    const {getFirestore,collection,doc,getDoc,getDocs,query,where,setDoc} = await import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js');
+    const {getFirestore,collection,doc,getDoc,getDocs,query,where,setDoc} = await import('../ldh-fabricacion-firestore.mjs?v=200');
     let app=getApps().find(a=>a.options&&a.options.projectId===firebaseConfig.projectId);
     if(!app) app=initializeApp(firebaseConfig,'ldh-workflow-v2-client');
     const auth=getAuth(app), db=getFirestore(app);
@@ -2652,7 +2652,7 @@ console.info('[Fabricación V10] Referencia visible separada de OT técnica; par
 
   const [{initializeApp,getApps},{getFirestore,doc,runTransaction,serverTimestamp}] = await Promise.all([
     import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),
-    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')
+    import('../ldh-fabricacion-firestore.mjs?v=200')
   ]);
   let app=getApps().find(a=>a&&a.options&&a.options.projectId===firebaseConfigV9.projectId);
   if(!app) app=initializeApp(firebaseConfigV9,'ldh-fabricacion-ref-sync-v9');
@@ -2933,7 +2933,7 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
 
   const [{initializeApp,getApps},{getFirestore,doc,runTransaction,getDoc,serverTimestamp}] = await Promise.all([
     import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),
-    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')
+    import('../ldh-fabricacion-firestore.mjs?v=200')
   ]);
   let app=getApps().find(a=>a&&a.options&&a.options.projectId===CFG.projectId);
   if(!app) app=initializeApp(CFG,'ldh-fabricacion-direct-v17');
@@ -3114,21 +3114,26 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
     const f=flow(item), now=Date.now(), r=tech(refOf(item));
     return {schema:1,workRef:r,displayRef:text(item&&item.ref)||r,orderId:text(item&&(item.agendaOrderId||item.orderId||item.workOrderId)),concept:text(item&&(item.concept||item.concepto)),company:text(item&&(item.company||item.empresa||item.empresaReceptora)),total:num(item&&(item.total||item.unidades||item.cantidad||item.uds)),flow:canon(f),fase:phase(f),revision:1,updatedAtMs:now,updatedAtISO:new Date(now).toISOString(),source,recentOperationIds:[]};
   }
-  const [{initializeApp,getApps},{getFirestore,doc,getDoc,setDoc,runTransaction,serverTimestamp}]=await Promise.all([import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')]);
+  const [{initializeApp,getApps},{getFirestore,doc,getDoc,setDoc,runTransaction,serverTimestamp,getFabricacionPhaseDoc}]=await Promise.all([import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),import('../ldh-fabricacion-firestore.mjs?v=200')]);
   let app=getApps().find(a=>a&&a.options&&a.options.projectId===CFG.projectId);if(!app)app=initializeApp(CFG,'ldh-fabricacion-phase-v19');
   const db=getFirestore(app), DOC=doc(db,'taller_data','fabricacion');
+  // R200: migration reads and adds only missing entries within one transaction.
+  // Never compact or discard legacy rows; the adapter partitions the exact data.
   async function migrate(){
-    const snap=await getDoc(DOC);if(!snap.exists())return 0;const pkg=snap.data()||{},existing=pkg.phaseFlowV19&&typeof pkg.phaseFlowV19==='object'?{...pkg.phaseFlowV19}:{};let added=0;
     const rows=Array.isArray(window.App?.allItems?.())?window.App.allItems():[];
-    const seen=new Set();for(const item of rows){const r=refOf(item),k=key(r);if(!r||!k||seen.has(k)||item.deleted)continue;seen.add(k);if(existing[k])continue;const legacy=bestLegacy(pkg,r)||item;existing[k]=entryFromItem({...item,...legacy,flow:canon(flow(legacy))});added++;}
-    if(added){const now=new Date().toISOString();await setDoc(DOC,{phaseFlowV19:existing,phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:now,source:'fabricacion_v19_migracion'},{merge:true});console.info('[Fabricación V19] mapa por OT creado ·',added,'refs');}
-    return added;
+    return runTransaction(db,async tx=>{
+      const snap=await tx.get(DOC);if(!snap.exists())return 0;const pkg=snap.data()||{},existing=pkg.phaseFlowV19&&typeof pkg.phaseFlowV19==='object'?pkg.phaseFlowV19:{};
+      const patch={},seen=new Set();let added=0;
+      for(const item of rows){const r=refOf(item),k=key(r);if(!r||!k||seen.has(k)||item.deleted||item.archived||window.LDH_isFabricacionDeletedRef?.(r))continue;seen.add(k);if(existing[k])continue;const legacy=bestLegacy(pkg,r)||item;if(legacy.deleted||legacy.archived)continue;patch['phaseFlowV19.'+k]=entryFromItem({...item,...legacy,flow:canon(flow(legacy))});added++;}
+      if(added)tx.update(DOC,{...patch,phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:new Date().toISOString(),source:'fabricacion_v19_migracion'});
+      return added;
+    });
   }
   let chain=Promise.resolve();
   const equalR197=(a,b)=>['fab','pintura','almacen','entregado'].every(k=>Math.abs(num(a?.[k])-num(b?.[k]))<0.000001);
   async function pendingR197(reference){
     await chain;
-    const snap=await getDoc(DOC);
+    const snap=await getFabricacionPhaseDoc(DOC,key(reference));
     if(!snap.exists()||snap.metadata?.fromCache)throw Error('Fabricación no confirmada en nube.');
     const entry=snap.data()?.phaseFlowV19?.[key(reference)], pending=entry?.paintPcPendingR197;
     if(pending&&!equalR197(flow(entry),pending.before))throw Error('La fase cambió durante una salida pendiente. Revisa antes de continuar.');
@@ -3140,17 +3145,24 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
     return runTransaction(db,async tx=>{
       const snap=await tx.get(DOC);if(!snap.exists())throw Error('Falta documento de Fabricación.');
       const pkg=snap.data()||{}, mapKey=key(p.ref);
-      const entry=pkg.phaseFlowV19?.[mapKey];
-      if(!entry)throw Error('La OT aún no tiene fase verificada en nube. Actualiza Fabricación.');
+      let entry=pkg.phaseFlowV19?.[mapKey], seed=false;
+      if(!entry){
+        const legacy=bestLegacy(pkg,p.ref);
+        const local=(window.App?.allItems?.()||[]).find(item=>key(refOf(item))===mapKey);
+        const basis=legacy||local;
+        if(!basis||basis.deleted||basis.archived||window.LDH_isFabricacionDeletedRef?.(p.ref))throw Error('La OT aún no tiene fase verificada en nube. Actualiza Fabricación.');
+        entry=entryFromItem(basis,'fabricacion_v200_alta_puntual');seed=true;
+      }
       if(entry.paintPcPendingR197){
         const prev=entry.paintPcPendingR197;
         if(prev.operationId!==p.operationId)throw Error('Hay una salida pendiente. Pulsa de nuevo la acción correspondiente para recuperarla.');
         return prev;
       }
       if(!equalR197(flow(entry),p.before)||!Number.isInteger(p.qty)||p.qty<=0||p.qty>num(flow(entry)[p.from])||!['fab','pintura'].includes(p.from))throw Error('Las cantidades han cambiado. Actualiza Fabricación.');
-      tx.update(DOC,{['phaseFlowV19.'+mapKey+'.paintPcPendingR197']:p});
+      if(seed)tx.update(DOC,{['phaseFlowV19.'+mapKey]:{...entry,paintPcPendingR197:p},phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:new Date().toISOString(),source:'fabricacion_v200_alta_puntual'});
+      else tx.update(DOC,{['phaseFlowV19.'+mapKey+'.paintPcPendingR197']:p});
       return p;
-    });
+    },{ldhPhaseKeys:[key(p.ref)]});
   }
   window.LDH_fabricacionPaintPendingR197=pendingR197;
   window.LDH_fabricacionPaintPrepareR197=prepareR197;
@@ -3171,12 +3183,12 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
       if(pending&&pending.operationId===opId)delete next.paintPcPendingR197;
       tx.update(DOC,{['phaseFlowV19.'+mapKey]:next,phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:next.updatedAtISO,source:'fabricacion_v19'});
       return {entry:next,duplicate:false};
-    });
+    },{ldhPhaseKeys:[mapKey]});
     const e=result.entry,f=flow(e);status('Nube V19 OK · '+num(f.fab)+' FAB / '+num(f.pintura)+' PINT / '+num(f.almacen)+' ALM','ok');return true;
   }
   function enqueue(payload){chain=chain.then(()=>commit(payload)).catch(async error=>{console.error('[Fabricación V19] sincronización por OT',error);status('Nube V19 ERROR · movimiento no confirmado','bad');try{await window.LDH_fabricacionRestoreCloudNow?.();}catch(_){}return false;});return chain;}
   window.LDH_fabricacionQueuePhaseFlowV19=enqueue;window.LDH_fabricacionCommitPhaseFlowV19=commit;window.LDH_fabricacionMigratePhaseFlowV19=migrate;
-  await migrate();
+  try{await migrate();}catch(error){console.error('[Fabricación R200] alta inicial pendiente',error);status('Nube · fases pendientes','warn');}
   const pending=Array.isArray(window.__LDH_FAB_V19_PENDING)?window.__LDH_FAB_V19_PENDING.splice(0):[];pending.forEach(enqueue);
   document.documentElement.dataset.ldhFabricacionSync='V19';
   console.info('[Fabricación V19] sincronización atómica por OT activa · phaseFlowV19.');
@@ -3310,7 +3322,7 @@ console.info('[Fabricacion V20] phaseFlowV19 se aplica al final de la reconcilia
   const [{initializeApp,getApps},{getAuth,onAuthStateChanged,signInAnonymously},{getFirestore,doc,getDocFromServer,onSnapshot}]=await Promise.all([
    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),
    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js'),
-   import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')
+   import('../ldh-fabricacion-firestore.mjs?v=200')
   ]);
   const name='ldh-fabricacion-stock-solo-lectura-v25';
   const app=getApps().find(a=>a.name===name)||initializeApp(CONFIG,name);
@@ -3407,7 +3419,7 @@ async function sdk(){
   const [a,b,f]=await Promise.all([
    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),
    import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js'),
-   import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')]);
+   import('../ldh-fabricacion-firestore.mjs?v=200')]);
   const app=a.getApps().find(x=>x.name==='fab-pintura-adjudicada-candidato')||a.initializeApp(CFG,'fab-pintura-adjudicada-candidato');
   const auth=b.getAuth(app);
   if(!auth.currentUser)await b.signInAnonymously(auth);

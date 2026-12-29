@@ -2532,7 +2532,7 @@
     if(!r49Sdk)r49Sdk=Promise.all([
       import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),
       import('https://www.gstatic.com/firebasejs/12.7.0/firebase-auth.js'),
-      import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')
+      import('./ldh-fabricacion-firestore.mjs?v=200')
     ]).then(([app,auth,fs])=>({app,auth,fs})).catch(e=>{r49Sdk=null;throw e;});
     return r49Sdk;
   }
