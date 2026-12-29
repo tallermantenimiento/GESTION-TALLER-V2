@@ -66,6 +66,7 @@
     @media(max-width:620px){.summary{grid-template-columns:1fr}.wrap{padding:18px 10px 40px}}
   </style>
 
+<!-- R198: registro transaccional + compactación exacta con respaldo atómico; conserva R197. -->
 <!-- R197: PC Fabricación -> Almacén sin consumo; Pintura -> Almacén consume lo adjudicado. Cabina en pausa. -->
 <style id="LDH_IDENTIDAD_CORPORATIVA_20261014">
 
@@ -3117,12 +3118,73 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
   const [{initializeApp,getApps},{getFirestore,doc,getDoc,setDoc,runTransaction,serverTimestamp}]=await Promise.all([import('https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js'),import('https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js')]);
   let app=getApps().find(a=>a&&a.options&&a.options.projectId===CFG.projectId);if(!app)app=initializeApp(CFG,'ldh-fabricacion-phase-v19');
   const db=getFirestore(app), DOC=doc(db,'taller_data','fabricacion');
-  async function migrate(){
-    const snap=await getDoc(DOC);if(!snap.exists())return 0;const pkg=snap.data()||{},existing=pkg.phaseFlowV19&&typeof pkg.phaseFlowV19==='object'?{...pkg.phaseFlowV19}:{};let added=0;
+  // R198: conservar cada variante distinta; retirar únicamente copias JSON
+  // idénticas que siguen presentes en deliveries (pool canónico V18).
+  // Nunca se reduce inbox, materiales, históricos, reservas ni mapas de fase.
+  function compactExactDuplicatesR198(raw){
+    if(typeof raw!=='string')return null;
+    const bytes=v=>new TextEncoder().encode(v).length;
+    // Evita reescrituras en documentos pequeños.
+    let ldh;try{ldh=JSON.parse(raw);}catch(_){return null;}
+    if(!ldh||!Array.isArray(ldh.deliveries))return null;
+    const canonical=new Set(ldh.deliveries.filter(r=>r&&typeof r==='object'&&refOf(r)).map(r=>JSON.stringify(r)));
+    let removed=0;
+    for(const pool of ['fabricacion','fab','trabajos']){
+      if(!Array.isArray(ldh[pool]))continue;
+      ldh[pool]=ldh[pool].filter(row=>{
+        if(row&&typeof row==='object'&&refOf(row)&&canonical.has(JSON.stringify(row))){removed++;return false;}
+        return true;
+      });
+    }
+    if(!removed)return null;
+    const value=JSON.stringify(ldh), saved=bytes(raw)-bytes(value);
+    return saved>=16384?{value,saved,removed}:null;
+  }
+  // Archive the exact raw field before changing its pool layout. The backup
+  // and root update are committed together; if either is rejected nothing changes.
+  function archiveRawR198(tx,raw,compact){
+    const stamp=new Date().toISOString();
+    const id='r198-respaldo-'+crypto.randomUUID();
+    const chunks=[];
+    for(let i=0;i<raw.length;){
+      let end=Math.min(raw.length,i+100000);
+      if(end<raw.length&&/[\uD800-\uDBFF]/.test(raw[end-1]))end--;
+      chunks.push(raw.slice(i,end));i=end;
+    }
+    chunks.forEach((value,i)=>tx.set(doc(DOC,'partsV200',id+'-p'+i),{kind:'r198-backup-part',id,index:i,value}));
+    tx.set(doc(DOC,'partsV200',id),{kind:'r198-backup-manifest',id,createdAtISO:stamp,field:'ldh_db',parts:chunks.length,originalChars:raw.length,removedExactCopies:compact.removed,savedBytes:compact.saved});
+    return {id,createdAtISO:stamp,parts:chunks.length,savedBytes:compact.saved};
+  }
+  async function migrate(onlyRef=''){
+    const selected=key(onlyRef);
     const rows=Array.isArray(window.App?.allItems?.())?window.App.allItems():[];
-    const seen=new Set();for(const item of rows){const r=refOf(item),k=key(r);if(!r||!k||seen.has(k)||item.deleted)continue;seen.add(k);if(existing[k])continue;const legacy=bestLegacy(pkg,r)||item;existing[k]=entryFromItem({...item,...legacy,flow:canon(flow(legacy))});added++;}
-    if(added){const now=new Date().toISOString();await setDoc(DOC,{phaseFlowV19:existing,phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:now,source:'fabricacion_v19_migracion'},{merge:true});console.info('[Fabricación V19] mapa por OT creado ·',added,'refs');}
-    return added;
+    const result=await runTransaction(db,async tx=>{
+      const snap=await tx.get(DOC);if(!snap.exists())return {added:0,saved:0};
+      const pkg=snap.data()||{},existing=pkg.phaseFlowV19&&typeof pkg.phaseFlowV19==='object'?pkg.phaseFlowV19:{};
+      const updates={};let added=0,saved=0;
+      const seen=new Set();
+      for(const item of rows){
+        const r=refOf(item),k=key(r);
+        if(!r||!k||(selected&&k!==selected)||seen.has(k)||item.deleted||item.archived||window.LDH_isFabricacionDeletedRef?.(r))continue;
+        seen.add(k);if(existing[k])continue;
+        const legacy=bestLegacy(pkg,r)||item;
+        if(legacy.deleted||legacy.archived)continue;
+        updates['phaseFlowV19.'+k]=entryFromItem({...item,...legacy,flow:canon(flow(legacy))});added++;
+      }
+      // El documento se lee y reescribe dentro de la misma transacción:
+      // cualquier cambio concurrente fuerza una nueva lectura.
+      // Compact only the exact duplicates still present in the canonical pool.
+      const compact=compactExactDuplicatesR198(pkg.ldh_db);
+      if(compact){
+        updates.r198LastArchive=archiveRawR198(tx,pkg.ldh_db,compact);
+        updates.ldh_db=compact.value;saved=compact.saved;
+      }
+      if(added)Object.assign(updates,{phaseFlowV19Schema:1,phaseFlowV19UpdatedAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedAtISO:new Date().toISOString(),source:'fabricacion_v19_migracion'});
+      if(added||saved)tx.update(DOC,updates);
+      return {added,saved};
+    });
+    if(result.added||result.saved)console.info('[Fabricación R198] fases verificadas:',result.added,'bytes recuperados:',result.saved);
+    return result.added;
   }
   let chain=Promise.resolve();
   const equalR197=(a,b)=>['fab','pintura','almacen','entregado'].every(k=>Math.abs(num(a?.[k])-num(b?.[k]))<0.000001);
@@ -3137,6 +3199,8 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
   async function prepareR197(payload){
     await chain;
     const p={...payload,ref:text(payload.reference||payload.ref)};
+    // Si la OT llegó después de la carga inicial, registrar únicamente esa OT.
+    await migrate(p.ref);
     return runTransaction(db,async tx=>{
       const snap=await tx.get(DOC);if(!snap.exists())throw Error('Falta documento de Fabricación.');
       const pkg=snap.data()||{}, mapKey=key(p.ref);
@@ -3176,7 +3240,11 @@ document.documentElement.dataset.ldhFabricacionSyncGuard='V15';
   }
   function enqueue(payload){chain=chain.then(()=>commit(payload)).catch(async error=>{console.error('[Fabricación V19] sincronización por OT',error);status('Nube V19 ERROR · movimiento no confirmado','bad');try{await window.LDH_fabricacionRestoreCloudNow?.();}catch(_){}return false;});return chain;}
   window.LDH_fabricacionQueuePhaseFlowV19=enqueue;window.LDH_fabricacionCommitPhaseFlowV19=commit;window.LDH_fabricacionMigratePhaseFlowV19=migrate;
-  await migrate();
+  // R198 conserva el alta inicial de V19, ahora dentro de una transacción.
+  try{await migrate();}catch(error){
+    console.error('[Fabricación R198] registro inicial no confirmado',error);
+    status('Nube · registro de fases pendiente','warn');
+  }
   const pending=Array.isArray(window.__LDH_FAB_V19_PENDING)?window.__LDH_FAB_V19_PENDING.splice(0):[];pending.forEach(enqueue);
   document.documentElement.dataset.ldhFabricacionSync='V19';
   console.info('[Fabricación V19] sincronización atómica por OT activa · phaseFlowV19.');
